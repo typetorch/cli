@@ -9,7 +9,7 @@ import { appendLocalLog, readLocalLog } from "../src/deployments";
 import { Settings, useSettings } from "../src/env";
 import { setOutputMode, Stopwatch } from "../src/log";
 import type { OpenCloud } from "../src/opencloud";
-import { claimSeq, DS_READ_SCOPE, highestInDeployments, highestInHeads, nextSharedSeq, readSharedSeq } from "../src/seqstore";
+import { claimSeq, DS_READ_SCOPE, highestInDeployments, highestInHeads, nextSharedSeq, readSharedSeq, SEQ_SANE_MAX } from "../src/seqstore";
 
 afterEach(() => {
 	useSettings(undefined);
@@ -71,6 +71,14 @@ describe("reading the kernel's DataStore records", () => {
 		expect(empty.highest).toBeUndefined();
 		// a value stored as a JSON string is decoded too
 		expect((await readSharedSeq(fakeStore({ heads: JSON.stringify({ dev: { seq: 5 } }) }).oc, 1)).highest).toBe(5);
+	});
+	test("game-written junk seqs near MAX_SAFE_INTEGER are ignored, so the next seq stays signable (audit S2)", async () => {
+		const junk = { heads: { prod: { seq: Number.MAX_SAFE_INTEGER, sig: "x" }, dev: { seq: 7 } }, deployments: { list: [{ seq: 2 ** 41 }, { seq: 6 }] }, seq: Number.MAX_SAFE_INTEGER };
+		const shared = await readSharedSeq(fakeStore(junk).oc, 1);
+		expect(shared).toMatchObject({ readable: true, highest: 7, heads: 7, deployments: 6 });
+		expect(shared.counter).toBeUndefined();
+		expect(highestInHeads({ a: { seq: SEQ_SANE_MAX } })).toBe(SEQ_SANE_MAX);
+		expect(highestInHeads({ a: { seq: SEQ_SANE_MAX + 1 } })).toBeUndefined();
 	});
 	test("a missing scope: not readable, and the error names the scope", async () => {
 		const shared = await readSharedSeq(fakeStore({}, { status: 403 }).oc, 1);

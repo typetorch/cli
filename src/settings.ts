@@ -28,7 +28,7 @@
 import { updateEntry, type KeyWrite } from "./durablehead.ts";
 import type { OpenCloud } from "./opencloud.ts";
 import { DEPLOY_TOPIC } from "./opencloud.ts";
-import { SEQ_DATASTORE } from "./seqstore.ts";
+import { SEQ_DATASTORE, SEQ_SANE_MAX } from "./seqstore.ts";
 import { describeOverride, experimentsDiffer, experimentsOf, experimentsProblems, type Experiments } from "./experiments.ts";
 import { describeExtended, extendedDiffer, extendedOf, extendedProblems, type ExtendedDials } from "./extended.ts";
 import { signCanonical, verifyCanonical, type DualSigner } from "./signing.ts";
@@ -515,7 +515,9 @@ export async function writeSettings(
 					result.untrusted = true;
 					result.dropped = Object.keys(parsed.body).sort();
 				}
-				seq = parsed.record.seq;
+				// --force over an untrusted record: its seq may be junk near MAX_SAFE_INTEGER (audit S2), so it is
+				// capped; the next seq still stays above any real one.
+				seq = by ? parsed.record.seq : Math.min(parsed.record.seq, SEQ_SANE_MAX);
 			} else if (!options.force) {
 				refusal = `the stored settings entry isn't a usable record (${parsed.problem}); run again with --force to replace it`;
 				result.untrusted = true;
