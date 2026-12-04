@@ -14,12 +14,13 @@
  * No function here returns or prints a seed except `readKeyFile` (to sign with) and `newKeyFile` (to write it); errors
  * never contain one. Every seed read is registered for redaction (env.ts registerSecret).
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import type { Project } from "./config.ts";
 import { expandPath, FALLBACK_KEY_FILE_VAR, KEY_FILE_VAR, registerSecret, settings } from "./env.ts";
 import { isRecord } from "./json.ts";
+import { warn } from "./log.ts";
 import { query } from "./proc.ts";
 import { generateSigningKey, isTestVectorKey, parseSigningKey, type DualSigner, type SigningKey } from "./signing.ts";
 
@@ -130,6 +131,24 @@ export function writeKeyFile(path: string, file: KeyFile, options: { replace?: b
 	}
 }
 
+const looseWarned = new Set<string>();
+
+/**
+ * A key file other users can read (copied or restored with 0644): a warning naming the fix, once per path (audit S5).
+ * POSIX only (Windows has ACLs, not modes). Returns the warning, or undefined.
+ */
+export function looseKeyFileWarning(path: string, platform: NodeJS.Platform = process.platform): string | undefined {
+	if (platform === "win32") return undefined;
+	let mode: number;
+	try {
+		mode = statSync(path).mode;
+	} catch {
+		return undefined;
+	}
+	if ((mode & 0o077) === 0) return undefined;
+	return `${path} can be read by other users (mode ${(mode & 0o777).toString(8)}): run chmod 600 "${path}"`;
+}
+
 /** Reads and checks a key file. Errors name the file, never the seed. */
 export function readKeyFile(path: string, expected: { role: KeyRole; universeId?: number }): { info: KeyFileInfo; key: SigningKey } {
 	if (!existsSync(path)) throw new KeyFileError(`no ${expected.role} key file at ${path}`);
@@ -149,6 +168,11 @@ export function readKeyFile(path: string, expected: { role: KeyRole; universeId?
 		throw new KeyFileError(`${path} is not a version 2 Ed25519 key file`);
 	}
 	registerSecret(raw.seed);
+	const loose = looseKeyFileWarning(path);
+	if (loose && !looseWarned.has(path)) {
+		looseWarned.add(path);
+		warn(loose);
+	}
 	if (raw.role !== expected.role) throw new KeyFileError(`${path} holds the ${String(raw.role)} key, not the ${expected.role} key`);
 	if (expected.universeId !== undefined && raw.universeId !== expected.universeId) {
 		throw new KeyFileError(`${path} is for universe ${String(raw.universeId)}, not ${expected.universeId}`);

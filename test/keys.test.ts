@@ -4,7 +4,7 @@
  * in a temp dir; HOME/USERPROFILE point at a temp dir too, so nothing can touch ~/.config/typetorch.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -33,6 +33,7 @@ import {
 	keyFilePath,
 	loadSigner,
 	newKeyFile,
+	looseKeyFileWarning,
 	readKeyFile,
 	SigningSetupError,
 	writeKeyFile,
@@ -152,6 +153,14 @@ describe("key files", () => {
 		expect(key.publicKey).toBe(file.publicKey);
 		expect(JSON.parse(readFileSync(join(dir, "k.key"), "utf8"))).toMatchObject({ v: 2, kind: "typetorch-signing-key", role: "main", alg: "Ed25519" });
 		if (process.platform !== "win32") expect(statSync(join(dir, "k.key")).mode & 0o777).toBe(0o600);
+		// A key file others can read gets a warning naming chmod 600 (audit S5); never on Windows.
+		expect(looseKeyFileWarning(join(dir, "k.key"))).toBeUndefined();
+		if (process.platform !== "win32") {
+			chmodSync(join(dir, "k.key"), 0o644);
+			expect(looseKeyFileWarning(join(dir, "k.key"))).toContain("chmod 600");
+			chmodSync(join(dir, "k.key"), 0o600);
+		}
+		expect(looseKeyFileWarning(join(dir, "k.key"), "win32")).toBeUndefined();
 		expect(() => writeKeyFile(join(dir, "k.key"), newKeyFile("main", 42))).toThrow(/already exists/);
 		expect(defaultKeyFile(42, "main")).toBe(join(FAKE_HOME, ".config", "typetorch", "keys", "42.key"));
 		expect(defaultKeyFile(42, "fallback")).toBe(join(FAKE_HOME, ".config", "typetorch", "keys", "42.fallback.key"));
