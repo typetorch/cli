@@ -306,6 +306,44 @@ export function verifySettingsRecord(record: SettingsRecord, keys: { main?: stri
 	return undefined;
 }
 
+/**
+ * The public keys a stored record is trusted under (audit 2026-12-05, S1): typetorch.json `signingPublicKeys` (minus
+ * `revokedKeys`) and `fallbackPublicKey`, the keys the kernel trusts, plus the local key files' when they loaded. Game
+ * code can write the DataStore entry, so any URL in an unverified record may be anyone's: nothing that sends one of
+ * our secrets (admin token, game key, Basin token) may take an address from it.
+ */
+export interface SettingsTrust {
+	main: string[];
+	fallback: string[];
+}
+
+export function settingsTrust(
+	config: { signingPublicKeys?: string[]; revokedKeys?: string[]; fallbackPublicKey?: string },
+	signer?: { main: { publicKey: string }; fallback: { publicKey: string } },
+): SettingsTrust {
+	const revoked = new Set(config.revokedKeys ?? []);
+	const main = [...(config.signingPublicKeys ?? []), ...(signer ? [signer.main.publicKey] : [])].filter((key) => key && !revoked.has(key));
+	const fallback = [...(config.fallbackPublicKey ? [config.fallbackPublicKey] : []), ...(signer ? [signer.fallback.publicKey] : [])].filter((key) => key && !revoked.has(key));
+	return { main: [...new Set(main)], fallback: [...new Set(fallback)] };
+}
+
+/** Which trusted key signed the record ("sig": a main key, "sigF": a fallback key), or undefined. */
+export function verifySettingsTrusted(record: SettingsRecord, trust: SettingsTrust): "sig" | "sigF" | undefined {
+	for (const main of trust.main) if (verifySettingsRecord(record, { main }) === "sig") return "sig";
+	for (const fallback of trust.fallback) if (verifySettingsRecord(record, { fallback }) === "sigF") return "sigF";
+	return undefined;
+}
+
+/**
+ * The body of a read record when it is safe to take addresses from: the record verifies under `trust`, or there is no
+ * record yet ({}). Undefined when it was stored but doesn't verify (or isn't a record), or couldn't be read.
+ */
+export function trustedBody(read: SettingsRead, trust: SettingsTrust): SettingsBody | undefined {
+	if (read.missing) return {};
+	if (!read.record || !read.body) return undefined;
+	return verifySettingsTrusted(read.record, trust) ? read.body : undefined;
+}
+
 const SECRET_KEY = /token|secret|password|apikey|api_key|key$/i;
 
 /** A copy with every token-like value replaced by a short note (never the value). */

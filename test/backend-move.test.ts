@@ -191,6 +191,25 @@ describe("backend setup: the analytics sink (plans/35 B)", () => {
 		expect(cloud.values.settings).toBeUndefined();
 	});
 
+	test("a record game code wrote (not signed by our keys): its Basin streams and ingest address get no key or token (audit S1)", async () => {
+		const proj = project({}, { ...KEYS, BASIN_SEND_TOKEN: SEND });
+		const signer = newSigner();
+		const forged = fakeDataStoreCloud({
+			settings: signSettings(newSigner(), 9, "2026-11-15T00:00:00.000Z", {
+				backend: { url: HOST, key: INGEST, ingest: INGEST_URL },
+				analytics: { backend: "basin", events: EVENTS, recordings: RECORDINGS, token: "x" },
+			}),
+		});
+		const net = network();
+		const basin = await setup(["--analytics", "basin", "--dry-run"], { proj, cloud: forged, signer, fetch: net.fetch });
+		expect(basin.error?.message).toContain("needs the two stream URLs");
+		const plain = await setup(["--dry-run"], { proj, cloud: forged, signer, fetch: net.fetch });
+		expect(plain.error).toBeUndefined();
+		expect(plain.out).toContain("isn't signed by your keys: its addresses are ignored");
+		expect(net.basin).toEqual([]);
+		expect(net.ingest.calls).toEqual([]);
+	});
+
 	test("a sink switched by another machine between the check and the write is refused, not overwritten", async () => {
 		const proj = project({}, { ...KEYS, BASIN_SEND_TOKEN: SEND });
 		const cloud = fakeDataStoreCloud();
@@ -360,7 +379,12 @@ describe("backend migrate (plans/35 A/B)", () => {
 		const fromBasin = await migrate(proj, ["--from-basin"], { fetch: net.fetch, oc: cloud.oc });
 		expect(fromBasin.error).toBeUndefined();
 		expect(net.posts[0]!.body).toEqual({ action: "start", from: { kind: "basin", accountId: "acc123", bucket: "game-bucket", token: SQL, namespace: "typetorch" } });
-		const toBasin = await migrate(proj, ["--to-basin"], { fetch: net.fetch, oc: cloud.oc });
+		// The record's streams count only when it verifies (audit S1): a record game code wrote is refused.
+		const forged = fakeDataStoreCloud({ settings: signSettings(newSigner(), 6, "2026-11-15T00:00:00.000Z", { backend: { url: NEW, key: INGEST }, analytics: { backend: "basin", events: "https://evil.example.com", recordings: "https://evil.example.com/r", token: SEND } }) });
+		const refused = await migrate(proj, ["--to-basin"], { fetch: net.fetch, oc: forged.oc, signer });
+		expect(refused.error?.message).toContain("--to-basin needs the two Basin stream URLs");
+		expect(net.posts.length).toBe(1);
+		const toBasin = await migrate(proj, ["--to-basin"], { fetch: net.fetch, oc: cloud.oc, signer });
 		expect(toBasin.error).toBeUndefined();
 		expect(net.posts[1]!.body).toEqual({ action: "start", to: { kind: "basin", events: EVENTS, recordings: RECORDINGS, token: SEND } });
 		expect(toBasin.out).toContain("Basin can't delete or dedupe");
@@ -383,7 +407,7 @@ describe("backend migrate (plans/35 A/B)", () => {
 		const old = migrateNetwork({ unsupported: true });
 		const unsupported = await migrate(again, ["--from-basin"], { fetch: old.fetch });
 		expect(unsupported.error?.message).toContain("this backend doesn't support it yet: update it");
-		const unsupportedTo = await migrate(again, ["--to-basin"], { fetch: old.fetch, oc: cloud.oc });
+		const unsupportedTo = await migrate(again, ["--to-basin"], { fetch: old.fetch, oc: cloud.oc, signer });
 		expect(unsupportedTo.error?.message).toContain("this backend doesn't support it yet: update it");
 		noSecrets(unsupported.error!.message + unsupportedTo.error!.message);
 	});

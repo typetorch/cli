@@ -33,8 +33,10 @@ import {
 import { dim, emitJson, info, isJson, warn, yellow } from "../log.ts";
 import { FINAL_STATES, formatMigration, migrationAction, migrationStatus, streamUrlError, type MigrateBody, type MigrationStatus } from "../migration.ts";
 import type { OpenCloud } from "../opencloud.ts";
-import { basinSinkOf, readSettings } from "../settings.ts";
-import { openCloud, project } from "./common.ts";
+import { loadSigner } from "../keyfiles.ts";
+import { basinSinkOf, readSettings, settingsTrust, trustedBody } from "../settings.ts";
+import type { DualSigner } from "../signing.ts";
+import { openCloud, project, signingKeyPaths } from "./common.ts";
 
 export const MIGRATE_FLAGS = { from: "string", "from-basin": "boolean", "to-basin": "boolean", "rows-per-second": "string", watch: "boolean" } as const;
 /** Flags only `backend migrate` takes (setup refuses them). */
@@ -78,6 +80,8 @@ export interface MigrateDeps {
 	now?: () => number;
 	/** Aborting it is Ctrl+C (tests). */
 	signal?: AbortSignal;
+	/** The prod keys (tests); else the key files when they load. Only for trusting the settings record's streams. */
+	signer?: DualSigner;
 }
 
 /** One secret from the environment or the game repo's .env, registered with the scrubber. */
@@ -199,7 +203,7 @@ async function startBody(kind: "from" | "from-basin" | "to-basin", args: ParsedA
 	let events = flagString(args, "events");
 	let recordings = flagString(args, "recordings");
 	if (events === undefined || recordings === undefined) {
-		const sink = await recordSink(proj, deps);
+		const sink = await recordSink(proj, deps, args);
 		events ??= sink?.events;
 		recordings ??= sink?.recordings;
 	}
@@ -223,9 +227,27 @@ async function recordBody(proj: Project, deps: MigrateDeps) {
 	return { body: read.body ?? {} };
 }
 
-async function recordSink(proj: Project, deps: MigrateDeps) {
-	const read = await recordBody(proj, deps);
-	return read.body ? basinSinkOf(read.body) : undefined;
+/**
+ * The record's Basin sink, only from a record that verifies with typetorch.json's public keys or your key files: the
+ * backend streams every stored row there with BASIN_SEND_TOKEN, and game code can write the entry (audit S1).
+ */
+async function recordSink(proj: Project, deps: MigrateDeps, args: ParsedArgs) {
+	const oc = deps.oc ?? openCloud("deploy", true);
+	if (!oc) return undefined;
+	const read = await readSettings(oc, proj.config.universeId);
+	if (read.error) return undefined;
+	let signer = deps.signer;
+	if (!signer) {
+		try {
+			signer = loadSigner(proj, signingKeyPaths(proj, args));
+		} catch {}
+	}
+	const body = trustedBody(read, settingsTrust(proj.config, signer));
+	if (!body) {
+		warn("the stored settings record doesn't verify with your keys or typetorch.json's public keys: its Basin streams aren't used (pass --events and --recordings)");
+		return undefined;
+	}
+	return basinSinkOf(body);
 }
 
 /** Runbook step 2 before step 4: game servers should already post to the new server. */
