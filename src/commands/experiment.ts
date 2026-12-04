@@ -245,7 +245,8 @@ async function experimentList(args: ParsedArgs, deps: Deps) {
 	// The variants the game actually uses, from the backend's experiment rows (admin token), when it can answer.
 	let seen: Map<string, SeenVariant[]> | undefined;
 	let seenNote: string | undefined;
-	const url = proj.config.backend?.url ?? body.backend?.url;
+	// Only typetorch.json's address gets the admin token: the record's is game-writable unless verified (audit S1).
+	const url = proj.config.backend?.url;
 	const admin = backendCredentialsWarned().admin?.value;
 	if (!url) seenNote = "no backend.url in typetorch.json: the game's variants aren't shown";
 	else if (!admin) seenNote = `${ADMIN_TOKEN_VAR} isn't set: the game's variants aren't shown`;
