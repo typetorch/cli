@@ -283,7 +283,7 @@ describe("ssh helpers", () => {
 		expect(args.slice(0, 3)).toEqual(["ssh", "-p", "2222"]);
 		expect(args).toContain("BatchMode=yes");
 		expect(args).toContain("ControlPath=/h/.ssh/typetorch-%C");
-		expect(args.slice(-2)).toEqual(["root@203.0.113.5", "bash -s"]);
+		expect(args.slice(-3)).toEqual(["--", "root@203.0.113.5", "bash -s"]);
 		const win = sshArgs({ host: "h", user: "u", port: 22 }, "win32", "C:\\h");
 		expect(win.join(" ")).not.toContain("BatchMode");
 		expect(win.join(" ")).not.toContain("ControlMaster");
