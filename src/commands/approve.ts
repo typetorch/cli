@@ -134,6 +134,14 @@ export function describeProposal(state: ProposalState, head: LiveHead | undefine
 }
 
 /**
+ * The channel a proposal is approved and signed for: the stricter of what it was proposed as and what typetorch.json
+ * says now (a branch moved from dev to prod meanwhile is signed, waited on and rolled back as prod).
+ */
+export function approvalChannel(proj: Pick<Project, "config">, proposal: Pick<Proposal, "branch" | "branchChannel">): Channel {
+	return strictest(branchChannel(proj.config, proposal.branch), undefined, proposal.branchChannel);
+}
+
+/**
  * Approves one pending proposal: details -> y/N -> publish -> "approved" event. Returns undefined when the person says
  * no (the proposal stays pending).
  */
@@ -166,7 +174,7 @@ export async function approveProposal(
 	const head = history.heads.get(p.branch);
 	for (const line of describeProposal(state, head)) info(line);
 
-	const targetChannel = strictest(branchChannel(proj.config, p.branch), undefined, p.branchChannel);
+	const targetChannel = approvalChannel(proj, p);
 	if (p.kind === "resign") {
 		// Re-signing republishes exactly what is live (keys rotate); it never moves a branch.
 		if (!head || head.assetId !== p.artifact.assetId) {
@@ -545,7 +553,10 @@ export async function approveCommand(args: ParsedArgs) {
 	}
 	const rollout = parseRollout(flagString(args, "rollout"));
 	const skipTest = skipReason(flagString(args, "skip-test"));
-	const wait = waitSeconds(args, state.proposal.branchChannel);
+	// The channel approveProposal signs for: typetorch.json may have moved the branch to prod since the proposal was made,
+	// and --wait, auto-rollback and the backup refresh must follow it (audit 2026-12-05, C3).
+	const channel = approvalChannel(proj, state.proposal);
+	const wait = waitSeconds(args, channel);
 	const rollback = rollbackSetting(args, proj.config);
 	const result = await approveProposal(proj, state, {
 		io,
@@ -559,11 +570,11 @@ export async function approveCommand(args: ParsedArgs) {
 		info(bold(`approved ${state.proposal.id}: #${result.entry.seq} ${state.proposal.branch} -> ${result.entry.artifactId} (asset ${result.entry.assetId})${result.entry.rollout ? ` to ${result.entry.rollout}% of servers` : ""}`));
 		if (result.entry.timings) info(dim(`  ${formatTimings(result.entry.timings)}`));
 	}
-	const fleet = await waitAfterRelease(proj, result, { seconds: wait, branchChannel: state.proposal.branchChannel, threshold: rollback.threshold, thresholdSource: rollback.source, keyPaths: signingKeyPaths(proj, args) });
+	const fleet = await waitAfterRelease(proj, result, { seconds: wait, branchChannel: channel, threshold: rollback.threshold, thresholdSource: rollback.source, keyPaths: signingKeyPaths(proj, args) });
 	// Fresh backups: the replaced build becomes the place's backup when proven healthy (never fails the approval).
 	const backup = fleet?.autoRollback?.rolledBack
 		? undefined
-		: await autoRefreshBackup({ proj, action: state.proposal.kind, branch: state.proposal.branch, branchChannel: state.proposal.branchChannel, previous: state.proposal.from, interactive: true });
+		: await autoRefreshBackup({ proj, action: state.proposal.kind, branch: state.proposal.branch, branchChannel: channel, previous: state.proposal.from, interactive: true });
 	if (isJson()) return emitJson({ proposal: state.proposal.id, deployment: result.entry, message: result.message, registry: result.registry, ...(fleet ? { fleet } : {}), ...(backup ? { backup } : {}) });
 }
 

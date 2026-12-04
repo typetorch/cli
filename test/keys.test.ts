@@ -17,7 +17,7 @@ import { parseArgs } from "../src/args";
 import { approveProposal, finishRelease, propose, type ReleaseRequest } from "../src/commands/approve";
 import { signingStatus, withLocal } from "../src/commands/common";
 import { checkPromoteChannel, ChannelGuardError } from "../src/commands/deploy";
-import { keysCommand, keysFlags } from "../src/commands/keys";
+import { keysCommand, keysFlags, staleHead } from "../src/commands/keys";
 import { promoteArguments } from "../src/commands/promote";
 import { messageFor, release, SIGNATURE_PLACEHOLDER, SigningRequiredError } from "../src/commands/release";
 import { loadProject, type Project } from "../src/config";
@@ -416,6 +416,26 @@ describe("keys rotate re-signs the current prod heads; keys resign", () => {
 		appendLocalLog(state, head("prod", 9));
 		const oc = { publishMessage: async () => {} } as unknown as OpenCloud;
 		await expect(approveProposal(reload(proj), pending, { io: scriptedInteraction({ answers: ["y"] }), oc, keyPaths: paths(dir) })).rejects.toThrow(/moved since/);
+	});
+	test("a head this machine's log has behind the live one is not re-signed (no rollback); live-only branches warn (audit C1)", async () => {
+		const { dir, proj } = withHeads("none");
+		const calls = mockOpenCloud();
+		const mocked = globalThis.fetch;
+		const live = { prod: { seq: 7, assetId: 999 }, staging: { seq: 1, assetId: 900000001 }, hotfix: { seq: 8, assetId: 123 } };
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			if (new URL(String(input)).pathname === "/cloud/v2/universes/42/data-stores/TypeTorch/entries/heads") return Response.json({ value: live });
+			return mocked(input, init);
+		}) as typeof fetch;
+		const rp = reload(proj);
+		writeFileSync(rp.configPath, JSON.stringify({ ...JSON.parse(readFileSync(rp.configPath, "utf8")), channels: { prod: "prod", staging: "prod", hotfix: "prod" } }));
+		const { output: out } = await captureOutput(() => keys(reload(proj), ["resign", ...keyFlags(dir)]));
+		// staging's live head lags this log (#1 < #2): fine. prod runs #7, newer than the log's #4: refused.
+		expect(deployMessages(calls).map((m) => [m.b, m.a])).toEqual([["staging", 900000002]]);
+		expect(out).toContain("re-signing it would roll servers back");
+		expect(out).toContain("hotfix runs #8");
+		expect(staleHead({ branch: "prod", seq: 4, assetId: 1 }, { seq: 4, assetId: 2 })).toContain("roll servers back");
+		expect(staleHead({ branch: "prod", seq: 4, assetId: 1 }, { seq: 4, assetId: 1 })).toBeUndefined();
+		expect(staleHead({ branch: "prod", seq: 4, assetId: 1 }, undefined)).toBeUndefined();
 	});
 	test("keys resign alone re-signs the live prod heads with the current keys", async () => {
 		const { dir, main, proj } = withHeads("none");

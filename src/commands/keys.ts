@@ -36,6 +36,7 @@ import { finishRelease, modeFor, type ReleaseRequest } from "./approve.ts";
 import { KEY_FILE_FLAGS, noteRegistryFlags, openCloud, project, readHistory } from "./common.ts";
 import { loadSigner } from "../keyfiles.ts";
 import { readSettings } from "../settings.ts";
+import { HEADS_KEY, readSharedSeq } from "../seqstore.ts";
 import { changeSettings } from "./settings.ts";
 import { apiKeysCommand, type ApiKeysDeps } from "./apikeys.ts";
 
@@ -333,6 +334,39 @@ export interface ResignResult {
 	error?: string;
 }
 
+interface LiveHead {
+	seq: number;
+	assetId: number;
+}
+
+/**
+ * The kernel's DataStore `heads` (seq and asset per branch). Without a deploy key nothing can be compared (and nothing
+ * published): `heads` stays undefined. A key that can't read them is an error: re-signing blind could roll back.
+ */
+async function liveHeads(oc: Pick<OpenCloud, "request"> | undefined, universeId: number): Promise<{ heads?: Record<string, LiveHead>; error?: string }> {
+	if (!oc || typeof oc.request !== "function") {
+		warn("no Open Cloud deploy key: the heads to re-sign come from this machine's log only (not compared with the live ones)");
+		return {};
+	}
+	const shared = await readSharedSeq(oc, universeId);
+	if (!shared.readable || !shared.branches) return { error: `the live heads (DataStore ${HEADS_KEY}) couldn't be read to compare with this machine's log (${shared.error ?? "unknown"})` };
+	const heads: Record<string, LiveHead> = {};
+	for (const [branch, value] of Object.entries(shared.branches)) {
+		const head = value as { seq?: unknown; assetId?: unknown } | null;
+		if (head && typeof head.seq === "number" && typeof head.assetId === "number") heads[branch] = { seq: head.seq, assetId: head.assetId };
+	}
+	return { heads };
+}
+
+/** Why `local` (this machine's head) isn't what runs, or undefined. A live head that lags (no server since) is fine. */
+export function staleHead(local: { branch: string; seq: number; assetId: number }, live: LiveHead | undefined): string | undefined {
+	if (!live) return undefined;
+	if (live.seq > local.seq || (live.seq === local.seq && live.assetId !== local.assetId)) {
+		return `${local.branch} runs #${live.seq} (asset ${live.assetId}) but this machine's log ends at #${local.seq} (asset ${local.assetId}): re-signing it would roll servers back. Run \`typetorch keys resign\` on the machine that deployed #${live.seq}`;
+	}
+	return undefined;
+}
+
 /**
  * Republishes each prod-channel branch's current head as a fresh signed deploy message: same artifact and asset, a new
  * seq, r = "resign". Each one follows the approval policy (a person's y/N, a proposal, or published at once) like any
@@ -345,6 +379,14 @@ export async function resignHeads(ctx: KeysContext): Promise<ResignResult[]> {
 	const heads = [...history.heads.values()]
 		.filter((head) => branchChannel(proj.config, head.branch) === "prod")
 		.sort((a, b) => a.branch.localeCompare(b.branch));
+	// This machine's log may be behind (CI or another PC deployed since): re-signing its head would roll servers back.
+	// The kernel's DataStore heads say what is live (audit 2026-12-05, C1).
+	const live = await liveHeads(oc, proj.config.universeId);
+	for (const [branch, stored] of Object.entries(live.heads ?? {})) {
+		if (branchChannel(proj.config, branch) === "prod" && !history.heads.has(branch)) {
+			warn(`${branch} runs #${stored.seq} (asset ${stored.assetId}) but this machine's log has no head for it: it isn't re-signed here. Run \`typetorch keys resign\` where it was deployed`);
+		}
+	}
 	if (heads.length === 0) {
 		info("  resign       no prod-channel heads to re-sign");
 		return [];
@@ -354,6 +396,12 @@ export async function resignHeads(ctx: KeysContext): Promise<ResignResult[]> {
 	const results: ResignResult[] = [];
 	for (const head of heads) {
 		const base = { branch: head.branch, artifactId: head.artifactId, assetId: head.assetId, fromSeq: head.seq };
+		const behind = live.error ?? staleHead(head, live.heads?.[head.branch]);
+		if (behind) {
+			results.push({ ...base, outcome: "failed", error: behind });
+			warn(`not re-signing ${head.branch}: ${behind}`);
+			continue;
+		}
 		const request: ReleaseRequest = {
 			kind: "resign",
 			branch: head.branch,

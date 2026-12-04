@@ -84,6 +84,8 @@ export interface ProjectConfig {
 	compiler?: CompilerName;
 	/** Experience notifications (plans/29): the kinds and caps `typetorch notify push` sends to the backend as-is. */
 	notifications?: NotificationsConfig;
+	/** false: builds skip the production pack (darklua), like --no-minify. Unset: minified when darklua is installed. */
+	minify?: boolean;
 }
 
 // Experience notifications (plans/29, plans/29-contract.md "Config") ---------------------------------------------------
@@ -298,6 +300,7 @@ const KNOWN_KEYS = new Set([
 	"backup",
 	"compiler",
 	"notifications",
+	"minify",
 ]);
 
 function positiveInt(value: unknown): number | undefined {
@@ -458,6 +461,7 @@ export function validateConfig(raw: unknown): { config?: ProjectConfig; errors: 
 		const problem = compilerValueError(raw.compiler);
 		if (problem) errors.push(`"compiler" ${problem}`);
 	}
+	if (raw.minify !== undefined && typeof raw.minify !== "boolean") errors.push(`"minify" must be true or false`);
 	if (raw.autoRollback !== undefined) {
 		const checked = validateAutoRollback(raw.autoRollback);
 		errors.push(...checked.errors);
@@ -497,6 +501,7 @@ export function validateConfig(raw: unknown): { config?: ProjectConfig; errors: 
 			...(backup ? { backup } : {}),
 			...(raw.compiler !== undefined ? { compiler: raw.compiler as CompilerName } : {}),
 			...(notifications ? { notifications } : {}),
+			...(typeof raw.minify === "boolean" ? { minify: raw.minify } : {}),
 		},
 	};
 }

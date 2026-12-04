@@ -387,8 +387,7 @@ goblox is selected and the tsconfig lists one. Set `"compiler": "rbxtsc"` to kee
   requires them by). Needs darklua (`rokit add seaofvoices/darklua`; `TYPETORCH_DARKLUA` picks a binary): without it
   the build warns and packs unminified. Each module's output is cached by content hash in
   `.typetorch/build-cache/pack/`, and a darklua failure fails the build. `--no-minify` (build, upload, deploy) turns it
-  off. The build also reads `"minify": false` from typetorch.json (and the darklua warning suggests it), but the config
-  check doesn't know the key yet: it warns `unknown key "minify" (ignored)` and drops it, so only `--no-minify` works. `typetorch serve` never packs. On a 1160-module game: about 2-3 s cold, under 0.5 s
+  off, and so does `"minify": false` in typetorch.json (for every build). `typetorch serve` never packs. On a 1160-module game: about 2-3 s cold, under 0.5 s
   unchanged, the rbxm 26-27% smaller.
 - **Payload check:** the built `.rbxm` must be one `Model` holding only `Folder`s and `ModuleScript`s; anything else
   (Scripts, values from `.txt` files, models from `.rbxm` files...) fails the build with its path.

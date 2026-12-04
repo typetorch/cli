@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -22,7 +22,7 @@ import { appendLocalLog, readLocalLog } from "../src/deployments";
 import { Settings, useSettings } from "../src/env";
 import { Stopwatch } from "../src/log";
 import type { OpenCloud } from "../src/opencloud";
-import { withStateLock } from "../src/state";
+import { removeStaleLock, withStateLock } from "../src/state";
 
 afterEach(() => useSettings(undefined));
 
@@ -231,5 +231,18 @@ describe("state lock", () => {
 		expect(order.at(-1)).toBe("c");
 		writeFileSync(join(dir, "deploy.lock"), "{}");
 		await expect(withStateLock(dir, "d", async () => {}, { waitMs: 100 })).rejects.toThrow(/another deploy holds/);
+	});
+	test("a stale-lock takeover never deletes a lock another run made meanwhile (audit C5)", () => {
+		const dir = mkdtempSync(join(tmpdir(), "tt-lock-race-"));
+		const file = join(dir, "deploy.lock");
+		writeFileSync(file, '{"pid":1,"at":"old"}');
+		// This run judged a different (older) lock stale, but another run has replaced it: it stays.
+		removeStaleLock(file, '{"pid":0,"at":"older"}');
+		expect(readFileSync(file, "utf8")).toBe('{"pid":1,"at":"old"}');
+		// The lock it judged: removed. Already gone: nothing happens.
+		removeStaleLock(file, '{"pid":1,"at":"old"}');
+		expect(existsSync(file)).toBe(false);
+		removeStaleLock(file, '{"pid":1,"at":"old"}');
+		expect(readdirSync(dir)).toEqual([]);
 	});
 });
