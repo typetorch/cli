@@ -511,42 +511,51 @@ async function runExec(args: ParsedArgs, deps: ExecDeps): Promise<number> {
 	const id = (deps.newId ?? (() => randomBytes(16).toString("hex")))();
 	const { args: payload, fields } = buildExecArgs({ id, job: request.job, bytecode, timeout: request.timeout, label: request.label, nowMs: now(), signer });
 
-	const log = (outcome: string, ms?: number, error?: string) =>
+	// Signed and about to leave this PC: from here on every path is logged, a throw too (the server may have run it).
+	let logged = false;
+	const log = (outcome: string, ms?: number, error?: string) => {
+		logged = true;
 		appendExecLog(dir, { t: new Date(now()).toISOString(), job: request.job, id, ...(request.label ? { label: request.label } : {}), h: fields.h, source, outcome, ...(ms !== undefined ? { ms } : {}), ...(error ? { error } : {}) });
+	};
 
 	if (!isJson()) info(dim(`exec ${id.slice(0, 8)} on ${request.job}${prod ? " (prod rules, granted)" : ""}: ${bytecode.length} bytes of bytecode, timeout ${request.timeout} s`));
-	const posted = await call("POST", `/v1/fleet/servers/${encodeURIComponent(request.job)}/exec`, { args: payload, wait: POST_WAIT }, (POST_WAIT + 15) * 1000);
-	if (posted.status !== 200 && posted.status !== 202) {
-		const why = typeof posted.body.error === "string" ? posted.body.error : shortBody(posted.text);
-		if (posted.status === 404 && !posted.body.error) throw new Error("the backend has no exec route (POST /v1/fleet/servers/<job>/exec): update the backend");
-		log(`refused:http-${posted.status}`, undefined, why);
-		return refuse(`the backend refused the exec (${posted.status}): ${why}`);
-	}
-	let view: Json = posted.body;
-	const commandId = typeof view.id === "string" ? view.id : id;
-	const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
-	const deadline = now() + (request.timeout + 45) * 1000;
-	while ((view.state === "queued" || view.state === "sent") && now() < deadline) {
-		await sleep(1000);
-		const polled = await call("GET", `/v1/fleet/servers/${encodeURIComponent(request.job)}/commands/${encodeURIComponent(commandId)}`);
-		if (polled.status === 404) {
-			view = { ...view, state: "expired" };
-			break;
+	try {
+		const posted = await call("POST", `/v1/fleet/servers/${encodeURIComponent(request.job)}/exec`, { args: payload, wait: POST_WAIT }, (POST_WAIT + 15) * 1000);
+		if (posted.status !== 200 && posted.status !== 202) {
+			const why = typeof posted.body.error === "string" ? posted.body.error : shortBody(posted.text);
+			if (posted.status === 404 && !posted.body.error) throw new Error("the backend has no exec route (POST /v1/fleet/servers/<job>/exec): update the backend");
+			log(`refused:http-${posted.status}`, undefined, why);
+			return refuse(`the backend refused the exec (${posted.status}): ${why}`);
 		}
-		view = polled.body;
-	}
-	const outcome = classify(view);
-	const r = obj(view.result);
-	const ms = typeof r.ms === "number" ? r.ms : typeof view.ms === "number" ? view.ms : undefined;
-	log(outcome.outcome, ms, outcome.code === 0 ? undefined : (outcome.message ?? (typeof r.error === "string" ? r.error : undefined)));
-	if (isJson()) {
-		emitJson(view);
+		let view: Json = posted.body;
+		const commandId = typeof view.id === "string" ? view.id : id;
+		const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+		const deadline = now() + (request.timeout + 45) * 1000;
+		while ((view.state === "queued" || view.state === "sent") && now() < deadline) {
+			await sleep(1000);
+			const polled = await call("GET", `/v1/fleet/servers/${encodeURIComponent(request.job)}/commands/${encodeURIComponent(commandId)}`);
+			if (polled.status === 404) {
+				view = { ...view, state: "expired" };
+				break;
+			}
+			view = polled.body;
+		}
+		const outcome = classify(view);
+		const r = obj(view.result);
+		const ms = typeof r.ms === "number" ? r.ms : typeof view.ms === "number" ? view.ms : undefined;
+		log(outcome.outcome, ms, outcome.code === 0 ? undefined : (outcome.message ?? (typeof r.error === "string" ? r.error : undefined)));
+		if (isJson()) {
+			emitJson(view);
+			return outcome.code;
+		}
+		for (const line of renderResult(view)) info(line);
+		if (outcome.code === 2) console.error(red(`refused: ${outcome.outcome.slice("refused:".length)}${outcome.message ? `: ${outcome.message}` : ""}`));
+		else if (outcome.code === 1 && view.state !== "done") console.error(red(`error: ${outcome.message ?? outcome.outcome}`));
 		return outcome.code;
+	} catch (error) {
+		if (!logged) log("unknown", undefined, (error as Error).message);
+		throw error;
 	}
-	for (const line of renderResult(view)) info(line);
-	if (outcome.code === 2) console.error(red(`refused: ${outcome.outcome.slice("refused:".length)}${outcome.message ? `: ${outcome.message}` : ""}`));
-	else if (outcome.code === 1 && view.state !== "done") console.error(red(`error: ${outcome.message ?? outcome.outcome}`));
-	return outcome.code;
 }
 
 async function grantCommand(args: ParsedArgs, deps: ExecDeps): Promise<number> {

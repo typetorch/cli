@@ -360,6 +360,21 @@ describe("typetorch exec <JobId>", () => {
 		expect(other.err).toContain("another-job only");
 	});
 
+	test("a POST that throws (network, abort, 5xx) still logs the exec as unknown: it may have run", async () => {
+		const proj = project();
+		const backend = fakeBackend({});
+		const throwing = (async (url: string, init?: RequestInit) => {
+			if (init?.method === "POST") throw new Error("socket hang up");
+			return backend.fetch(url, init);
+		}) as unknown as typeof fetch;
+		const done = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(backend, { fetch: throwing })));
+		expect(done.error?.message).toContain("dropped the connection");
+		const log = readExecLog(join(proj.root, ".typetorch"));
+		expect(log).toHaveLength(1);
+		expect(log[0]).toMatchObject({ job: JOB, id: ID, source: "return 1", outcome: "unknown" });
+		expect(log[0].error).toContain("dropped the connection");
+	});
+
 	test("closed or unknown servers are refused before anything is signed", async () => {
 		const proj = project();
 		const closed = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(fakeBackend({ state: "closed" }))));
