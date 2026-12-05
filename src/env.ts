@@ -33,8 +33,9 @@
  *
  * The TypeTorch backend (backend.ts): TYPETORCH_API_KEY = the backend's GAME key (write-only: game servers and the CLI's
  * alerts post with it; it goes into the signed settings record), TYPETORCH_ADMIN_TOKEN = its admin token (reads, the
- * owner list; it never leaves this PC). Old names, read for one release with a warning: TYPETORCH_FLEET_TOKEN (the admin
- * token) and TYPETORCH_FLEET_INGEST_TOKEN (the game key).
+ * owner list; it never leaves this PC). TYPETORCH_FLEET_KEY is an alias of TYPETORCH_API_KEY (the backend's newer name,
+ * plans/38: the "fleet key"). Old names, read for one release with a warning: TYPETORCH_FLEET_TOKEN (the admin token) and
+ * TYPETORCH_FLEET_INGEST_TOKEN (the game key).
  */
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -69,6 +70,11 @@ export const NOTIFY_KEY_VAR = "OPENCLOUD_NOTIFY_KEY";
 
 /** The TypeTorch backend's game key (write-only; what game servers hold in the settings record). */
 export const BACKEND_KEY_VAR = "TYPETORCH_API_KEY";
+/**
+ * Backend plans/38's newer name of the same key (the "fleet key", in the backend's built-in group `fleet`). Read as an
+ * alias of TYPETORCH_API_KEY; the CLI keeps writing TYPETORCH_API_KEY (an older backend reads only that name).
+ */
+export const FLEET_KEY_VAR = "TYPETORCH_FLEET_KEY";
 /** The TypeTorch backend's admin token (reads, the owner list). */
 export const ADMIN_TOKEN_VAR = "TYPETORCH_ADMIN_TOKEN";
 /** CLI 0.7-0.8 names of the backend's two secrets: still read in CLI 0.9 (one release), with a warning. */
@@ -98,6 +104,7 @@ export const SECRET_VARS: readonly string[] = [
 	...Object.values(JOB_KEY_VARS),
 	NOTIFY_KEY_VAR,
 	BACKEND_KEY_VAR,
+	FLEET_KEY_VAR,
 	ADMIN_TOKEN_VAR,
 	...Object.keys(LEGACY_BACKEND_VARS),
 	LEGACY_SIGNING_KEY_VAR,

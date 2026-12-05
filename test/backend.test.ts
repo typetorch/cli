@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "../src/args";
 import { backendCredentials, ownersOf, putAccessList } from "../src/backend";
+import { configRows } from "../src/commands/doctor";
 import { accessCommand, accessFlags } from "../src/commands/access";
 import { analyticsDials, backendCommand, backendFlags } from "../src/commands/backend";
 import { settingsCommand, settingsFlags } from "../src/commands/settings";
@@ -85,6 +86,16 @@ describe("backend setup", () => {
 		expect(done.out).not.toContain(ADMIN);
 		// The checks were GETs with the right roles, then one PUT.
 		expect(server.calls.filter((c) => c.method !== "GET").map((c) => `${c.method} ${c.path}`)).toEqual(["PUT /v1/access"]);
+	});
+
+	test("TYPETORCH_FLEET_KEY alone (the alias): the same value goes into backend.key and fleet.token", async () => {
+		const proj = project({}, { TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN, OPENCLOUD_API_KEY: "fake-open-cloud-key-0000" });
+		const cloud = fakeDataStoreCloud();
+		const done = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer: newSigner(), fetch: fakeServer().fetch }));
+		expect(done.error).toBeUndefined();
+		expect(bodyOf(cloud).backend.key).toBe(INGEST);
+		expect(bodyOf(cloud).fleet).toEqual({ url: HOST, token: INGEST });
+		expect(done.out).not.toContain(INGEST);
 	});
 
 	test("a dead address writes nothing; --force writes it with warnings; the admin token as the key is refused even with --force (M2)", async () => {
@@ -241,6 +252,44 @@ describe("the backend's secrets", () => {
 		const alone = backendCredentials(settingsWith({ TYPETORCH_API_KEY: "roblox-open-cloud-key-0000" }));
 		expect(alone.key).toBeUndefined();
 		expect(alone.refused).toContain("rename it to OPENCLOUD_API_KEY");
+	});
+});
+
+describe("TYPETORCH_FLEET_KEY (backend plans/38): an alias of TYPETORCH_API_KEY", () => {
+	const settingsWith = (env: Record<string, string>) => new Settings({ startDir: mkdtempSync(join(tmpdir(), "tt-creds-")), env });
+	test("read when TYPETORCH_API_KEY isn't set; the same value under both names is a note; two values are refused", () => {
+		const alias = backendCredentials(settingsWith({ TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN }));
+		expect(alias.key).toMatchObject({ name: "TYPETORCH_FLEET_KEY", value: INGEST });
+		expect(alias.refused).toBeUndefined();
+		expect(alias.notes).toEqual([]);
+		const both = backendCredentials(settingsWith({ TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_API_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN }));
+		expect(both.key).toMatchObject({ name: "TYPETORCH_API_KEY", value: INGEST });
+		expect(both.notes.join("\n")).toContain("two names");
+		const two = backendCredentials(settingsWith({ TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_API_KEY: "another-fleet-key-0123456789abcdef", TYPETORCH_ADMIN_TOKEN: ADMIN }));
+		expect(two.key).toBeUndefined();
+		expect(two.refused).toContain("different values");
+		expect(JSON.stringify(two)).not.toContain(INGEST);
+	});
+	test("doctor's Config section says which key is which, in plain words (and never a value)", () => {
+		const rowsFor = (env: Record<string, string>) => {
+			const config = settingsWith(env);
+			return configRows({ config, creds: backendCredentials(config) });
+		};
+		const alias = rowsFor({ TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN });
+		expect(alias.find((r) => r.name === "TYPETORCH_FLEET_KEY")).toMatchObject({ value: "set", note: expect.stringContaining("game servers send data with it") });
+		expect(alias.find((r) => r.name === "TYPETORCH_API_KEY")).toBeUndefined();
+		expect(alias.find((r) => r.name === "TYPETORCH_ADMIN_TOKEN")?.note).toContain("your CLI");
+		const old = rowsFor({ TYPETORCH_API_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN });
+		expect(old.find((r) => r.name === "TYPETORCH_API_KEY")?.note).toContain("the fleet key");
+		const both = rowsFor({ TYPETORCH_API_KEY: INGEST, TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN });
+		expect(both.find((r) => r.name === "TYPETORCH_FLEET_KEY")).toMatchObject({ status: "warn" });
+		expect(JSON.stringify([alias, old, both])).not.toContain(INGEST);
+	});
+	test("a Roblox key under the new name is refused too; alone (no admin token) it is still used (it never meant Open Cloud)", () => {
+		const roblox = backendCredentials(settingsWith({ TYPETORCH_FLEET_KEY: "roblox-open-cloud-key-0000", OPENCLOUD_API_KEY: "roblox-open-cloud-key-0000" }));
+		expect(roblox.key).toBeUndefined();
+		expect(roblox.refused).toContain("never a Roblox key");
+		expect(backendCredentials(settingsWith({ TYPETORCH_FLEET_KEY: INGEST })).key).toMatchObject({ name: "TYPETORCH_FLEET_KEY" });
 	});
 });
 

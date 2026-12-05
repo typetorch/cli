@@ -2,7 +2,7 @@
  * The TypeTorch backend (`@typetorch/backend`, plans/21): one server for fleet status, analytics, error logs, the owner
  * list and the explorer. Its address is typetorch.json `backend.url`; its two secrets live in the game repo's `.env`:
  *
- *   TYPETORCH_API_KEY      the GAME key, write-only. Game servers post heartbeats, events and errors with it (it sits in
+ *   TYPETORCH_API_KEY      the GAME key ("fleet key"; TYPETORCH_FLEET_KEY is an alias, the backend's newer name), write-only. Game servers post heartbeats, events and errors with it (it sits in
  *                          the signed settings record, readable by every server script); the CLI posts alerts with it
  *                          (POST /v1/fleet/alert: auto_rollback, server_stuck).
  *   TYPETORCH_ADMIN_TOKEN  the admin token: reads (servers, reports, alerts) and the owner list (PUT /v1/access). It
@@ -20,8 +20,8 @@
  * Nothing here prints or returns a secret's value.
  */
 import type { Project } from "./config.ts";
-import { ADMIN_TOKEN_VAR, API_KEY_VARS, BACKEND_KEY_VAR, JOB_KEY_VARS, LEGACY_BACKEND_VARS, registerSecret, settings, type Settings } from "./env.ts";
-import { fleetNetworkHint, shortBody } from "./httphints.ts";
+import { ADMIN_TOKEN_VAR, API_KEY_VARS, BACKEND_KEY_VAR, FLEET_KEY_VAR, JOB_KEY_VARS, LEGACY_BACKEND_VARS, registerSecret, settings, type Settings } from "./env.ts";
+import { fleetNetworkHint, safeText, shortBody } from "./httphints.ts";
 import { warn } from "./log.ts";
 import type { AccessLists, SettingsBody } from "./settings.ts";
 
@@ -38,7 +38,7 @@ export interface Credential {
 }
 
 export interface BackendCredentials {
-	/** TYPETORCH_API_KEY: the game key (write-only). */
+	/** TYPETORCH_API_KEY (or its alias TYPETORCH_FLEET_KEY): the game key, the backend's "fleet key" (write-only). */
 	key?: Credential;
 	/** TYPETORCH_ADMIN_TOKEN: the admin token. */
 	admin?: Credential;
@@ -62,6 +62,7 @@ export function backendCredentials(config: Settings = settings()): BackendCreden
 		return { value: found.value, name, source: found.source, ...(legacy ? { legacy: true } : {}) };
 	};
 	const key = credential(BACKEND_KEY_VAR);
+	const alias = credential(FLEET_KEY_VAR);
 	const oldKey = credential(OLD_KEY, true);
 	const admin = credential(ADMIN_TOKEN_VAR);
 	const oldAdmin = credential(OLD_ADMIN, true);
@@ -77,21 +78,34 @@ export function backendCredentials(config: Settings = settings()): BackendCreden
 	}
 
 	// The game key. TYPETORCH_API_KEY was the Roblox Open Cloud key until CLI 0.8: never use one that still looks like it.
-	if (key) {
-		const sameAsRoblox = [...API_KEY_VARS, ...Object.values(JOB_KEY_VARS)].find((name) => config.get(name)?.value === key.value);
-		if (sameAsRoblox) {
-			result.refused = `${BACKEND_KEY_VAR} has the same value as ${sameAsRoblox}: since CLI 0.9 ${BACKEND_KEY_VAR} is the TypeTorch backend's game key, never a Roblox key. Put the backend's key there (or delete ${BACKEND_KEY_VAR})`;
+	// TYPETORCH_FLEET_KEY (backend plans/38) is the same key's newer name: either one, never two different values.
+	const sameAsRoblox = (value: string) => [...API_KEY_VARS, ...Object.values(JOB_KEY_VARS)].find((name) => config.get(name)?.value === value);
+	const twoValues = Boolean(key && alias && key.value !== alias.value);
+	if (twoValues) {
+		result.refused = `${BACKEND_KEY_VAR} and ${FLEET_KEY_VAR} are two names of one key (the backend's fleet key) and hold different values: keep one`;
+	} else if (key) {
+		const roblox = sameAsRoblox(key.value);
+		if (roblox) {
+			result.refused = `${BACKEND_KEY_VAR} has the same value as ${roblox}: since CLI 0.9 ${BACKEND_KEY_VAR} is the TypeTorch backend's game key, never a Roblox key. Put the backend's key there (or delete ${BACKEND_KEY_VAR})`;
 		} else if (oldKey && oldKey.value !== key.value && !admin) {
 			// The CLI 0.8 layout: TYPETORCH_API_KEY = Open Cloud, TYPETORCH_FLEET_INGEST_TOKEN = the backend's write key.
 			result.refused = `${BACKEND_KEY_VAR} and ${OLD_KEY} are both set, with different values: that is the CLI 0.8 layout, where ${BACKEND_KEY_VAR} was the Roblox Open Cloud key. Rename ${BACKEND_KEY_VAR} to OPENCLOUD_API_KEY and ${OLD_KEY} to ${BACKEND_KEY_VAR}`;
-		} else if (!admin && !oldAdmin && !config.first([...API_KEY_VARS, ...Object.values(JOB_KEY_VARS)])) {
+		} else if (!admin && !oldAdmin && !alias && !config.first([...API_KEY_VARS, ...Object.values(JOB_KEY_VARS)])) {
 			result.refused = `${BACKEND_KEY_VAR} is set, but no Open Cloud key and no ${ADMIN_TOKEN_VAR} are: in CLI 0.8 ${BACKEND_KEY_VAR} was the Roblox Open Cloud key. If it is one, rename it to OPENCLOUD_API_KEY; if it is the backend's game key, set ${ADMIN_TOKEN_VAR} next to it`;
 		} else {
 			result.key = key;
+			if (alias) notes.push(`${FLEET_KEY_VAR} and ${BACKEND_KEY_VAR} hold the same key under two names: keep one`);
 			if (oldKey) notes.push(oldKey.value === key.value ? `${OLD_KEY} is the old name of ${BACKEND_KEY_VAR}: delete it` : `${OLD_KEY} is ignored (${BACKEND_KEY_VAR} is set): delete it`);
 		}
+	} else if (alias) {
+		const roblox = sameAsRoblox(alias.value);
+		if (roblox) result.refused = `${FLEET_KEY_VAR} has the same value as ${roblox}: ${FLEET_KEY_VAR} is the TypeTorch backend's fleet key, never a Roblox key. Put the backend's key there (or delete ${FLEET_KEY_VAR})`;
+		else {
+			result.key = alias;
+			if (oldKey) notes.push(oldKey.value === alias.value ? `${OLD_KEY} is the old name of ${FLEET_KEY_VAR}: delete it` : `${OLD_KEY} is ignored (${FLEET_KEY_VAR} is set): delete it`);
+		}
 	}
-	if (!result.key && oldKey) {
+	if (!result.key && oldKey && !twoValues) {
 		result.key = oldKey;
 		notes.push(`${OLD_KEY} is now ${BACKEND_KEY_VAR} (the backend's game key): rename it in ${oldKey.source === "environment" ? "your environment" : oldKey.source} (read under the old name until the next release)`);
 	}
@@ -175,6 +189,12 @@ export async function adminRequest(options: BackendRequestOptions, method: "GET"
 		if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) json = parsed as Record<string, unknown>;
 	} catch {}
 	if (response.status >= 300 && response.status < 400) throw new BackendError(`the backend at ${host} redirects (${response.status}): use the final address in typetorch.json backend.url`, response.status);
+	// A 403 that says why (backend plans/38: "you can't grant permissions you don't hold", "a key in the admin group only")
+	// is a refused request, not necessarily a wrong token: show the backend's reason.
+	if (response.status === 403 && typeof json?.error === "string") {
+		const need = typeof json.need === "string" ? ` (needs ${safeText(json.need).slice(0, 40)}: ${ADMIN_TOKEN_VAR} isn't the admin token, or its key's groups don't give that)` : "";
+		throw new BackendError(`the backend refused this (403): ${safeText(json.error).slice(0, 300)}${need}`, 403, json);
+	}
 	if (response.status === 401 || response.status === 403) throw new BackendError(`the backend refused the admin token (${response.status}): ${ADMIN_TOKEN_VAR} must be the backend's admin token`, response.status, json);
 	return { status: response.status, json, text };
 }
@@ -446,17 +466,31 @@ export async function notifySend(options: BackendRequestOptions, input: { userId
 	return sendResult(await adminJson(options, "POST", "/v1/notify/send", input), "POST /v1/notify/send");
 }
 
-// API keys with roles (plans/31) -----------------------------------------------------------------------------------------
+// API keys in groups (plans/31, backend plans/38) ----------------------------------------------------------------------
 
 export const API_KEY_ROLES = ["game", "lookup", "support", "analyst", "admin"] as const;
 export type ApiKeyRole = (typeof API_KEY_ROLES)[number];
+/** Plans/31's key roles and the built-in group each became (backend plans/38); `game` is the fleet group. */
+export const ROLE_GROUP: Readonly<Record<ApiKeyRole, string>> = { game: "fleet", lookup: "lookup", support: "support", analyst: "analyst", admin: "admin" };
+/** The old role that means exactly these groups, for a backend before groups (it requires `role`). */
+export function roleForGroups(groups: readonly string[]): ApiKeyRole | undefined {
+	if (groups.length !== 1) return undefined;
+	return API_KEY_ROLES.find((role) => ROLE_GROUP[role] === groups[0]);
+}
+
+/** A backend before groups and members (backend plans/38, typetorch/backend#93). */
+export const PREDATES_GROUPS = "this backend predates groups and members (backend plans/38): update it";
 
 export interface CreatedApiKey {
 	id: string;
 	/** The whole key (`ttk_<id>_<secret>`): shown once, registered with the scrubber the moment it arrives. */
 	key: string;
 	name: string;
+	/** Its groups (a backend before groups: the role's group). */
+	groups: string[];
 	role: string;
+	/** What it may do (a backend before groups: its scopes). */
+	permissions: string[];
 	scopes: string[];
 	createdAt: string | number | null;
 	expiresAt: string | number | null;
@@ -465,7 +499,11 @@ export interface CreatedApiKey {
 export interface ApiKeyInfo {
 	id: string;
 	name: string;
+	/** Its groups; from a backend before groups, the role's group (`groupsFromRole`). */
+	groups: string[];
+	groupsFromRole: boolean;
 	role: string;
+	permissions: string[];
 	scopes: string[];
 	createdAt: string | number | null;
 	createdBy: string | null;
@@ -473,49 +511,88 @@ export interface ApiKeyInfo {
 	lastUsedAt: string | number | null;
 	revokedAt: string | number | null;
 	builtIn: boolean;
+	/** A built-in key in plain words (the backend's own line, plans/38). */
+	about?: string;
 }
 
 const stamp = (value: unknown): string | number | null => (typeof value === "string" || typeof value === "number" ? value : null);
-const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : []);
+/** Server strings (names, groups, permissions) cleaned for the terminal. */
+const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((v): v is string => typeof v === "string").map((v) => safeText(v).slice(0, 80)) : []);
+const groupsOf = (json: Record<string, unknown>): { groups: string[]; fromRole: boolean } => {
+	if (Array.isArray(json.groups)) return { groups: strings(json.groups), fromRole: false };
+	const role = typeof json.role === "string" ? (json.role as ApiKeyRole) : undefined;
+	return { groups: role && ROLE_GROUP[role] ? [ROLE_GROUP[role]] : [], fromRole: true };
+};
 
 /**
- * POST /v1/admin/keys { name, role, expiresDays? } (admin) -> 201 with the key, once. The key is registered with the
- * scrubber before anything else is done with the reply, and no error built here ever quotes a successful reply's body.
+ * POST /v1/admin/keys { name, groups, role?, expiresDays? } (access:manage) -> 201 with the key, once. `role` goes along
+ * when the groups are exactly one role's group, so a backend before groups (which requires `role` and ignores `groups`)
+ * makes the same key; any other set gets `groups` alone, and such a backend refuses it (400), never a narrower key. The
+ * key is registered with the scrubber before anything else is done with the reply, and no error built here ever quotes
+ * a successful reply's body.
  */
-export async function createApiKey(options: BackendRequestOptions, input: { name: string; role: ApiKeyRole; expiresDays?: number }): Promise<CreatedApiKey> {
-	const reply = await adminRequest(options, "POST", "/v1/admin/keys", { name: input.name, role: input.role, ...(input.expiresDays !== undefined ? { expiresDays: input.expiresDays } : {}) });
+export async function createApiKey(options: BackendRequestOptions, input: { name: string; groups: string[]; expiresDays?: number }): Promise<CreatedApiKey> {
+	const role = roleForGroups(input.groups);
+	const reply = await adminRequest(options, "POST", "/v1/admin/keys", { name: input.name, groups: input.groups, ...(role ? { role } : {}), ...(input.expiresDays !== undefined ? { expiresDays: input.expiresDays } : {}) });
 	const key = typeof reply.json?.key === "string" ? reply.json.key : undefined;
 	if (key) registerSecret(key);
 	if (reply.status === 200 || reply.status === 201) {
 		const json = reply.json ?? {};
-		if (!key || typeof json.id !== "string") throw new BackendError(`POST /v1/admin/keys answered ${reply.status} without an id and a key (the backend is older or broken); if a key was made, revoke it with \`typetorch keys list\` / \`keys revoke\``, reply.status);
-		return { id: json.id, key, name: typeof json.name === "string" ? json.name : input.name, role: typeof json.role === "string" ? json.role : input.role, scopes: strings(json.scopes), createdAt: stamp(json.createdAt), expiresAt: stamp(json.expiresAt) };
+		if (!key || typeof json.id !== "string") throw new BackendError(`POST /v1/admin/keys answered ${reply.status} without an id and a key (the backend is older or broken); if a key was made, revoke it with \`typetorch apikeys list\` / \`apikeys revoke\``, reply.status);
+		const scopes = strings(json.scopes);
+		const permissions = Array.isArray(json.permissions) ? strings(json.permissions) : scopes;
+		return { id: json.id, key, name: typeof json.name === "string" ? json.name : input.name, groups: groupsOf(json).groups, role: typeof json.role === "string" ? json.role : (role ?? "?"), permissions, scopes, createdAt: stamp(json.createdAt), expiresAt: stamp(json.expiresAt) };
 	}
 	if (reply.status === 404 && !reply.json?.error) throw new BackendError("POST /v1/admin/keys answered 404: the backend predates API keys (update it)", 404);
-	throw new BackendError(`POST /v1/admin/keys answered ${reply.status}: ${key ? "(reply hidden)" : replyError(reply)}`, reply.status);
+	const error = key ? "(reply hidden)" : replyError(reply);
+	// A backend before groups wants `role` and doesn't know these groups: no key was made.
+	if (reply.status === 400 && !role && /^role is one of/.test(error)) {
+		throw new BackendError(`${PREDATES_GROUPS}; it only makes keys in one of the groups ${API_KEY_ROLES.map((r) => ROLE_GROUP[r]).join(", ")} (one group per key). No key was made`, 400);
+	}
+	throw new BackendError(`POST /v1/admin/keys answered ${reply.status}: ${error}`, reply.status);
 }
 
-/** GET /v1/admin/keys[?all=1] (admin): the keys (no hash, no secret), built-in env tokens included. */
+/** GET /v1/admin/keys[?all=1] (access:manage): the keys (no hash, no secret), built-in env tokens included. */
 export async function listApiKeys(options: BackendRequestOptions, all = false): Promise<ApiKeyInfo[]> {
 	const json = await adminJson(options, "GET", `/v1/admin/keys${all ? "?all=1" : ""}`);
 	const keys = Array.isArray(json.keys) ? json.keys : [];
 	return keys
 		.filter((k): k is Record<string, unknown> => typeof k === "object" && k !== null && !Array.isArray(k))
-		.map((k) => ({
-			id: String(k.id ?? "?"),
-			name: typeof k.name === "string" ? k.name : "",
-			role: typeof k.role === "string" ? k.role : "?",
-			scopes: strings(k.scopes),
-			createdAt: stamp(k.createdAt),
-			createdBy: typeof k.createdBy === "string" ? k.createdBy : null,
-			expiresAt: stamp(k.expiresAt),
-			lastUsedAt: stamp(k.lastUsedAt),
-			revokedAt: stamp(k.revokedAt),
-			builtIn: k.builtIn === true,
-		}));
+		.map((k) => {
+			const { groups, fromRole } = groupsOf(k);
+			const scopes = strings(k.scopes);
+			return {
+				id: String(k.id ?? "?"),
+				name: typeof k.name === "string" ? k.name : "",
+				groups,
+				groupsFromRole: fromRole,
+				role: typeof k.role === "string" ? k.role : "?",
+				permissions: Array.isArray(k.permissions) ? strings(k.permissions) : scopes,
+				scopes,
+				createdAt: stamp(k.createdAt),
+				createdBy: typeof k.createdBy === "string" ? k.createdBy : null,
+				expiresAt: stamp(k.expiresAt),
+				lastUsedAt: stamp(k.lastUsedAt),
+				revokedAt: stamp(k.revokedAt),
+				builtIn: k.builtIn === true,
+				...(typeof k.about === "string" ? { about: safeText(k.about).slice(0, 300) } : {}),
+			};
+		});
 }
 
-/** DELETE /v1/admin/keys/{id} (admin) -> { ok, id, revokedAt }. */
+/**
+ * PATCH /v1/admin/keys/{id} { groups } (access:manage, backend plans/38): a key's new groups; the key itself doesn't
+ * change. A backend before groups answers 405 (DELETE only there).
+ */
+export async function updateApiKeyGroups(options: BackendRequestOptions, id: string, groups: string[]): Promise<{ id: string; groups: string[]; permissions: string[] }> {
+	const reply = await adminRequest(options, "PATCH", `/v1/admin/keys/${encodeURIComponent(id)}`, { groups });
+	if (reply.status === 405) throw new BackendError(`${PREDATES_GROUPS}; there a key's role can't change: revoke it and create another`, 405);
+	if (reply.status !== 200 || !reply.json) throw new BackendError(`PATCH /v1/admin/keys/${id} answered ${reply.status}: ${replyError(reply)}`, reply.status, reply.json);
+	const key = typeof reply.json.key === "object" && reply.json.key !== null ? (reply.json.key as Record<string, unknown>) : {};
+	return { id: typeof key.id === "string" ? key.id : id, groups: strings(key.groups), permissions: strings(key.permissions) };
+}
+
+/** DELETE /v1/admin/keys/{id} (access:manage) -> { ok, id, revokedAt }. */
 export async function revokeApiKey(options: BackendRequestOptions, id: string): Promise<{ id: string; revokedAt: string | number | null }> {
 	const json = await adminJson(options, "DELETE", `/v1/admin/keys/${encodeURIComponent(id)}`);
 	return { id: typeof json.id === "string" ? json.id : id, revokedAt: stamp(json.revokedAt) };

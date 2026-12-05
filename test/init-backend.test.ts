@@ -378,6 +378,16 @@ describe("backend phase", () => {
 		expect(second.key).toBe(first.key);
 	});
 
+	test("keys: TYPETORCH_FLEET_KEY (the alias) is used as the fleet key: nothing generated for it, no TYPETORCH_API_KEY line written", () => {
+		const dir = gameDir();
+		const fleet = "f".repeat(64);
+		writeFileSync(join(dir, ".env"), `TYPETORCH_FLEET_KEY=${fleet}\n`);
+		const keys = ensureBackendKeys(context(dir, fakes([])));
+		expect(keys.key).toBe(fleet);
+		expect(keys.generated).toEqual(["TYPETORCH_ADMIN_TOKEN"]);
+		expect(readFileSync(join(dir, ".env"), "utf8")).not.toContain("TYPETORCH_API_KEY");
+	});
+
 	test("keys: a short existing key is never replaced", () => {
 		const dir = gameDir();
 		writeFileSync(join(dir, ".env"), "TYPETORCH_API_KEY=short\n");

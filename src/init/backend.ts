@@ -15,7 +15,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { ADMIN_TOKEN_VAR, BACKEND_KEY_VAR, Settings, registerSecret, useSettings } from "../env.ts";
+import { ADMIN_TOKEN_VAR, BACKEND_KEY_VAR, FLEET_KEY_VAR, Settings, registerSecret, useSettings } from "../env.ts";
 import { DOCS } from "../tui.ts";
 import { configFlag, slugify, upsertDotEnv, type InitContext } from "./common.ts";
 import { chooseHostname, COOLIFY_ENV_FILE, coolifyBackend } from "./coolify.ts";
@@ -34,9 +34,11 @@ export function ensureBackendKeys(ctx: InitContext): { key: string; admin: strin
 	const values: Record<string, string> = {};
 	const out: Record<string, string> = {};
 	for (const name of [BACKEND_KEY_VAR, ADMIN_TOKEN_VAR]) {
-		const have = current.get(name)?.value;
+		// TYPETORCH_FLEET_KEY is an alias of TYPETORCH_API_KEY (backend plans/38): one set under it is used, not replaced.
+		const found = name === BACKEND_KEY_VAR ? current.first([BACKEND_KEY_VAR, FLEET_KEY_VAR]) : current.first([name]);
+		const have = found?.value;
 		// A short one may be what a running backend uses: never replaced without the user removing it.
-		if (have && have.length < 32) throw new Error(`${name} in ${current.get(name)!.source} is shorter than 32 characters. A backend may be using it, so it is not replaced: delete that line to have new keys generated, or set one of 32 characters or more, then run \`typetorch init\` again`);
+		if (have && have.length < 32) throw new Error(`${found!.name} in ${found!.source} is shorter than 32 characters. A backend may be using it, so it is not replaced: delete that line to have new keys generated, or set one of 32 characters or more, then run \`typetorch init\` again`);
 		if (have) out[name] = have;
 		else values[name] = out[name] = randomBytes(32).toString("hex");
 		registerSecret(out[name]);
@@ -207,11 +209,13 @@ async function existingBackend(ctx: InitContext): Promise<void> {
 	const current = new Settings({ gameDir: ctx.dir, env: deps.env });
 	const values: Record<string, string> = {};
 	for (const [name, what] of [
-		[BACKEND_KEY_VAR, "the backend's game key (TYPETORCH_API_KEY on the server)"],
+		[BACKEND_KEY_VAR, "the backend's fleet key (TYPETORCH_API_KEY or TYPETORCH_FLEET_KEY on the server)"],
 		[ADMIN_TOKEN_VAR, "the backend's admin token (TYPETORCH_ADMIN_TOKEN on the server)"],
 	] as const) {
-		if (current.get(name)) {
-			tui.note(`${name} is already set in ${current.get(name)!.source}`);
+		// TYPETORCH_FLEET_KEY is an alias of TYPETORCH_API_KEY (backend plans/38).
+		const found = name === BACKEND_KEY_VAR ? current.first([BACKEND_KEY_VAR, FLEET_KEY_VAR]) : current.first([name]);
+		if (found) {
+			tui.note(`${found.name} is already set in ${found.source}`);
 			continue;
 		}
 		const value = await tui.secret(`Paste ${what}`, { validate: (t) => (t.length < 32 ? "32 characters or more" : undefined) });
