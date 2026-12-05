@@ -516,7 +516,8 @@ export interface ApiKeyInfo {
 }
 
 const stamp = (value: unknown): string | number | null => (typeof value === "string" || typeof value === "number" ? value : null);
-const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : []);
+/** Server strings (names, groups, permissions) cleaned for the terminal. */
+const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((v): v is string => typeof v === "string").map((v) => safeText(v).slice(0, 80)) : []);
 const groupsOf = (json: Record<string, unknown>): { groups: string[]; fromRole: boolean } => {
 	if (Array.isArray(json.groups)) return { groups: strings(json.groups), fromRole: false };
 	const role = typeof json.role === "string" ? (json.role as ApiKeyRole) : undefined;
@@ -574,7 +575,7 @@ export async function listApiKeys(options: BackendRequestOptions, all = false): 
 				lastUsedAt: stamp(k.lastUsedAt),
 				revokedAt: stamp(k.revokedAt),
 				builtIn: k.builtIn === true,
-				...(typeof k.about === "string" ? { about: k.about } : {}),
+				...(typeof k.about === "string" ? { about: safeText(k.about).slice(0, 300) } : {}),
 			};
 		});
 }

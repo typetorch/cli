@@ -209,11 +209,13 @@ async function existingBackend(ctx: InitContext): Promise<void> {
 	const current = new Settings({ gameDir: ctx.dir, env: deps.env });
 	const values: Record<string, string> = {};
 	for (const [name, what] of [
-		[BACKEND_KEY_VAR, "the backend's game key (TYPETORCH_API_KEY on the server)"],
+		[BACKEND_KEY_VAR, "the backend's fleet key (TYPETORCH_API_KEY or TYPETORCH_FLEET_KEY on the server)"],
 		[ADMIN_TOKEN_VAR, "the backend's admin token (TYPETORCH_ADMIN_TOKEN on the server)"],
 	] as const) {
-		if (current.get(name)) {
-			tui.note(`${name} is already set in ${current.get(name)!.source}`);
+		// TYPETORCH_FLEET_KEY is an alias of TYPETORCH_API_KEY (backend plans/38).
+		const found = name === BACKEND_KEY_VAR ? current.first([BACKEND_KEY_VAR, FLEET_KEY_VAR]) : current.first([name]);
+		if (found) {
+			tui.note(`${found.name} is already set in ${found.source}`);
 			continue;
 		}
 		const value = await tui.secret(`Paste ${what}`, { validate: (t) => (t.length < 32 ? "32 characters or more" : undefined) });

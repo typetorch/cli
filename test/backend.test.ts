@@ -88,6 +88,16 @@ describe("backend setup", () => {
 		expect(server.calls.filter((c) => c.method !== "GET").map((c) => `${c.method} ${c.path}`)).toEqual(["PUT /v1/access"]);
 	});
 
+	test("TYPETORCH_FLEET_KEY alone (the alias): the same value goes into backend.key and fleet.token", async () => {
+		const proj = project({}, { TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN, OPENCLOUD_API_KEY: "fake-open-cloud-key-0000" });
+		const cloud = fakeDataStoreCloud();
+		const done = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer: newSigner(), fetch: fakeServer().fetch }));
+		expect(done.error).toBeUndefined();
+		expect(bodyOf(cloud).backend.key).toBe(INGEST);
+		expect(bodyOf(cloud).fleet).toEqual({ url: HOST, token: INGEST });
+		expect(done.out).not.toContain(INGEST);
+	});
+
 	test("a dead address writes nothing; --force writes it with warnings; the admin token as the key is refused even with --force (M2)", async () => {
 		const proj = project();
 		const cloud = fakeDataStoreCloud();
