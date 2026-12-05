@@ -233,7 +233,7 @@ function fakeBackend(options: { server?: unknown; state?: string; result?: unkno
 	const calls: Call[] = [];
 	let polls = 0;
 	const answer = () => (options.failed ? { id: "cmd-1", state: "failed", error: options.failed } : { id: "cmd-1", state: "done", ms: 30, result: options.result ?? { ok: true, returns: [1], output: [], ms: 3 } });
-	const fetch = (async (url: string, init?: RequestInit) => {
+	const fakeFetch = (async (url: string, init?: RequestInit) => {
 		const u = new URL(url);
 		const call: Call = { method: init?.method ?? "GET", path: u.pathname, auth: (init?.headers as Record<string, string>)?.authorization };
 		if (init?.body) call.body = JSON.parse(String(init.body));
@@ -250,7 +250,7 @@ function fakeBackend(options: { server?: unknown; state?: string; result?: unkno
 		}
 		return json(404, { error: "not found" });
 	}) as unknown as typeof fetch;
-	return { fetch, calls, polls: () => polls };
+	return { fetch: fakeFetch, calls, polls: () => polls };
 }
 
 async function run(proj: Project, fn: () => Promise<number>, json = false): Promise<{ code?: number; out: string; err: string; error?: Error }> {
