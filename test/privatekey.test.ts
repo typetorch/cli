@@ -26,6 +26,10 @@ import {
 	readPrivateKeyFile,
 } from "../src/privatekey";
 import { dir, fakeCloud, hasLune, kernelSecretsSlotsFile, lune, makeDeps, place, quiet } from "./fixtures/kernel-luau/lune-cloud";
+import { runLunePatch, runLuneVerify, summaryLines, writeLuneScript } from "../src/kernelpatch";
+import { patchPlace, PlaceFile, summarizePlace, verifyPatch, type SlotRef } from "../src/placepatch";
+import { readRbxm } from "../src/rbxm";
+import { resolve } from "node:path";
 
 afterEach(() => setOutputMode({ json: false, verbose: false }));
 
@@ -238,5 +242,84 @@ describe.skipIf(!hasLune)("the luau engine with the secrets slot (fake Open Clou
 		expect(results.length).toBeGreaterThanOrEqual(3); // check, save, verify
 		expect(everything).not.toContain(key);
 		expect(everything.toUpperCase()).not.toContain(key.toUpperCase());
+	});
+});
+
+// The splice and lune engines (--place-file): a kernel place built with Rojo from the stamped project, as kernel deploy
+// builds it, patched into a game place. The key lands in the patched place and in nothing printed or recorded.
+const rojo = process.env.TYPETORCH_ROJO || "rojo";
+const placeDir = mkdtempSync(join(tmpdir(), "tt-privkey-place-"));
+writeFileSync(join(placeDir, "rokit.toml"), '[tools]\nlune = "lune-org/lune@0.10.5"\nrojo = "rojo-rbx/rojo@7.6.1"\n');
+const madeFixtures = Bun.spawnSync([lune, "run", resolve(import.meta.dir, "fixtures", "kernel-patch", "make-fixtures.luau"), placeDir], { cwd: placeDir, stdout: "pipe", stderr: "pipe" });
+const canBuild = madeFixtures.exitCode === 0 && Bun.spawnSync([rojo, "--version"], { cwd: placeDir, stdout: "pipe", stderr: "pipe" }).exitCode === 0;
+if (!canBuild) console.warn("private key place tests skipped: Lune or Rojo didn't run");
+
+describe.skipIf(!canBuild)("the splice and lune engines with the secrets slot (Rojo build, --place-file)", () => {
+	const key = "0123456789abcdef".repeat(4);
+	const SECRETS: SlotRef = { service: PRIVATE_SLOT.service, name: PRIVATE_SLOT.name };
+	const slots: SlotRef[] = [{ service: "ServerScriptService", name: "TypeTorchKernel" }, SECRETS];
+	const settings = [{ service: "HttpService", prop: "HttpEnabled" }];
+
+	function kernelPlace(): Uint8Array {
+		const project = addPrivateKeyToProject(
+			{ name: "Kernel", tree: { $className: "DataModel", HttpService: { $className: "HttpService", $properties: { HttpEnabled: true } }, ServerScriptService: { $className: "ServerScriptService", TypeTorchKernel: { $className: "Folder", $attributes: { KernelVersion: "0.5.10" } } } } },
+			key,
+		);
+		writeFileSync(join(placeDir, "k.project.json"), JSON.stringify(project));
+		const built = Bun.spawnSync([rojo, "build", "k.project.json", "-o", "k.rbxl"], { cwd: placeDir, stdout: "pipe", stderr: "pipe" });
+		if (built.exitCode !== 0) throw new Error(`rojo build failed: ${built.stderr.toString()}`);
+		return new Uint8Array(readFileSync(join(placeDir, "k.rbxl")));
+	}
+	const secretsIn = (bytes: Uint8Array) => {
+		const list = readRbxm(bytes);
+		const byReferent = new Map(list.map((i) => [i.referent, i]));
+		return list.filter((i) => i.name === PRIVATE_SLOT.name && byReferent.get(i.parent)?.className === "ServerStorage").map((i) => i.attributes?.[PRIVATE_KEY_ATTRIBUTE]);
+	};
+
+	test("Rojo bakes the attribute; the patched place holds exactly one copy; no report, summary or verifier output carries it", async () => {
+		const kernel = kernelPlace();
+		expect(secretsIn(kernel)).toEqual([key]);
+		const original = new Uint8Array(readFileSync(join(placeDir, "game.rbxl")));
+		const { bytes, report } = patchPlace({ original, kernel, slots, serviceProps: settings, seed: "seed" });
+		expect(secretsIn(bytes)).toEqual([key]);
+		// A second deploy (the key reused) replaces the slot: still one copy.
+		const again = patchPlace({ original: bytes, kernel, slots, serviceProps: settings, seed: "seed" });
+		expect(secretsIn(again.bytes)).toEqual([key]);
+		const ts = verifyPatch(original, bytes, kernel, slots);
+		expect(ts.problems).toEqual([]);
+		writeFileSync(join(placeDir, "patched.rbxl"), bytes);
+		const script = writeLuneScript(placeDir);
+		writeFileSync(join(placeDir, "spec.json"), JSON.stringify({ slots, settings }));
+		const luneCheck = await runLuneVerify(lune, placeDir, script, { original: join(placeDir, "game.rbxl"), patched: join(placeDir, "patched.rbxl"), kernel: join(placeDir, "k.rbxl"), spec: join(placeDir, "spec.json"), out: join(placeDir, "verify.json") });
+		expect(luneCheck.ok).toBe(true);
+		const lunePatch = await runLunePatch(lune, placeDir, script, { original: join(placeDir, "game.rbxl"), kernel: join(placeDir, "k.rbxl"), spec: join(placeDir, "spec.json"), out: join(placeDir, "lune.rbxl") });
+		expect(secretsIn(new Uint8Array(readFileSync(join(placeDir, "lune.rbxl"))))).toEqual([key]);
+		const lines = summaryLines({
+			where: "universe 1, place 2",
+			base: { version: 15, published: true, skipped: [], source: "downloaded", bytes: original.length, seconds: 0.4 },
+			before: summarizePlace(new PlaceFile(original), slots),
+			engine: "splice",
+			report,
+			newKernel: report.newKernel,
+			ts,
+			lune: luneCheck,
+			output: { path: "out.rbxl", bytes: bytes.length },
+		});
+		const everything = [JSON.stringify(report), JSON.stringify(again.report), JSON.stringify(ts), JSON.stringify(luneCheck), JSON.stringify(lunePatch), readFileSync(join(placeDir, "verify.json"), "utf8"), lines.join("\n"), JSON.stringify(summarizePlace(new PlaceFile(bytes), slots))].join("\n");
+		expect(everything).not.toContain(key);
+	});
+
+	test("the real kernel reads the slot by the name the CLI bakes (no drift between the repos)", () => {
+		// The kernel checkout beside the CLI (the TypeTorch root layout), or TYPETORCH_KERNEL_DIR.
+		const kernelCheckout = resolve(import.meta.dir, "..", "..", "kernel");
+		const candidates = [process.env.TYPETORCH_KERNEL_DIR, kernelCheckout].filter((p): p is string => !!p && existsSync(join(p, "src", "server", "Kernel.server.luau")));
+		const reads = candidates.filter((p) => kernelReadsPrivateKey(p));
+		if (reads.length === 0) {
+			console.warn("no kernel checkout with PrivateRecordKey support next to the CLI: the name check is skipped");
+			return;
+		}
+		const source = readFileSync(join(reads[0], "src", "server", "Kernel.server.luau"), "utf8");
+		expect(source).toContain(`FindFirstChild("${PRIVATE_SLOT.name}")`);
+		expect(source).toContain(`GetAttribute("${PRIVATE_KEY_ATTRIBUTE}")`);
 	});
 });
