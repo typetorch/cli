@@ -10,7 +10,7 @@
  *   settings     GET DataStore TypeTorch entry "settings"    the signed settings record (kernel 0.3.8, plans/20): seq, age,
  *                                                             fields, and whether it verifies with your keys; missing or
  *                                                             not signed by your keys = warn
- *   backend      url, healthz, key, admin                    typetorch.json backend.url with TYPETORCH_API_KEY (role game)
+ *   backend      url, healthz, key, admin                    typetorch.json backend.url with TYPETORCH_API_KEY (the fleet key)
  *                                                             and TYPETORCH_ADMIN_TOKEN (role admin) (endpoints.ts, the
  *                                                             checks `backend setup` runs before signing); the record's
  *                                                             backend section too when it differs (its own key), or the old
@@ -47,7 +47,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type ParsedArgs, flagBool, flagString } from "../args.ts";
 import { CONFIG_FILE, findProjectRoot, loadProject, type Project } from "../config.ts";
-import { ADMIN_TOKEN_VAR, API_KEY_VARS, BACKEND_KEY_VAR, NOTIFY_KEY_VAR, CHILD_ENV_VAR, FALLBACK_KEY_FILE_VAR, JOB_KEY_VARS, JOB_SCOPES, KEY_FILE_VAR, LEGACY_BACKEND_VARS, settings, type KeyJob, type Settings } from "../env.ts";
+import { ADMIN_TOKEN_VAR, API_KEY_VARS, BACKEND_KEY_VAR, FLEET_KEY_VAR, NOTIFY_KEY_VAR, CHILD_ENV_VAR, FALLBACK_KEY_FILE_VAR, JOB_KEY_VARS, JOB_SCOPES, KEY_FILE_VAR, LEGACY_BACKEND_VARS, settings, type KeyJob, type Settings } from "../env.ts";
 import { gitInfo } from "../git.ts";
 import { bold, dim, emitJson, green, info, isJson, red, yellow } from "../log.ts";
 import { OpenCloud } from "../opencloud.ts";
@@ -160,7 +160,7 @@ export async function backendChecks(input: BackendCheckInput): Promise<Check[]> 
 	if (configUrl) {
 		const report = await checkBackendEndpoint({ url: configUrl, key: creds.key?.value, admin: creds.admin?.value, requireKey: false, kernelRules: false, parts, ...options });
 		for (const check of reportChecks(report, "backend")) {
-			if (check.name === "backend key" && !creds.key) check.detail = `no ${BACKEND_KEY_VAR}${creds.refused ? ` (${creds.refused})` : ""}: the CLI posts no alerts (auto_rollback, server_stuck) and backend setup can't run`;
+			if (check.name === "backend key" && !creds.key) check.detail = `no ${BACKEND_KEY_VAR} (or ${FLEET_KEY_VAR}), the fleet key${creds.refused ? ` (${creds.refused})` : ""}: the CLI posts no alerts (auto_rollback, server_stuck) and backend setup can't run`;
 			if (check.name === "backend admin" && !creds.admin) {
 				check.status = "warn";
 				check.detail = `no ${ADMIN_TOKEN_VAR}: servers, report, alerts, --wait (auto-rollback) and the owner list are off`;
@@ -327,8 +327,14 @@ export function configRows(input: { proj?: Project; config: Settings; creds: Bac
 	};
 	for (const name of API_KEY_VARS) if (name === "OPENCLOUD_API_KEY" || config.get(name)) secret(name, name === "OPENCLOUD_API_KEY" ? "the shared Open Cloud key" : "alias of OPENCLOUD_API_KEY");
 	for (const job of ["assets", "deploy", "place"] as const) if (config.get(JOB_KEY_VARS[job])) secret(JOB_KEY_VARS[job], `the ${job} job's own Open Cloud key`);
-	secret(BACKEND_KEY_VAR, creds.refused ?? "the backend's game key (write-only)", creds.refused ? "warn" : undefined);
-	secret(ADMIN_TOKEN_VAR, "the backend's admin token");
+	// Which key is which, in plain words (backend plans/38 calls them the fleet key and the admin key).
+	const fleetKey = "the fleet key: game servers send data with it (write-only; backend setup signs it into the settings record)";
+	if (config.get(FLEET_KEY_VAR) && !config.get(BACKEND_KEY_VAR)) secret(FLEET_KEY_VAR, creds.refused ?? `${fleetKey}; the newer name of ${BACKEND_KEY_VAR}`, creds.refused ? "warn" : undefined);
+	else {
+		secret(BACKEND_KEY_VAR, creds.refused ?? fleetKey, creds.refused ? "warn" : undefined);
+		if (config.get(FLEET_KEY_VAR)) secret(FLEET_KEY_VAR, `the newer name of ${BACKEND_KEY_VAR}: keep one of the two`, "warn");
+	}
+	secret(ADMIN_TOKEN_VAR, "the admin key: your CLI reads, changes and manages access with it; it never leaves this PC");
 	for (const [old, current] of Object.entries(LEGACY_BACKEND_VARS)) if (config.get(old)) secret(old, `old name of ${current} (read until the next release)`, "warn");
 	for (const name of PLAIN_VARS) {
 		const found = config.get(name);

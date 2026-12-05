@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "../src/args";
 import { backendCredentials, ownersOf, putAccessList } from "../src/backend";
+import { configRows } from "../src/commands/doctor";
 import { accessCommand, accessFlags } from "../src/commands/access";
 import { analyticsDials, backendCommand, backendFlags } from "../src/commands/backend";
 import { settingsCommand, settingsFlags } from "../src/commands/settings";
@@ -258,6 +259,21 @@ describe("TYPETORCH_FLEET_KEY (backend plans/38): an alias of TYPETORCH_API_KEY"
 		expect(two.key).toBeUndefined();
 		expect(two.refused).toContain("different values");
 		expect(JSON.stringify(two)).not.toContain(INGEST);
+	});
+	test("doctor's Config section says which key is which, in plain words (and never a value)", () => {
+		const rowsFor = (env: Record<string, string>) => {
+			const config = settingsWith(env);
+			return configRows({ config, creds: backendCredentials(config) });
+		};
+		const alias = rowsFor({ TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN });
+		expect(alias.find((r) => r.name === "TYPETORCH_FLEET_KEY")).toMatchObject({ value: "set", note: expect.stringContaining("game servers send data with it") });
+		expect(alias.find((r) => r.name === "TYPETORCH_API_KEY")).toBeUndefined();
+		expect(alias.find((r) => r.name === "TYPETORCH_ADMIN_TOKEN")?.note).toContain("your CLI");
+		const old = rowsFor({ TYPETORCH_API_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN });
+		expect(old.find((r) => r.name === "TYPETORCH_API_KEY")?.note).toContain("the fleet key");
+		const both = rowsFor({ TYPETORCH_API_KEY: INGEST, TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN });
+		expect(both.find((r) => r.name === "TYPETORCH_FLEET_KEY")).toMatchObject({ status: "warn" });
+		expect(JSON.stringify([alias, old, both])).not.toContain(INGEST);
 	});
 	test("a Roblox key under the new name is refused too; alone (no admin token) it is still used (it never meant Open Cloud)", () => {
 		const roblox = backendCredentials(settingsWith({ TYPETORCH_FLEET_KEY: "roblox-open-cloud-key-0000", OPENCLOUD_API_KEY: "roblox-open-cloud-key-0000" }));
