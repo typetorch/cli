@@ -69,6 +69,7 @@ export const backendFlags = {
 	events: "string",
 	recordings: "string",
 	ingest: "string",
+	"inline-secrets": "boolean",
 	...MIGRATE_FLAGS,
 	...KEY_FILE_FLAGS,
 } as const;
@@ -101,6 +102,8 @@ export const BACKEND_USAGE = `typetorch backend setup [--url <https url>] [--ana
                    it the record's is kept
   --flush-seconds  seconds between analytics sends (default: the record's, else the framework's ~15)
   --record-share   share (0-1) of new players whose first session is recorded in detail (default: the record's)
+  --inline-secrets write the keys inline again after \`typetorch settings secrets inline off\` (without it, a token
+                   whose secret the record names stays out of the record)
   Keys: ${BACKEND_KEY_VAR} (the backend's game key) and ${ADMIN_TOKEN_VAR} (its admin token), from the environment
   or the game repo's .env (never printed, never on a command line). Needs both signing keys and the deploy key's
   DataStore read/create/update scopes. Replaces \`fleet setup\` and \`settings set analytics\` (CLI 0.8).
@@ -188,6 +191,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 	const force = flagBool(args, "force");
 	const request = sinkRequest(args);
 	const ingestFlag = ingestRequest(args);
+	const inlineSecrets = flagBool(args, "inline-secrets");
 
 	// The Open Cloud deploy key first: without it nothing can be written (and a CLI 0.8 env, where TYPETORCH_API_KEY was
 	// the Roblox key, gets the rename hint here before anything is sent to the backend).
@@ -228,7 +232,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 			raced = true;
 			return undefined;
 		}
-		return withBackend(body, { url, key, analytics: analyticsDials(body, flags) }, { sink: plan.sink, ingest: ingestFlag });
+		return withBackend(body, { url, key, analytics: analyticsDials(body, flags) }, { sink: plan.sink, ingest: ingestFlag, inlineSecrets });
 	};
 	const sinkLine = plan.sink === "duckdb" ? `analytics: the backend (DuckDB)${request === "duckdb" && basinSinkOf(current) ? ", moved back from Basin" : ""}` : `analytics: Basin (${hostOf(plan.sink.events)})${plan.keep ? ", kept" : ""}`;
 	const ingestLine = ingest ? `ingest: ${hostOf(ingest)}${ingestFlag === undefined ? " (kept)" : ""}` : ingestFlag === null && current.backend?.ingest ? "ingest: removed (events go to the backend)" : undefined;
