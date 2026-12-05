@@ -240,6 +240,7 @@ typetorch branch rm <branch> [--dry-run] [--yes] [--force] [--json]
 		usage: `typetorch kernel deploy [--patch] [--dry-run] [--yes] [--install] [--base published|latest|<n>] [--engine luau|splice|lune]
                         [--place-file <file>] [--timeout <s>] [--kernel <dir>] [--allow-dirty] [--allow-untagged]
                         [--fallback-key-file <path>] [--no-backup] [--loadstring] [--force]
+                        [--private-record-key-file <path>] [--rotate-private-key]
 typetorch kernel deploy --replace-place [--dry-run] [--yes] [--no-backup] [--loadstring] [--force]      (template/test place only: wipes Studio content)
 typetorch kernel restore --version <n> [--dry-run] [--yes] [--force] [--timeout <s>]
 typetorch kernel restore <file.rbxl> [--dry-run] [--yes] [--force]
@@ -251,6 +252,13 @@ typetorch kernel restore <file.rbxl> [--dry-run] [--yes] [--force]
   in <state dir>/payloads/<artifactId>.rbxm by every upload; API keys can't download assets) becomes the backup build,
   ServerStorage.TypeTorchBackup (a kernel slot, refreshed by every kernel deploy, both modes); servers run it only when
   nothing else can run. No kept payload: the place keeps its backup, with a warning. --no-backup skips it.
+  Kernel 0.5.10 (audit S2.1): the universe's PRIVATE RECORD KEY goes in as ServerStorage.TypeTorchKernelSecrets
+  (attribute PrivateRecordKey; a kernel slot, never replicated, never in a DataStore). The kernel MACs the private/<id>
+  records it writes with it, and a reserved server follows a stored non-default branch or pin only when the mac
+  verifies. Made once, kept in ~/.config/typetorch/keys/<universeId>.private-record.key (mode 600; or
+  --private-record-key-file <path>) and reused by every kernel deploy: copy that file to any other machine that deploys
+  the kernel. --rotate-private-key makes a new one (the old file is kept as <file>.old-<time>; reserved servers whose
+  records used the old key boot the default branch). Only the fingerprint is ever printed. Older kernels: not baked.
   4. Patch (default). Base: the place's newest version, which must be published (--base published|latest|<n>). Only
   the kernel slots (the TypeTorch* children of services in place.project.json) and its service settings (HttpEnabled;
   LoadStringEnabled only with --loadstring) change; everything outside the slots is checked unchanged. y/N (or --yes),
