@@ -224,7 +224,9 @@ export async function backendChecks(input: BackendCheckInput): Promise<Check[]> 
 				detail: `in the Secrets Store (secret ${keySecret}): its value can't be read back${creds.key ? `; the checks below use your ${BACKEND_KEY_VAR}, which it should hold` : ""}`,
 			});
 		}
-		if (record) {
+		if (record && keySecret && !creds.key) {
+			checks.push({ name: "record backend", status: "info", detail: `not probed: its key is in secret ${keySecret} and there is no ${BACKEND_KEY_VAR} to check it with` });
+		} else if (record) {
 			const sameAddress = configUrl !== undefined && sameUrl(record.url, configUrl);
 			const sameKey = creds.key !== undefined && record.key === creds.key.value;
 			if (sameAddress && sameKey) {

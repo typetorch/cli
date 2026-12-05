@@ -186,6 +186,7 @@ export async function secretsCommand(args: ParsedArgs, deps: SecretsDeps = {}) {
 			});
 			if (isJson()) return emitJson({ outcome: result.outcome ?? null, seq: result.seq ?? null, secrets: result.after?.secrets ?? {} });
 			for (const line of creatorHubSteps(universeId, needs)) info(line);
+			info(dim("Servers on a kernel / framework that read `secrets` use the secret once it exists (else the inline value). Within a minute check typetorch doctor (live servers) or the heartbeats: a 401 means the pasted value is wrong (the kernel then falls back to the inline key and warns)."));
 			const list = await store();
 			if (list.secrets) {
 				const problems = storeProblems(needs, list.secrets);

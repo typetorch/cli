@@ -16,7 +16,7 @@ import { validateConfig, type Project } from "../src/config";
 import { Settings, useSettings } from "../src/env";
 import { setOutputMode } from "../src/log";
 import { creatorHubSteps, domainCovers, listSecrets, storeProblems, suggestDomain } from "../src/secretstore";
-import { bodyProblems, describeFields, inlineDropped, parseRecord, signSettings, withBackend, type SettingsBody } from "../src/settings";
+import { bodyProblems, describeFields, inlineDropped, maskSecrets, parseRecord, signSettings, withBackend, type SettingsBody } from "../src/settings";
 import { generateSigningKey, parseSigningKey, type DualSigner } from "../src/signing";
 import { fakeDataStoreCloud } from "./fixtures/fake-datastore";
 
@@ -158,6 +158,13 @@ describe("record rules", () => {
 		const basin = withBackend(off, { url: "https://api.example.com", key: KEY }, { sink: { backend: "basin", events: "https://e.ingest.cloudflare.com", recordings: "https://r.ingest.cloudflare.com", token: BASIN } });
 		expect(basin.secrets!["analytics.token"]).toBeUndefined();
 		expect((basin.analytics as Record<string, unknown>).token).toBe(BASIN);
+	});
+	test("masking keeps secret names visible (they are names) and still hides the inline values", () => {
+		const body = { ...baseBody(), secrets: { "backend.key": "tt_key" } } as SettingsBody;
+		const masked = maskSecrets(body) as Record<string, any>;
+		expect(masked.secrets).toEqual({ "backend.key": "tt_key" });
+		expect(masked.backend.key).toContain("hidden");
+		expect(maskSecrets(body.secrets, "secrets")).toEqual({ "backend.key": "tt_key" });
 	});
 	test("describeFields says where the key is, never its value", () => {
 		const body = { ...baseBody(), secrets: { "backend.key": "tt_key" } } as SettingsBody;

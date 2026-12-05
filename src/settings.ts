@@ -416,6 +416,8 @@ const SECRET_KEY = /token|secret|password|apikey|api_key|key$/i;
 export function maskSecrets(value: unknown, key = ""): unknown {
 	if (Array.isArray(value)) return value.map((item) => maskSecrets(item));
 	const object = plainObject(value);
+	// Secrets store: the `secrets` map holds names, never values (its keys end in "key" / "token").
+	if (object && key === "secrets") return { ...object };
 	if (object) {
 		const out: Record<string, unknown> = {};
 		for (const [name, inner] of Object.entries(object)) {
