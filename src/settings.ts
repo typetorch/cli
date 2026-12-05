@@ -91,6 +91,26 @@ export interface BackendSection {
 	ingest?: string;
 	/** Experience notifications (plans/29): the launch-data HMAC keys (`typetorch notify key rotate`). Server only. */
 	notify?: BackendNotify;
+	/** Remote exec (plans/37, kernel 0.6): off unless enabled; "prod" must be named. `typetorch exec enable|disable`. */
+	exec?: BackendExec;
+}
+
+/** `backend.exec`: whether servers run signed exec snippets, and on which rules. */
+export interface BackendExec {
+	enabled: boolean;
+	rules: ("dev" | "prod")[];
+}
+
+/** `backend.exec`'s problems, or []. */
+export function execProblems(value: unknown): string[] {
+	const raw = plainObject(value);
+	if (!raw) return ["backend.exec must be { enabled, rules }"];
+	const problems: string[] = [];
+	if (typeof raw.enabled !== "boolean") problems.push("backend.exec.enabled must be true or false");
+	if (!Array.isArray(raw.rules) || raw.rules.length > 2 || raw.rules.some((r) => r !== "dev" && r !== "prod") || new Set(raw.rules).size !== raw.rules.length) {
+		problems.push('backend.exec.rules must be ["dev"], ["prod"] or ["dev", "prod"]');
+	}
+	return problems;
 }
 
 /** The launch-data HMAC keys: 43-character base64url strings (32 random bytes), `since` = unix seconds of the rotation. */
@@ -231,6 +251,8 @@ export function withBackend(body: SettingsBody, backend: BackendSection, options
 	const url = backend.url.replace(/\/+$/, "");
 	// The notify keys (notify key rotate) stay unless the caller sets them: `backend setup` must not drop them.
 	const notify = backend.notify ?? body.backend?.notify;
+	// So does remote exec (typetorch exec enable|disable).
+	const exec = backend.exec ?? body.backend?.exec;
 	const ingest = options.ingest === null ? undefined : (options.ingest ?? backend.ingest ?? body.backend?.ingest)?.replace(/\/+$/, "");
 	const section: BackendSection = {
 		url,
@@ -238,6 +260,7 @@ export function withBackend(body: SettingsBody, backend: BackendSection, options
 		...(ingest ? { ingest } : {}),
 		...(backend.analytics && Object.keys(backend.analytics).length ? { analytics: { ...backend.analytics } } : {}),
 		...(notify ? { notify: JSON.parse(JSON.stringify(notify)) as BackendNotify } : {}),
+		...(exec ? { exec: { enabled: exec.enabled, rules: [...exec.rules] } } : {}),
 	};
 	const next: SettingsBody = { ...body, backend: section };
 	delete next.fleet;
@@ -293,6 +316,7 @@ export function backendProblems(value: unknown, secrets?: unknown): string[] {
 		}
 	}
 	if (raw.notify !== undefined) problems.push(...notifyProblems(raw.notify));
+	if (raw.exec !== undefined) problems.push(...execProblems(raw.exec));
 	if (raw.ingest !== undefined && (typeof raw.ingest !== "string" || !/^https:\/\/[A-Za-z0-9.-]+[A-Za-z0-9:\-./_]*$/.test(raw.ingest) || raw.ingest.length > 300 || /\/v1(\/|$)/.test(new URL(raw.ingest).pathname))) {
 		problems.push("backend.ingest must be the ingest servers' https base address");
 	}
@@ -497,6 +521,8 @@ export function describeFields(body: SettingsBody): string[] {
 		if (body.backend.ingest !== undefined) lines.push(`ingest         ${hostOf(body.backend.ingest)} (events; the rest goes to the backend)`);
 		const keys = body.backend.notify?.keys;
 		if (keys) lines.push(`notify keys    set (hidden) since ${typeof keys.since === "number" ? new Date(keys.since * 1000).toISOString() : "?"}${keys.previous ? ", previous kept" : ""}`);
+		const exec = body.backend.exec;
+		if (exec) lines.push(`remote exec    ${exec.enabled ? `on (${Array.isArray(exec.rules) ? exec.rules.join(" + ") : "?"} rules)` : "off"}`);
 	}
 	if (body.fleet) {
 		const same = body.backend && body.fleet.url === body.backend.url && body.fleet.token === body.backend.key;

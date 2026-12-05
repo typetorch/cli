@@ -141,6 +141,8 @@ export interface CaptureOptions {
 	cwd: string;
 	/** The child's whole environment (PATH is looked up in it). */
 	env: Record<string, string>;
+	/** Kill the child after this many ms (exit 124, like `timeout`). */
+	timeoutMs?: number;
 }
 
 function exitCodeOf(code: number | null, signal: NodeJS.Signals | null): number {
@@ -169,13 +171,16 @@ export function captureAsync(cmd: readonly string[], options: CaptureOptions): P
 		child.stdout?.on("data", (chunk: Buffer) => out.push(chunk));
 		child.stderr?.on("data", (chunk: Buffer) => err.push(chunk));
 		let failure: Error | undefined;
+		let timedOut = false;
+		const timer = options.timeoutMs !== undefined ? setTimeout(() => ((timedOut = true), child.kill()), options.timeoutMs) : undefined;
 		child.on("error", (error) => {
 			failure = error;
 		});
 		child.on("close", (code, signal) => {
+			if (timer) clearTimeout(timer);
 			const stderr = Buffer.concat(err).toString("utf8");
 			done({
-				exitCode: failure && code === null ? 127 : exitCodeOf(code, signal),
+				exitCode: timedOut ? 124 : failure && code === null ? 127 : exitCodeOf(code, signal),
 				stdout: Buffer.concat(out).toString("utf8"),
 				stderr: failure && !stderr ? String(failure.message) : stderr,
 			});
