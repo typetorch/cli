@@ -244,6 +244,29 @@ describe("the backend's secrets", () => {
 	});
 });
 
+describe("TYPETORCH_FLEET_KEY (backend plans/38): an alias of TYPETORCH_API_KEY", () => {
+	const settingsWith = (env: Record<string, string>) => new Settings({ startDir: mkdtempSync(join(tmpdir(), "tt-creds-")), env });
+	test("read when TYPETORCH_API_KEY isn't set; the same value under both names is a note; two values are refused", () => {
+		const alias = backendCredentials(settingsWith({ TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN }));
+		expect(alias.key).toMatchObject({ name: "TYPETORCH_FLEET_KEY", value: INGEST });
+		expect(alias.refused).toBeUndefined();
+		expect(alias.notes).toEqual([]);
+		const both = backendCredentials(settingsWith({ TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_API_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN }));
+		expect(both.key).toMatchObject({ name: "TYPETORCH_API_KEY", value: INGEST });
+		expect(both.notes.join("\n")).toContain("two names");
+		const two = backendCredentials(settingsWith({ TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_API_KEY: "another-fleet-key-0123456789abcdef", TYPETORCH_ADMIN_TOKEN: ADMIN }));
+		expect(two.key).toBeUndefined();
+		expect(two.refused).toContain("different values");
+		expect(JSON.stringify(two)).not.toContain(INGEST);
+	});
+	test("a Roblox key under the new name is refused too; alone (no admin token) it is still used (it never meant Open Cloud)", () => {
+		const roblox = backendCredentials(settingsWith({ TYPETORCH_FLEET_KEY: "roblox-open-cloud-key-0000", OPENCLOUD_API_KEY: "roblox-open-cloud-key-0000" }));
+		expect(roblox.key).toBeUndefined();
+		expect(roblox.refused).toContain("never a Roblox key");
+		expect(backendCredentials(settingsWith({ TYPETORCH_FLEET_KEY: INGEST })).key).toMatchObject({ name: "TYPETORCH_FLEET_KEY" });
+	});
+});
+
 describe("cleanup (CLI 0.9)", () => {
 	const cli = (args: string[], cwd: string) => {
 		const result = Bun.spawnSync(["bun", CLI, ...args], { cwd, env: { PATH: process.env.PATH ?? "", PATHEXT: process.env.PATHEXT ?? "", SYSTEMROOT: process.env.SYSTEMROOT ?? "", NO_COLOR: "1" } });

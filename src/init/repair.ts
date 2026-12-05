@@ -7,7 +7,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { loadProject, type Project } from "../config.ts";
-import { ADMIN_TOKEN_VAR, API_KEY_VARS, BACKEND_KEY_VAR, Settings } from "../env.ts";
+import { ADMIN_TOKEN_VAR, API_KEY_VARS, BACKEND_KEY_VAR, FLEET_KEY_VAR, Settings } from "../env.ts";
 import { keyFilePaths } from "../keyfiles.ts";
 import { AGENT_PROMPT_FILE } from "./agent.ts";
 import type { InitContext } from "./common.ts";
@@ -72,7 +72,8 @@ export async function repairChecks(ctx: InitContext): Promise<RepairItem[]> {
 	const url = proj?.config.backend?.url;
 	if (!url) out.push(item("backend", "optional", "none (alerts, automatic rollback and analytics are off)"));
 	else {
-		const missing = [BACKEND_KEY_VAR, ADMIN_TOKEN_VAR].filter((name) => !settings.get(name));
+		// TYPETORCH_FLEET_KEY is an alias of TYPETORCH_API_KEY (backend plans/38).
+		const missing = [BACKEND_KEY_VAR, ADMIN_TOKEN_VAR].filter((name) => !settings.get(name) && !(name === BACKEND_KEY_VAR && settings.get(FLEET_KEY_VAR)));
 		if (missing.length) out.push(item("backend", "broken", `${url}, but ${missing.join(" and ")} missing from .env`));
 		else out.push((await answers(ctx, url)) ? item("backend", "ok", `${url} answers`) : item("backend", "broken", `${url} does not answer /healthz`));
 	}

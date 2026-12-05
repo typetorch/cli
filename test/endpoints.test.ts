@@ -441,6 +441,41 @@ describe("enforcing the checks: what --force can't override (security review M2)
 	});
 });
 
+describe("a backend with groups (plans/38): the permissions decide, not the role", () => {
+	/** A fake whose /v1/auth/check answers `answer` for the key and the admin token alike. */
+	const withCheck = (answer: Record<string, unknown>) => {
+		const base = fakeServer();
+		return (async (input: string | URL | Request, init?: RequestInit) =>
+			new URL(String(input)).pathname === "/v1/auth/check" ? new Response(JSON.stringify({ ok: true, parts: { analytics: true, fleet: true }, ...answer }), { status: 200 }) : base.fetch(input, init)) as typeof fetch;
+	};
+	test("a fleet-only key (ingest:write) passes", async () => {
+		const report = await checkBackendEndpoint({ url: HOST, key: INGEST, fetch: withCheck({ role: "game", permissions: ["ingest:write"], groups: ["fleet"] }) });
+		expect(stepOf(report, "key").ok).toBe(true);
+	});
+	test("role game but a custom group with more (access:manage) is FATAL, --force or not", async () => {
+		const report = await checkBackendEndpoint({ url: HOST, key: INGEST, fetch: withCheck({ role: "game", permissions: ["ingest:write", "access:manage"], groups: ["fleet", "ops"] }) });
+		expect(stepOf(report, "key")).toMatchObject({ ok: false, fatal: true });
+		expect(stepOf(report, "key").detail).toContain("access:manage");
+		expect(stepOf(report, "key").hint).toContain("fleet group alone");
+		expect(() => enforceEndpoints({ reports: [report], what: "settings.backend", force: true })).toThrow(/cannot override/);
+	});
+	test("a key without ingest:write (a lookup key) is fatal; an old backend without permissions still goes by role", async () => {
+		const lookup = await checkBackendEndpoint({ url: HOST, key: INGEST, fetch: withCheck({ role: "lookup", permissions: ["identity:resolve"] }) });
+		expect(stepOf(lookup, "key")).toMatchObject({ ok: false, fatal: true });
+		const noPerms = await checkBackendEndpoint({ url: HOST, key: INGEST, fetch: withCheck({ role: "game" }) });
+		expect(stepOf(noPerms, "key").ok).toBe(true);
+	});
+	test("the admin step: role admin passes; the fleet key and a narrower key are named, not passed", async () => {
+		const admin = await checkBackendEndpoint({ url: HOST, key: INGEST, admin: ADMIN, requireAdmin: true, fetch: withCheck({ role: "admin", permissions: ["ingest:write", "access:manage"] }) });
+		expect(stepOf(admin, "admin").ok).toBe(true);
+		const fleet = await checkBackendEndpoint({ url: HOST, key: INGEST, admin: ADMIN, requireAdmin: true, fetch: withCheck({ role: "game", permissions: ["ingest:write"] }) });
+		expect(stepOf(fleet, "admin").detail).toContain("fleet key");
+		const viewer = await checkBackendEndpoint({ url: HOST, key: INGEST, admin: ADMIN, requireAdmin: true, fetch: withCheck({ role: "web", permissions: ["explorer:read", "analytics:sql"] }) });
+		expect(stepOf(viewer, "admin")).toMatchObject({ ok: false });
+		expect(stepOf(viewer, "admin").detail).toContain("explorer:read");
+	});
+});
+
 describe("server text is safe to print (security review L5)", () => {
 	test("escape sequences and control characters never reach the terminal; Location is scrubbed of the token", async () => {
 		expect(safeText("a\u001b[2J\u001b[31mred\u001b[0m\u0007b\r\nc\u009bd")).toBe("aredb cd");

@@ -2,7 +2,7 @@
  * The TypeTorch backend (`@typetorch/backend`, plans/21): one server for fleet status, analytics, error logs, the owner
  * list and the explorer. Its address is typetorch.json `backend.url`; its two secrets live in the game repo's `.env`:
  *
- *   TYPETORCH_API_KEY      the GAME key, write-only. Game servers post heartbeats, events and errors with it (it sits in
+ *   TYPETORCH_API_KEY      the GAME key ("fleet key"; TYPETORCH_FLEET_KEY is an alias, the backend's newer name), write-only. Game servers post heartbeats, events and errors with it (it sits in
  *                          the signed settings record, readable by every server script); the CLI posts alerts with it
  *                          (POST /v1/fleet/alert: auto_rollback, server_stuck).
  *   TYPETORCH_ADMIN_TOKEN  the admin token: reads (servers, reports, alerts) and the owner list (PUT /v1/access). It
@@ -20,7 +20,7 @@
  * Nothing here prints or returns a secret's value.
  */
 import type { Project } from "./config.ts";
-import { ADMIN_TOKEN_VAR, API_KEY_VARS, BACKEND_KEY_VAR, JOB_KEY_VARS, LEGACY_BACKEND_VARS, registerSecret, settings, type Settings } from "./env.ts";
+import { ADMIN_TOKEN_VAR, API_KEY_VARS, BACKEND_KEY_VAR, FLEET_KEY_VAR, JOB_KEY_VARS, LEGACY_BACKEND_VARS, registerSecret, settings, type Settings } from "./env.ts";
 import { fleetNetworkHint, shortBody } from "./httphints.ts";
 import { warn } from "./log.ts";
 import type { AccessLists, SettingsBody } from "./settings.ts";
@@ -38,7 +38,7 @@ export interface Credential {
 }
 
 export interface BackendCredentials {
-	/** TYPETORCH_API_KEY: the game key (write-only). */
+	/** TYPETORCH_API_KEY (or its alias TYPETORCH_FLEET_KEY): the game key, the backend's "fleet key" (write-only). */
 	key?: Credential;
 	/** TYPETORCH_ADMIN_TOKEN: the admin token. */
 	admin?: Credential;
@@ -62,6 +62,7 @@ export function backendCredentials(config: Settings = settings()): BackendCreden
 		return { value: found.value, name, source: found.source, ...(legacy ? { legacy: true } : {}) };
 	};
 	const key = credential(BACKEND_KEY_VAR);
+	const alias = credential(FLEET_KEY_VAR);
 	const oldKey = credential(OLD_KEY, true);
 	const admin = credential(ADMIN_TOKEN_VAR);
 	const oldAdmin = credential(OLD_ADMIN, true);
@@ -77,21 +78,34 @@ export function backendCredentials(config: Settings = settings()): BackendCreden
 	}
 
 	// The game key. TYPETORCH_API_KEY was the Roblox Open Cloud key until CLI 0.8: never use one that still looks like it.
-	if (key) {
-		const sameAsRoblox = [...API_KEY_VARS, ...Object.values(JOB_KEY_VARS)].find((name) => config.get(name)?.value === key.value);
-		if (sameAsRoblox) {
-			result.refused = `${BACKEND_KEY_VAR} has the same value as ${sameAsRoblox}: since CLI 0.9 ${BACKEND_KEY_VAR} is the TypeTorch backend's game key, never a Roblox key. Put the backend's key there (or delete ${BACKEND_KEY_VAR})`;
+	// TYPETORCH_FLEET_KEY (backend plans/38) is the same key's newer name: either one, never two different values.
+	const sameAsRoblox = (value: string) => [...API_KEY_VARS, ...Object.values(JOB_KEY_VARS)].find((name) => config.get(name)?.value === value);
+	const twoValues = Boolean(key && alias && key.value !== alias.value);
+	if (twoValues) {
+		result.refused = `${BACKEND_KEY_VAR} and ${FLEET_KEY_VAR} are two names of one key (the backend's fleet key) and hold different values: keep one`;
+	} else if (key) {
+		const roblox = sameAsRoblox(key.value);
+		if (roblox) {
+			result.refused = `${BACKEND_KEY_VAR} has the same value as ${roblox}: since CLI 0.9 ${BACKEND_KEY_VAR} is the TypeTorch backend's game key, never a Roblox key. Put the backend's key there (or delete ${BACKEND_KEY_VAR})`;
 		} else if (oldKey && oldKey.value !== key.value && !admin) {
 			// The CLI 0.8 layout: TYPETORCH_API_KEY = Open Cloud, TYPETORCH_FLEET_INGEST_TOKEN = the backend's write key.
 			result.refused = `${BACKEND_KEY_VAR} and ${OLD_KEY} are both set, with different values: that is the CLI 0.8 layout, where ${BACKEND_KEY_VAR} was the Roblox Open Cloud key. Rename ${BACKEND_KEY_VAR} to OPENCLOUD_API_KEY and ${OLD_KEY} to ${BACKEND_KEY_VAR}`;
-		} else if (!admin && !oldAdmin && !config.first([...API_KEY_VARS, ...Object.values(JOB_KEY_VARS)])) {
+		} else if (!admin && !oldAdmin && !alias && !config.first([...API_KEY_VARS, ...Object.values(JOB_KEY_VARS)])) {
 			result.refused = `${BACKEND_KEY_VAR} is set, but no Open Cloud key and no ${ADMIN_TOKEN_VAR} are: in CLI 0.8 ${BACKEND_KEY_VAR} was the Roblox Open Cloud key. If it is one, rename it to OPENCLOUD_API_KEY; if it is the backend's game key, set ${ADMIN_TOKEN_VAR} next to it`;
 		} else {
 			result.key = key;
+			if (alias) notes.push(`${FLEET_KEY_VAR} and ${BACKEND_KEY_VAR} hold the same key under two names: keep one`);
 			if (oldKey) notes.push(oldKey.value === key.value ? `${OLD_KEY} is the old name of ${BACKEND_KEY_VAR}: delete it` : `${OLD_KEY} is ignored (${BACKEND_KEY_VAR} is set): delete it`);
 		}
+	} else if (alias) {
+		const roblox = sameAsRoblox(alias.value);
+		if (roblox) result.refused = `${FLEET_KEY_VAR} has the same value as ${roblox}: ${FLEET_KEY_VAR} is the TypeTorch backend's fleet key, never a Roblox key. Put the backend's key there (or delete ${FLEET_KEY_VAR})`;
+		else {
+			result.key = alias;
+			if (oldKey) notes.push(oldKey.value === alias.value ? `${OLD_KEY} is the old name of ${FLEET_KEY_VAR}: delete it` : `${OLD_KEY} is ignored (${FLEET_KEY_VAR} is set): delete it`);
+		}
 	}
-	if (!result.key && oldKey) {
+	if (!result.key && oldKey && !twoValues) {
 		result.key = oldKey;
 		notes.push(`${OLD_KEY} is now ${BACKEND_KEY_VAR} (the backend's game key): rename it in ${oldKey.source === "environment" ? "your environment" : oldKey.source} (read under the old name until the next release)`);
 	}
