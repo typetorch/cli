@@ -194,7 +194,6 @@ export async function startServe(options: ServeOptions): Promise<RunningServe> {
 	}
 
 	const port = await control.listen(options.controlPorts);
-	const port0 = () => port;
 	// .typetorch/serve.json: where this serve answers, and its children's pids (a later serve stops them if this one
 	// is killed without them: client.ts stopOrphans). Written once the children are added, then on every start/exit.
 	let serveFileReady = false;
@@ -224,11 +223,11 @@ export async function startServe(options: ServeOptions): Promise<RunningServe> {
 	};
 	if (options.remotePort !== undefined) {
 		const dir = options.hubDir ?? hostDir();
-		const port = options.remotePort;
+		const hubPort = options.remotePort;
 		const tunnel = options.remoteTunnel ?? "quick";
 		hubLink = new HubLink({
-			ensure: options.ensureHub ?? (() => ensureHub({ dir, port, tunnel, idleMinutes: options.hubIdleMinutes, log: (level, text) => log("remote", level, text) })),
-			registration: () => ({ ...project0, root, controlPort: port0(), rojoPort: hello().rojoPort, pid: process.pid }),
+			ensure: options.ensureHub ?? (() => ensureHub({ dir, port: hubPort, tunnel, idleMinutes: options.hubIdleMinutes, log: (level, text) => log("remote", level, text) })),
+			registration: () => ({ ...project0, root, controlPort: port, rojoPort: hello().rojoPort, pid: process.pid }),
 			log: (level, text) => log("remote", level, text),
 			onHub: (info) => void share(info),
 		});
