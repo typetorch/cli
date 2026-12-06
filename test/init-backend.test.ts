@@ -567,6 +567,9 @@ describe("backend bless", () => {
 		const { generateSigningKey, parseSigningKey } = await import("../src/signing");
 		const { blessMessage } = await import("../src/backend");
 		const { verify, createPublicKey } = await import("node:crypto");
+		// Output mode is process-wide; this test needs the human (non --json) path whatever ran before it.
+		const { setOutputMode } = await import("../src/log");
+		setOutputMode({ json: false, verbose: false });
 		const dir = gameDir();
 		writeFileSync(join(dir, ".env"), `TYPETORCH_ADMIN_TOKEN=${"a".repeat(64)}\n`);
 		useSettings(new Settings({ gameDir: dir, env: {} }));

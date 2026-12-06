@@ -337,9 +337,12 @@ export class ControlServer {
 					if (typeof id !== "string" || id.length === 0 || id.length > 64) throw new HttpError(400, "id: expected a string");
 					return prefix + id;
 				};
-				if (body && "id" in (body as Record<string, unknown>)) (body as Record<string, unknown>).id = own((body as Record<string, unknown>).id);
+				// Plugin ids only: a Claude route's body.id is the dev-server's prompt id (owned per Roblox user there), and a
+				// prefixed one 404s (audit 2026-12-05, C2).
+				const plugin = url.pathname.startsWith("/tt/plugin/");
+				if (plugin && body && "id" in (body as Record<string, unknown>)) (body as Record<string, unknown>).id = own((body as Record<string, unknown>).id);
 				const id = url.searchParams.get("id");
-				if (id && url.pathname.startsWith("/tt/plugin/")) url.searchParams.set("id", String(own(id)));
+				if (id && plugin) url.searchParams.set("id", String(own(id)));
 				if (url.pathname === "/tt/plugin/hello" && body) (body as Record<string, unknown>).remote = remote;
 			}
 			const gone = new AbortController();
