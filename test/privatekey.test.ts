@@ -80,7 +80,13 @@ describe("the key file", () => {
 		const rotated = ensurePrivateRecordKey({ universeId: 9, path, projectRoot: gameRoot(), rotate: true });
 		expect(rotated.info.state).toBe("rotated");
 		expect(rotated.key).not.toBe(first.key);
+		// Not before the publish: a deploy that stops here leaves the key the live place has, and the next try reuses the new one.
+		expect(readPrivateKeyFile(path, 9).key).toBe(first.key);
+		const again = ensurePrivateRecordKey({ universeId: 9, path, projectRoot: gameRoot(), rotate: true });
+		expect(again.key).toBe(rotated.key);
+		again.commit!();
 		expect(readPrivateKeyFile(path, 9).key).toBe(rotated.key);
+		expect(existsSync(`${path}.new`)).toBe(false);
 		const old = readdirSync(join(path, "..")).filter((name) => name.startsWith("9.private-record.key.old-"));
 		expect(old).toHaveLength(1);
 		expect(JSON.parse(readFileSync(join(path, "..", old[0]), "utf8")).key).toBe(first.key);
@@ -196,6 +202,7 @@ describe.skipIf(!hasLune)("the luau engine with the secrets slot (fake Open Clou
 		const key = "4f1c0e2d3b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeeff0";
 		const slots = [...SLOTS, { service: PRIVATE_SLOT.service, name: PRIVATE_SLOT.name }];
 		const slotsBytes = new Uint8Array(readFileSync(kernelSecretsSlotsFile("kernel-v2", key)));
+		let committed = 0;
 		const input: DeployInput = {
 			universeId: 1,
 			placeId: 2,
@@ -214,6 +221,7 @@ describe.skipIf(!hasLune)("the luau engine with the secrets slot (fake Open Clou
 			blockers: [],
 			reportPath: join(dir, "report-privkey.json"),
 			reportDisplay: "report.json",
+			beforeSave: () => void (committed += 1),
 			logFields: { by: "test", privateRecordKey: { fingerprint: privateKeyFingerprint(key), state: "reused" } },
 		};
 		const cloud = fakeCloud(place("game-installed.rbxl"));
@@ -227,6 +235,9 @@ describe.skipIf(!hasLune)("the luau engine with the secrets slot (fake Open Clou
 		const d = makeDeps(cloud.oc);
 		const { json, error } = await quiet(() => luauDeploy(input, d));
 		expect(error).toBeUndefined();
+		expect(committed).toBe(1);
+		expect((await quiet(() => luauDeploy({ ...input, dryRun: true }, d))).error).toBeUndefined();
+		expect(committed).toBe(1); // a run that doesn't save keeps the old key
 		expect(json).toMatchObject({ placeVersionAfter: 58, verify: { ok: true, problems: [] } });
 		// The saved place holds the key on ServerStorage.TypeTorchKernelSecrets.
 		const reader = join(dir, "read-secret.luau");
@@ -234,7 +245,7 @@ describe.skipIf(!hasLune)("the luau engine with the secrets slot (fake Open Clou
 			reader,
 			`local roblox = require("@lune/roblox")\nlocal fs = require("@lune/fs")\nlocal process = require("@lune/process")\nlocal game = roblox.deserializePlace(fs.readFile(process.args[1]))\nlocal folder = game:GetService("ServerStorage"):FindFirstChild("TypeTorchKernelSecrets")\nprint(if folder then folder:GetAttribute("PrivateRecordKey") else "none")\n`,
 		);
-		const read = Bun.spawnSync([lune, "run", reader, cloud.places.get(58)!], { stdout: "pipe", stderr: "pipe" });
+		const read = Bun.spawnSync([lune, "run", reader, cloud.places.get(58)!], { cwd: dir, stdout: "pipe", stderr: "pipe" });
 		expect(read.stdout.toString().trim()).toBe(key);
 		// Nothing that leaves the place carries it: the task scripts, their results, the records, the JSON document.
 		const report = existsSync(input.reportPath) ? readFileSync(input.reportPath, "utf8") : "";

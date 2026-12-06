@@ -40,7 +40,7 @@
  *      The place version before and after go to `<state dir>/kernel-deploys.jsonl`.
  */
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { flagBool, flagString, UsageError, type ParsedArgs } from "../args.ts";
 import { luneBinary, OUT_DIR, rojoBinary } from "../build.ts";
@@ -441,6 +441,8 @@ interface PreparedKernel {
 	backup: BackupInfo | null;
 	/** Audit S2.1: the private record key baked (its fingerprint, never the key), or why none was. */
 	privateKey: PrivateKeyInfo | { skipped: string };
+	/** A rotated private record key: makes it the key file. Every flow calls it right before it publishes. */
+	commitPrivateKey?: () => void;
 }
 
 /** Steps 1-3: check, identify, build the stamped kernel place (.typetorch/place.rbxl). */
@@ -503,6 +505,8 @@ async function prepareKernel(args: ParsedArgs): Promise<PreparedKernel> {
 	const { project: withBackupOnly, stamped: didStamp } = backup.model ? { project: addBackupToProject(stampedKernel.project, backup.model), stamped: stampedKernel.stamped } : stampedKernel;
 	// Audit S2.1: the private record key, as ServerStorage.TypeTorchKernelSecrets (a slot, replaced by every kernel deploy).
 	const privateKey = preparePrivateKey(args, proj, kernelDir);
+	// The built files hold the key: only this user may open the folder.
+	if (privateKey.key && process.platform !== "win32") chmodSync(join(proj.root, OUT_DIR), 0o700);
 	const withBackup = privateKey.key ? addPrivateKeyToProject(withBackupOnly, privateKey.key) : withBackupOnly;
 	// LoadStringEnabled: the flag decides (the kernel's own place.project.json says false from kernel 0.3.6). Patch mode
 	// applies it only with --loadstring (kernelLayout); --replace-place publishes the stamped value either way.
@@ -519,7 +523,7 @@ async function prepareKernel(args: ParsedArgs): Promise<PreparedKernel> {
 	}
 	const bytes = new Uint8Array(readFileSync(join(proj.root, PLACE_FILE)));
 	info(`  build    ${formatSeconds(watch.timings.build)}  ${relative(proj.root, join(kernelDir, "place.project.json"))} -> ${PLACE_FILE}  ${formatBytes(bytes.length)}`);
-	return { proj, kernelDir, identity, signing, heads, stamped, bytes, watch, where, backup: backup.info ?? null, privateKey: privateKey.info };
+	return { proj, kernelDir, identity, signing, heads, stamped, bytes, watch, where, backup: backup.info ?? null, privateKey: privateKey.info, commitPrivateKey: privateKey.commit };
 }
 
 /**
@@ -527,7 +531,7 @@ async function prepareKernel(args: ParsedArgs): Promise<PreparedKernel> {
  * none for a kernel that doesn't read it (it would leave the folder where game code can read it). Prints one line with
  * the fingerprint; the key itself only goes into the build.
  */
-export function preparePrivateKey(args: ParsedArgs, proj: Pick<Project, "root" | "config">, kernelDir: string, options: { now?: Date } = {}): { key?: string; info: PrivateKeyInfo | { skipped: string } } {
+export function preparePrivateKey(args: ParsedArgs, proj: Pick<Project, "root" | "config">, kernelDir: string, options: { now?: Date } = {}): { key?: string; info: PrivateKeyInfo | { skipped: string }; commit?: () => void } {
 	const rotate = flagBool(args, "rotate-private-key");
 	if (!kernelReadsPrivateKey(kernelDir)) {
 		const skipped = "this kernel doesn't read PrivateRecordKey (kernel 0.5.10+ does): not baked; reserved servers keep trusting their private/<id> records unchecked";
@@ -537,7 +541,7 @@ export function preparePrivateKey(args: ParsedArgs, proj: Pick<Project, "root" |
 	}
 	const dryRun = flagBool(args, "dry-run");
 	const path = privateKeyFilePath(proj.config.universeId, flagString(args, "private-record-key-file"));
-	const { key, info: keyInfo, warnings } = ensurePrivateRecordKey({ universeId: proj.config.universeId, path, projectRoot: proj.root, rotate: rotate && !dryRun, dryRun, now: options.now });
+	const { key, info: keyInfo, warnings, commit } = ensurePrivateRecordKey({ universeId: proj.config.universeId, path, projectRoot: proj.root, rotate: rotate && !dryRun, dryRun, now: options.now });
 	for (const line of warnings) warn(line);
 	const shown = displayPath(proj.root, path);
 	if (dryRun && rotate && keyInfo.state === "reused") info(dim(`  private  --rotate-private-key: a real deploy makes a new key (dry run: the current one is shown)`));
@@ -547,11 +551,11 @@ export function preparePrivateKey(args: ParsedArgs, proj: Pick<Project, "root" |
 		info(`  private  PrivateRecordKey ${keyInfo.fingerprint} (${keyInfo.state === "rotated" ? "ROTATED" : "new"}: ${shown}, mode 600) -> ServerStorage.${PRIVATE_SLOT.name}`);
 		warn(
 			keyInfo.state === "rotated"
-				? "the private record key was rotated: reserved servers whose records were written with the old key boot the default branch (until a dev moves them again)"
+				? "publishing this rotates the private record key: reserved servers whose records were written with the old key boot the default branch (until a dev moves them again)"
 				: `a NEW private record key was made. If this universe's place already has one (a kernel deploy from another machine), stop and copy that machine's ${shown} here instead: with a new key, reserved servers on other branches made before this deploy boot the default branch`,
 		);
 	}
-	return { key, info: keyInfo };
+	return { key, info: keyInfo, commit };
 }
 
 /**
@@ -698,6 +702,7 @@ async function luauFlow(args: ParsedArgs, prepared: PreparedKernel, timeoutSecon
 			yes: flagBool(args, "yes"),
 			timeoutSeconds,
 			blockers: signing.problems,
+			beforeSave: prepared.commitPrivateKey,
 			reportPath,
 			reportDisplay: displayPath(proj.root, reportPath),
 			logFields: {
@@ -900,6 +905,7 @@ async function patchFlow(args: ParsedArgs, prepared: PreparedKernel, engine: "sp
 	if (latest !== base.newest) {
 		throw new KernelCheckError(`the place changed since the patch was made (newest version then v${base.newest}, now v${latest}); nothing published. Run the deploy again to patch the new version`);
 	}
+	prepared.commitPrivateKey?.();
 	await publishPatched({ args, proj, identity, heads, watch, where, bytes: patched, base: base.version, extra: { mode: "patch", engine, backup, backupBuild: prepared.backup, privateRecordKey: prepared.privateKey, firstInstall, patchedSha256: output.sha256, patchedFile: output.path, oldKernelVersion: before.kernel.version ?? null } });
 	if (backup) info(dim(`  restore the previous version: typetorch kernel restore ${backup}`));
 }
@@ -1020,6 +1026,7 @@ async function replacePlaceFlow(args: ParsedArgs, prepared: PreparedKernel) {
 		...(beforeError ? { placeVersionBeforeError: beforeError.slice(0, 300) } : {}),
 		by,
 	};
+	prepared.commitPrivateKey?.();
 	logKernel(stateDir, { event: "kernel-publishing", ...record });
 	let response: any;
 	try {

@@ -11,7 +11,8 @@
  * still verify after it), in a key file beside the signing keys, outside every repo:
  *   ~/.config/typetorch/keys/<universeId>.private-record.key       (--private-record-key-file)
  *   { "v": 1, "kind": "typetorch-private-record-key", "universeId": 123, "key": "<64 lowercase hex>", "createdAt": "<ISO>" }
- * Mode 0600 (folder 0700). `--rotate-private-key` makes a new one (the old file is kept as `<file>.old-<time>`); records
+ * Mode 0600 (folder 0700). `--rotate-private-key` makes a new one: it waits in `<file>.new` until the deploy publishes,
+ * then replaces the file (the old one is kept as `<file>.old-<time>`); records
  * MACed with the old key then fail and their reserved servers boot the default branch once.
  *
  * Nothing here prints, logs or returns the key except `readPrivateKeyFile` / `ensurePrivateRecordKey` (to bake it);
@@ -116,11 +117,12 @@ export function readPrivateKeyFile(path: string, universeId: number): PrivateKey
 }
 
 /**
- * The key to bake: the existing file's (reused), else a new one written now. `rotate` replaces an existing one (kept
- * as `<file>.old-<time>`). `dryRun` never writes: without a file it returns an ephemeral key, and a rotation is only
+ * The key to bake: the existing file's (reused), else a new one written now. `rotate` with an existing file writes the
+ * new key to `<file>.new` (an earlier unpublished one is reused); call `commit` right before publishing: it makes that
+ * file the key file (the old one is kept as `<file>.old-<time>`). `dryRun` never writes: without a file it returns an ephemeral key, and a rotation is only
  * described. Returns the key (to bake; never print it) and what may be shown.
  */
-export function ensurePrivateRecordKey(input: { universeId: number; path: string; projectRoot: string; rotate?: boolean; dryRun?: boolean; now?: Date }): { key: string; info: PrivateKeyInfo; warnings: string[] } {
+export function ensurePrivateRecordKey(input: { universeId: number; path: string; projectRoot: string; rotate?: boolean; dryRun?: boolean; now?: Date }): { key: string; info: PrivateKeyInfo; warnings: string[]; commit?: () => void } {
 	const { universeId, path } = input;
 	const warnings: string[] = [];
 	const exists = existsSync(path);
@@ -131,17 +133,19 @@ export function ensurePrivateRecordKey(input: { universeId: number; path: string
 		return { key: file.key, info: { fingerprint: privateKeyFingerprint(file.key), state: "reused", path, createdAt: file.createdAt }, warnings };
 	}
 	assertOutsideRepos(path, input.projectRoot);
-	const file = newPrivateKeyFile(universeId, input.now);
+	const next = `${path}.new`;
+	const file = exists && existsSync(next) ? readPrivateKeyFile(next, universeId) : newPrivateKeyFile(universeId, input.now);
 	registerSecret(file.key);
 	if (input.dryRun) {
 		return { key: file.key, info: { fingerprint: privateKeyFingerprint(file.key), state: "ephemeral", path, createdAt: file.createdAt }, warnings };
 	}
-	if (exists) {
+	writePrivateKeyFile(exists ? next : path, file);
+	const commit = () => {
 		const stamp = (input.now ?? new Date()).toISOString().replace(/[:.]/g, "-");
 		renameSync(path, `${path}.old-${stamp}`);
-	}
-	writePrivateKeyFile(path, file);
-	return { key: file.key, info: { fingerprint: privateKeyFingerprint(file.key), state: exists ? "rotated" : "new", path, createdAt: file.createdAt }, warnings };
+		renameSync(next, path);
+	};
+	return { key: file.key, info: { fingerprint: privateKeyFingerprint(file.key), state: exists ? "rotated" : "new", path, createdAt: file.createdAt }, warnings, ...(exists ? { commit } : {}) };
 }
 
 /** Whether a kernel checkout reads the key (kernel 0.5.10+): its Kernel.server.luau names the slot. Older kernels never
