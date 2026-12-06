@@ -318,7 +318,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 	let revoked: { id: string } | { hint: string } | undefined;
 	if (newKey && replaced && replaced !== key) {
 		const oldId = keyIdOf(replaced);
-		if (!oldId) revoked = { hint: `the old fleet key came from the server's environment (${BACKEND_KEY_VAR}, maybe ${BACKEND_KEY_VAR}_PREVIOUS): remove it there and restart the backend, or revoke it in typetorch apikeys list if the backend lists it` };
+		if (!oldId) revoked = { hint: `the old fleet key came from the server's environment (${BACKEND_KEY_VAR}): revoke the key named "fleet (from env)" (typetorch apikeys list, then apikeys revoke <id>) and remove ${BACKEND_KEY_VAR} / ${BACKEND_KEY_VAR}_PREVIOUS from the server's environment (an older backend: remove them there and restart it)` };
 		else if (!result.pinged) revoked = { hint: `servers weren't pinged, so they may still use the old key for about a minute: typetorch apikeys revoke ${oldId} after that` };
 		else {
 			const undo = await revokeQuietly(adminOptions!, oldId);
