@@ -13,8 +13,12 @@ import { bold, cyan, dim, emitJson, info, isJson, red, yellow } from "../log.ts"
 import { run } from "../proc.ts";
 import { sleep } from "../runtime.ts";
 import { findRunning } from "../serve/client.ts";
-import { serveDevices, serveLogs, servePairCode, serveRestart, serveStatus, serveStop, serveUnpair, startDetached, studioSend } from "../serve/ops.ts";
+import { describeGrant, hostDir, type DeviceView, type Grant } from "../serve/devices.ts";
+import { Hub, HUB_IDLE_MINUTES, type HubTunnel } from "../serve/hub.ts";
+import { hubProjects, hubStatus, hubStop, resolveProjects, serveDevices, serveGrant, serveLogs, servePairCode, serveRestart, serveStatus, serveStop, serveUnpair, startDetached, studioSend, type ProjectChoice } from "../serve/ops.ts";
+import { pickInteractively } from "../serve/picker.ts";
 import { REMOTE_DEFAULT_PORT } from "../serve/remote.ts";
+import { isInteractiveTerminal } from "../interact.ts";
 import { RECONNECT_LUAU, type CommandKind, type CommandResult, type LogLine, type ServeStatus } from "../serve/protocol.ts";
 import { scripts, startServe } from "../serve/run.ts";
 import { cliRoot, DEV_SERVER_PACKAGE, devServerEnv, findDevServer } from "./remote-claude.ts";
@@ -41,12 +45,17 @@ export const serveFlags = {
 	"claude-user": "string",
 	url: "string",
 	"no-tunnel": "boolean",
+	projects: "maybe",
+	"idle-minutes": "string",
 } as const;
 
 export const SERVE_USAGE = `typetorch serve [--detach] [--project <file>] [--port <n>] [--no-watch] [--no-live] [--with <script,...>] [--dev-branch <b>] [--remote [--remote-port <n>] [--url <your tunnel> | --no-tunnel]] [--claude [--claude-users <ids>]] [--json]
-typetorch serve pair [--url <tunnel URL>] [--claude-user <id or username>] [--json]
+typetorch serve pair [--projects [all|<name,...>]] [--url <tunnel URL>] [--claude-user <id or username>] [--json]
 typetorch serve devices [--json]
+typetorch serve devices grant <device> <all|name,...> [--json]
+typetorch serve devices revoke (<device> | --all) [--json]
 typetorch serve unpair (--name <device> | --all) [--json]
+typetorch serve hub [--remote-port <n>] [--url <your tunnel> | --no-tunnel] [--idle-minutes <n>] | hub status | hub stop
 typetorch serve status [--json]
 typetorch serve stop
 typetorch serve restart <watch|rojo|claude|<script>>
@@ -66,22 +75,35 @@ typetorch serve logs [--studio] [--since <seq>] [--limit <n>] [--follow] [--json
   --port       Rojo's port
   --no-watch   don't run rbxtsc -w (your editor or agent compiles)
   --dev-branch the branch the plugin's "Publish to dev" button deploys hot assets to (default dev; never prod-channel)
-  --remote     also let a Studio on another machine in: serve opens a Cloudflare quick tunnel (cloudflared, installed
-               if missing; no account) to a gateway on 127.0.0.1:${REMOTE_DEFAULT_PORT} (--remote-port) and prints a pairing link
-               to send them. The address changes each time serve starts, so send the new link then. --url <address>: a
-               tunnel you run yourself instead (service http://localhost:${REMOTE_DEFAULT_PORT}); --no-tunnel: just the gateway.
-               Every request needs a device token from pairing; a remote Studio syncs code read-only, reports its state
-               and runs hot asset jobs (dev only), but can't stop serve, drive other Studios or read serve's log
+  --remote     also let Studios on other machines in, through this PC's serve hub: one gateway on 127.0.0.1:${REMOTE_DEFAULT_PORT}
+               (--remote-port) and one tunnel for every project whose serve --remote runs. The first such serve starts
+               the hub in the background (\`typetorch serve hub\`; it exits ${HUB_IDLE_MINUTES} min after the last serve stops,
+               --idle-minutes), the others register with it, and serve prints a pairing link for its project. The hub
+               opens a Cloudflare quick tunnel (cloudflared, installed if missing; no account), whose address changes
+               only when the hub restarts; --url <address>: a named tunnel you run (service http://localhost:${REMOTE_DEFAULT_PORT}),
+               the stable address for a team; --no-tunnel: just the gateway. These settings come from the serve that
+               starts the hub; a later serve's differing ones are ignored (with a warning) until \`serve hub stop\`.
+               Every request needs a device token from pairing and goes only to projects that device is granted; a
+               remote Studio syncs code read-only, reports its state and runs hot asset jobs (dev only), but can't stop
+               serve, drive other Studios or read serve's log
   --claude     also runs remote-claude (typetorch remote-claude, from @typetorch/dev-server) on this machine for the
                plugin's Claude tab: Studio users prompt Claude Code here in Code mode (edits on a copy of this branch, then
                Apply into this checkout for Rojo, Deploy to dev, or Discard; dev-server 0.3.4+). --claude-users <ids>: the Roblox user ids allowed (remembered;
                default: the owners in typetorch.json; a remote helper's id goes there too). A remote-claude you run yourself in
                this repo works as well
-  pair         another one-time pairing link (15 min): the tunnel's address with the code in it (serve's own tunnel, or
-               --url once; remembered). The other person pastes it into the plugin's Remote card; their Studio stays
-               paired for 30 days. --claude-user <id or username>: the Roblox user that device uses the Claude tab as
-               (you choose it, the device can't; a username is looked up on Roblox; without it, no Claude tab)
-  devices      the paired devices; unpair --name <device> (or --all) revokes them
+  pair         a one-time pairing link (15 min): the hub's address with the code in it (its tunnel, or --url once;
+               remembered). Several links can wait at once, each with its own projects and Claude user. The other person
+               pastes it into the plugin's Remote card; their Studio is then paired with this PC (every project it is
+               granted) for 30 days. --projects all|<name,...>: what it may use (names from typetorch.json "project", or
+               <universeId>/<placeId>; all = also projects added later); --projects alone, or none on a terminal with
+               several known projects: a checkbox list of the running and earlier projects; none elsewhere: this game
+               repo's project. --claude-user <id or username>: the Roblox user that device uses the Claude tab as (you
+               choose it, the device can't; a username is looked up on Roblox; without it, no Claude tab)
+  devices      this PC's paired devices and their projects (~/.config/typetorch/serve-devices.json); grant <device>
+               <projects> replaces what one may use, revoke <device> (or --all) unpairs; <device> is its id from the
+               list (or its name when unique). unpair --name <device> | --all does the same as revoke
+  hub          runs the serve hub in the foreground (normally started by serve --remote); hub status: its address,
+               running projects and pending codes; hub stop: stops it (and its tunnel)
   --json       foreground: one JSON line per log line; subcommands: one JSON document
   status       children, attached Studios (edit / playtest), sync state, last compile result and its errors
   logs         serve's log (children); --studio: Studio's Output as the plugin forwards it; --follow keeps printing
@@ -197,37 +219,20 @@ export async function serveCommand(args: ParsedArgs) {
 		}
 		case "logs":
 			return logs(args, flagBool(args, "studio") ? "studio" : "serve");
-		case "pair": {
-			const flag = flagString(args, "claude-user");
-			const claudeUser = flag === undefined ? undefined : await resolveClaudeUser(flag, fetch);
-			const r = await servePairCode(gameRoot(args), flagString(args, "url"), claudeUser?.id);
-			if (isJson()) return emitJson(claudeUser?.name ? { ...r, userName: claudeUser.name } : r);
-			if (claudeUser) info(`for the Claude tab as ${claudeUser.name ? `${bold(claudeUser.name)} (${claudeUser.id})` : bold(String(claudeUser.id))}`);
-			const until = new Date(r.expiresAt).toLocaleTimeString();
-			if (r.link) {
-				info(`pairing link: ${bold(r.link)} (works once, until ${until})`);
-				info(dim("Send it to them; in Studio: TypeTorch panel > Remote server > paste it > Pair"));
-			} else {
-				info(`pairing code: ${bold(r.code)} (once, until ${until})`);
-				info(dim("Add your tunnel's address once for a link to share: typetorch serve pair --url https://<your tunnel>"));
-			}
-			return;
-		}
-		case "devices": {
-			const r = await serveDevices(gameRoot(args));
-			if (isJson()) return emitJson(r);
-			if (r.devices.length === 0) return info("no paired devices");
-			for (const d of r.devices) info(`${d.name}  paired ${d.createdAt.slice(0, 10)}, expires ${d.expiresAt.slice(0, 10)}${d.lastSeen ? `, last seen ${d.lastSeen}` : ""}`);
-			return;
-		}
+		case "pair":
+			return pair(args);
+		case "devices":
+			return devices(args, rest);
 		case "unpair": {
 			const name = flagString(args, "name");
 			if (name === undefined && !flagBool(args, "all")) throw new UsageError("unpair needs --name <device> or --all");
-			const r = await serveUnpair(gameRoot(args), name);
+			const r = await serveUnpair(name);
 			if (isJson()) return emitJson(r);
 			info(`revoked ${r.revoked} device${r.revoked === 1 ? "" : "s"}`);
 			return;
 		}
+		case "hub":
+			return hub(args, rest);
 		default:
 			throw new UsageError(`unknown serve subcommand "${sub}"`);
 	}
@@ -251,11 +256,12 @@ async function foreground(args: ParsedArgs) {
 		devBranch: flagString(args, "dev-branch"),
 		remotePort: flagBool(args, "remote") || flagString(args, "remote-port") ? flagInt(args, "remote-port", REMOTE_DEFAULT_PORT) : undefined,
 		remoteTunnel: remoteTunnel(args),
+		hubIdleMinutes: flagString(args, "idle-minutes") ? flagInt(args, "idle-minutes", HUB_IDLE_MINUTES) : undefined,
 		claude: flagBool(args, "claude") || flagString(args, "claude-users") ? claudeChild(root, flagString(args, "claude-users")) : undefined,
 		print: (line) => (json ? console.log(JSON.stringify({ at: new Date().toISOString(), ...line })) : printLine(line)),
 	});
 	if (!json) {
-		const remote = serve.remotePort ? `, remote gateway ${serve.remotePort}` : "";
+		const remote = serve.remotePort ? `, remote via the serve hub on ${serve.remotePort}` : "";
 		info(`${bold("typetorch serve")} running: ${cyan(`control 127.0.0.1:${serve.port}`)}, Rojo ${serve.rojoPort}${remote}. Ctrl+C stops.`);
 	}
 	const signals: NodeJS.Signals[] = process.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK"] : ["SIGINT", "SIGTERM", "SIGHUP"];
@@ -275,10 +281,154 @@ function claudeChild(root: string, users: string | undefined) {
 
 /** Starts `typetorch serve` in the background with the same flags (minus --detach) and waits until it answers. */
 /** --remote's public address: serve's quick tunnel (default), the owner's own (--url), or none (--no-tunnel). */
-function remoteTunnel(args: ParsedArgs): "quick" | "none" | { url: string } {
+function remoteTunnel(args: ParsedArgs): HubTunnel {
 	if (flagBool(args, "no-tunnel")) return "none";
 	const url = flagString(args, "url");
 	return url ? { url } : "quick";
+}
+
+/** The game repo's project here, if any (pair's default and the picker's preselection). */
+function hereProject(args: ParsedArgs): { project: string; universeId: number; placeId: number } | undefined {
+	try {
+		const config = flagString(args, "config");
+		const root = config ? undefined : findProjectRoot(process.cwd());
+		if (!config && !root) return undefined;
+		const p = loadProject(config, root ?? process.cwd()).config;
+		return { project: p.project, universeId: p.universeId, placeId: p.placeId };
+	} catch {
+		return undefined;
+	}
+}
+
+function choiceLabel(p: ProjectChoice) {
+	return { label: p.project, detail: `experience ${p.universeId} place ${p.placeId}${p.running ? ", running" : p.lastSeen ? `, last run ${p.lastSeen.slice(0, 10)}` : ""}` };
+}
+
+/**
+ * What `--projects` (or its absence) grants, see SERVE_USAGE. `interactive`: a terminal to show the picker on.
+ * `pick` shows it (tests: a stand-in).
+ */
+export async function grantFromFlag(
+	flag: string | boolean | undefined,
+	known: ProjectChoice[],
+	here: { project: string; universeId: number; placeId: number } | undefined,
+	interactive: boolean,
+	pick: (items: { label: string; detail?: string }[], preselect: number[]) => Promise<"all" | number[] | "cancel">,
+): Promise<Grant> {
+	const options = known.length ? known : here ? [{ ...here, running: false }] : [];
+	const viaPicker = async (): Promise<Grant> => {
+		if (options.length === 0) throw new UsageError("--projects: no known projects yet: start `typetorch serve --remote` in a game repo once, or pass --projects all");
+		const preselect = here ? options.flatMap((p, i) => (p.universeId === here.universeId && p.placeId === here.placeId ? [i] : [])) : [];
+		const picked = await pick(options.map(choiceLabel), preselect);
+		if (picked === "cancel") throw new UsageError("pairing cancelled");
+		if (picked === "all") return "all";
+		return picked.map((i) => ({ project: options[i].project, universeId: options[i].universeId, placeId: options[i].placeId }));
+	};
+	if (typeof flag === "string") {
+		try {
+			return resolveProjects(flag, options);
+		} catch (error) {
+			throw new UsageError(`--projects: ${(error as Error).message}`);
+		}
+	}
+	if (flag === true) {
+		if (!interactive) throw new UsageError("--projects needs a value without a terminal: all, or project names (comma-separated)");
+		return viaPicker();
+	}
+	if (interactive && options.length > 1) return viaPicker();
+	if (here) return [here];
+	if (options.length === 1) return [{ project: options[0].project, universeId: options[0].universeId, placeId: options[0].placeId }];
+	throw new UsageError("--projects: which projects may this device use? all, or project names (comma-separated)");
+}
+
+async function pair(args: ParsedArgs) {
+	const flag = flagString(args, "claude-user");
+	const claudeUser = flag === undefined ? undefined : await resolveClaudeUser(flag, fetch);
+	const projectsFlag = args.flags.projects;
+	const known = await hubProjects();
+	const interactive = !isJson() && isInteractiveTerminal();
+	const grant = await grantFromFlag(projectsFlag, known, hereProject(args), interactive, (items, preselect) => pickInteractively(items, preselect));
+	const r = await servePairCode(grant, { url: flagString(args, "url"), userId: claudeUser?.id });
+	if (isJson()) return emitJson(claudeUser?.name ? { ...r, userName: claudeUser.name } : r);
+	info(`for ${bold(describeGrant(r.grant))}`);
+	if (claudeUser) info(`for the Claude tab as ${claudeUser.name ? `${bold(claudeUser.name)} (${claudeUser.id})` : bold(String(claudeUser.id))}`);
+	const until = new Date(r.expiresAt).toLocaleTimeString();
+	if (r.link) {
+		info(`pairing link: ${bold(r.link)} (works once, until ${until})`);
+		info(dim("Send it to them; in Studio: TypeTorch panel > Remote server > paste it > Pair"));
+	} else {
+		info(`pairing code: ${bold(r.code)} (once, until ${until})`);
+		info(dim("Add your tunnel's address once for a link to share: typetorch serve pair --url https://<your tunnel>"));
+	}
+}
+
+function describeDevice(d: DeviceView): string {
+	const claude = d.userId ? `, Claude as ${d.userId}` : "";
+	return `${bold(d.id)}  ${d.name}  ${describeGrant(d.grant)}${claude}  (paired ${d.createdAt.slice(0, 10)}, expires ${d.expiresAt.slice(0, 10)}${d.lastSeen ? `, last seen ${d.lastSeen}` : ""})`;
+}
+
+async function devices(args: ParsedArgs, rest: string[]) {
+	const [action, device, projects] = rest;
+	if (action === undefined) {
+		const r = await serveDevices();
+		if (isJson()) return emitJson(r);
+		if (r.devices.length === 0) return info("no paired devices");
+		for (const d of r.devices) info(describeDevice(d));
+		return;
+	}
+	if (action === "revoke") {
+		if (device === undefined && !flagBool(args, "all")) throw new UsageError("devices revoke needs a device (its id from `typetorch serve devices`) or --all");
+		const r = await serveUnpair(device);
+		if (isJson()) return emitJson(r);
+		return info(`revoked ${r.revoked} device${r.revoked === 1 ? "" : "s"}`);
+	}
+	if (action === "grant") {
+		if (!device || !projects) throw new UsageError("devices grant <device> <all|name,...>");
+		let grant: Grant;
+		try {
+			grant = resolveProjects(projects, await hubProjects());
+		} catch (error) {
+			throw new UsageError((error as Error).message);
+		}
+		const r = await serveGrant(device, grant);
+		if (isJson()) return emitJson(r);
+		return info(describeDevice(r.device));
+	}
+	throw new UsageError(`unknown devices action "${action}": grant or revoke`);
+}
+
+async function hub(args: ParsedArgs, rest: string[]) {
+	const [action] = rest;
+	if (action === "status") {
+		const s = await hubStatus();
+		if (isJson()) return emitJson(s);
+		if (!s.running) return info("the serve hub isn't running (`typetorch serve --remote` starts it)");
+		info(`${bold("serve hub")}  pid ${s.pid}  127.0.0.1:${s.port} -> ${s.url ?? (s.tunnel === "quick" ? "tunnel starting" : "no tunnel (point yours at it)")}`);
+		for (const p of s.serves) info(`  ${p.project.padEnd(20)} experience ${p.universeId} place ${p.placeId}  ${dim(p.root)}`);
+		if (s.serves.length === 0) info(dim(`  no serve registered (exits after ${s.idleMinutes} min without one)`));
+		if (s.codes) info(`  ${s.codes} pairing code${s.codes === 1 ? "" : "s"} waiting`);
+		return;
+	}
+	if (action === "stop") {
+		const r = await hubStop();
+		if (isJson()) return emitJson({ ok: true, ...r });
+		return info(r.wasRunning ? "stopped the serve hub" : "the serve hub isn't running");
+	}
+	if (action !== undefined) throw new UsageError(`unknown hub action "${action}": status or stop`);
+	const json = isJson();
+	const running = new Hub({
+		dir: hostDir(),
+		port: flagInt(args, "remote-port", REMOTE_DEFAULT_PORT),
+		tunnel: remoteTunnel(args),
+		idleMinutes: flagInt(args, "idle-minutes", HUB_IDLE_MINUTES),
+		log: (level, text) => (json ? console.log(JSON.stringify({ at: new Date().toISOString(), source: "hub", level, text })) : printLine({ source: "hub", level, text: `${new Date().toISOString().slice(11, 19)} ${text}` })),
+	});
+	await running.start();
+	const signals: NodeJS.Signals[] = process.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK"] : ["SIGINT", "SIGTERM", "SIGHUP"];
+	const onSignal = () => void running.stop();
+	for (const signal of signals) process.on(signal, onSignal);
+	await running.stopped;
+	for (const signal of signals) process.off(signal, onSignal);
 }
 
 async function detach(args: ParsedArgs) {
