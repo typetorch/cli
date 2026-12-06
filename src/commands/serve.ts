@@ -49,7 +49,7 @@ export const serveFlags = {
 	"idle-minutes": "string",
 } as const;
 
-export const SERVE_USAGE = `typetorch serve [--detach] [--project <file>] [--port <n>] [--no-watch] [--no-live] [--with <script,...>] [--dev-branch <b>] [--remote [--remote-port <n>] [--url <your tunnel> | --no-tunnel]] [--claude [--claude-users <ids>]] [--json]
+export const SERVE_USAGE = `typetorch serve [--detach] [--project <file>] [--port <n>] [--no-watch] [--no-live] [--with <script,...>] [--dev-branch <b>] [--remote [--remote-port <n>] [--url <your tunnel> | --no-tunnel] [--idle-minutes <n>]] [--claude [--claude-users <ids>]] [--json]
 typetorch serve pair [--projects [all|<name,...>]] [--url <tunnel URL>] [--claude-user <id or username>] [--json]
 typetorch serve devices [--json]
 typetorch serve devices grant <device> <all|name,...> [--json]
