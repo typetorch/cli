@@ -463,7 +463,7 @@ push` and every `universe:write` / `universe:read` use): the game's DataStore `T
 `revoked`, `devBadgeId`), `backend` (`{url, key, ingest?, analytics?, notify?}`; CLI 0.9; `ingest`: CLI 0.19, separate ingest servers' address, `backend setup --ingest`; `analytics` = `{flushSeconds?, recordShare?,
 experiments?, extended?}` (`extended`: `typetorch analytics extended`), plus dials no CLI command writes yet that the framework reads (`techEvery`, `recordSeconds`, `positions`,
 `joinData`, `joinLaunchPrefix`) and `backend setup` keeps; `notify` = `{keys: {current, previous?, since}}`, the launch-data HMAC keys from `typetorch notify key
-rotate`, masked wherever shown and kept by `backend setup`), the old `fleet` (`{url, token}`) and `analytics` (the sink settings) derived from it for kernels before 0.4 (or, with `backend setup --analytics basin`, the Basin sink `{backend: "basin", events, recordings, token, ...dials}`, which every framework reads) and `game` (the game's live values,
+rotate`, masked wherever shown and kept by `backend setup`), with `backend setup --analytics basin` also `analytics`, the Basin sink `{backend: "basin", events, recordings, token, ...dials}` (the old `fleet` and DuckDB `analytics`, which kernels and frameworks before 0.4 read, are no longer written: `backend setup` drops them) and `game` (the game's live values,
 `TypeTorch.liveConfig`); at most 32 KB, `game` at most 16 KB. `sig` and `sigF` are Ed25519 by the main and the fallback
 prod key over the lines `tt1settings`, `<seq>`, `<at>` and `<body>` joined with `\n`: the body is the exact text stored,
 so nothing is re-encoded before verifying.
@@ -528,7 +528,7 @@ the other players' ids. It needs a framework that reads `players`; older framewo
 players, `clear` drops them.
 
 The overrides are `backend.analytics.experiments` = `{ [name]: { active?, weights?, variant?, players? } }` (what framework 0.4+
-reads), mirrored into the old `analytics.experiments` for frameworks before 0.4; `backend setup` keeps them (and moves
+reads), and the same in `analytics.experiments` when the record has an `analytics` section (Basin); `backend setup` keeps them (and moves
 overrides that sat only in the old section into `backend.analytics`). Names are 1-64 letters, digits and `_ - . /`;
 weights are 1-16 numbers >= 0 that don't all add up to 0; a variant is 1-32 characters. The record needs a backend
 (`typetorch backend setup`) first. Weights move as few players as possible: a player only switches when the boundary
@@ -572,8 +572,8 @@ typetorch analytics extended unset seconds                 # back to the default
 | `streams.pose`, `streams.ent`, `streams.ui`, `streams.view` | true / false | true | which streams run |
 
 The framework clamps a value out of range; the CLI refuses it instead, before anything is read. The dials are written
-to `backend.analytics.extended` (the DuckDB sink) and, the same, to the old `analytics.extended` (what a Basin sink and
-frameworks before 0.4 read); the URLs and keys, experiments, `flushSeconds`, `recordShare` and the sink stay as they
+to `backend.analytics.extended` (the DuckDB sink) and, the same, to `analytics.extended` when the record has that section (what a
+Basin sink reads); the URLs and keys, experiments, `flushSeconds`, `recordShare` and the sink stay as they
 are, and `backend setup` keeps the dials. A dial a newer framework adds is kept by `set` and `unset`. `settings status`
 shows them on the `extended rec.` line. Who gets an extended recording is the built-in experiment
 `tt_extended_recording` (variants `off`, `on`), and only in sessions recorded in detail (`recordShare`): with no
@@ -941,9 +941,9 @@ Kernel 0.3.2+ posts a heartbeat per server, one report per deploy outcome per se
 you host. The CLI reads it:
 
 - **Setup:** `typetorch backend setup --url https://<host>` (see "Settings > Endpoint checks") writes the record's
-  `backend` = `{url, key, analytics?: {flushSeconds, recordShare}}` and, for kernels before 0.4 and frameworks before 0.4,
-  the old `fleet` = `{url, token}` and `analytics` (DuckDB ingest at `<url>/v1/ingest`, the same key; an existing
-  section keeps its experiments; a Basin sink is kept, see "Moving the backend") derived from it, with the fleet API key,
+  `backend` = `{url, key, analytics?: {flushSeconds, recordShare}}` with the fleet API key (a Basin sink is
+  kept, see "Moving the backend"; the old `fleet` and DuckDB `analytics` sections are dropped, so game servers need
+  kernel and framework 0.4+),
   pings the servers, adds typetorch.json's owners as backend users with the admin role (once: existing users are left as
   they are) and sets typetorch.json `"backend": { "url": ... }` (dropping CLI 0.8's `"fleet"`, which is still read with a
   warning). The fleet API key: the record's while it still answers role `game` at the same address (a different

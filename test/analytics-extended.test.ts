@@ -60,7 +60,14 @@ const bodyOf = (cloud: ReturnType<typeof fakeDataStoreCloud>): SettingsBody => J
 const EXPERIMENTS = { tutorial_ui: { weights: [3, 1] }, tt_extended_recording: { weights: [1, 1] } };
 /** A record with a backend, dials, experiments, a game value and a channel: everything `set` must keep. */
 const fullBody = (): SettingsBody => ({
-	...withExperiments(withBackend({ game: { motd: "hi" }, channels: { prod: "prod" } }, { url: HOST, key: INGEST, analytics: { flushSeconds: 15, recordShare: 0.25 } }), EXPERIMENTS),
+	...withExperiments(
+		{
+			...withBackend({ game: { motd: "hi" }, channels: { prod: "prod" } }, { url: HOST, key: INGEST, analytics: { flushSeconds: 15, recordShare: 0.25 } }),
+			// The derived section CLI 0.9-0.20 wrote, still there until `backend setup` runs again.
+			analytics: { backend: "duckdb", events: `${HOST}/v1/ingest`, token: INGEST, flushSeconds: 15, recordShare: 0.25 },
+		},
+		EXPERIMENTS,
+	),
 });
 const seeded = (signer: DualSigner, body: SettingsBody = fullBody()) => fakeDataStoreCloud({ settings: signSettings(signer, 1, "2026-11-18T00:00:00.000Z", body) });
 const ext = (args: string[]) => parseArgs(["extended", ...args], analyticsFlags);
@@ -258,7 +265,7 @@ describe("analytics extended commands", () => {
 		expect(status.out).toContain("extended rec.  seconds 600, streams.ui false");
 	});
 
-	test("the endpoint check ignores the dials; backend setup keeps them (and the Basin section's)", async () => {
+	test("the endpoint check ignores the dials; backend setup keeps them", async () => {
 		const proj = project({ TYPETORCH_API_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN, OPENCLOUD_API_KEY: "fake-open-cloud-key-0000" });
 		const signer = newSigner();
 		const cloud = seeded(signer);
@@ -267,7 +274,7 @@ describe("analytics extended commands", () => {
 		const setup = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST, "--record-share", "1"], backendFlags), { oc: cloud.oc, signer, fetch: fakeServer().fetch }));
 		expect(setup.error).toBeUndefined();
 		expect(bodyOf(cloud).backend?.analytics).toEqual({ flushSeconds: 15, recordShare: 1, experiments: EXPERIMENTS, extended: { seconds: 600 } });
-		expect(bodyOf(cloud).analytics?.extended).toEqual({ seconds: 600 });
+		expect(bodyOf(cloud).analytics).toBeUndefined();
 		// Dials only in the old section (set by hand before this command): setup carries them into backend.analytics.
 		const old = { analytics: { backend: "duckdb", events: `${HOST}/v1/ingest`, token: INGEST, extended: { hz: 2 } } };
 		expect(analyticsDials(old, {})).toEqual({ extended: { hz: 2 } });

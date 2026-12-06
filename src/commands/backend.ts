@@ -5,11 +5,10 @@
  * settings record's
  *
  *   backend   = { url, key, ingest?, analytics?: { flushSeconds, recordShare, experiments } }
- *   fleet     = { url, token: key }                                   (kernels 0.3.8/0.3.9 read this one)
- *   analytics = { backend: "duckdb", events: url/v1/ingest, token: key, ... }   (frameworks before 0.4; other fields kept)
- *            or { backend: "basin", events, recordings, token: BASIN_SEND_TOKEN, ... }   (every framework: plans/35 B)
+ *   analytics = { backend: "basin", events, recordings, token: BASIN_SEND_TOKEN, ... }   (a Basin sink only: plans/35 B)
  *
- * (the experiment overrides, `typetorch experiment`'s, are kept: backend.analytics' or else the old section's, in both)
+ * and drops the old `fleet` and DuckDB `analytics` sections (kernels and frameworks before 0.4 read only those).
+ * (the experiment overrides, `typetorch experiment`'s, are kept: backend.analytics' or else the old section's)
  * The sink: `--analytics basin --events <url> --recordings <url>` writes a Basin sink (the key check then accepts a
  * fleet-only backend), `--analytics duckdb` moves analytics back to the backend, and without `--analytics` the record's
  * sink is kept (CLI 0.18 replaced a Basin sink). `--ingest <url>` / `--ingest none` sets / removes `backend.ingest`
@@ -101,9 +100,9 @@ export const BACKEND_USAGE = `typetorch backend setup [--url <https url>] [--ana
     basin    with a Basin sink: both stream URLs answer and don't refuse ${BASIN_SEND_TOKEN_VAR}
     admin    GET <url>/v1/auth/check with ${ADMIN_TOKEN_VAR} says role "admin" (the CLI's reads, keys and users)
   A failure prints what is wrong and how to fix it, writes nothing and exits 1; --force writes it anyway (the failures
-  print as warnings). Then it writes the signed settings record's backend = {url, key, analytics?} and, for kernels
-  before 0.4, the fleet and analytics sections derived from it (experiment overrides are kept, in both sections),
-  pings servers, adds typetorch.json's owners as backend users with the admin role (once: existing users are left as
+  print as warnings). Then it writes the signed settings record's backend = {url, key, analytics?} (experiment
+  overrides are kept; the old fleet and DuckDB analytics sections are dropped: game servers need kernel and framework
+  0.4+), pings servers, adds typetorch.json's owners as backend users with the admin role (once: existing users are left as
   they are; edit them with typetorch users) and sets typetorch.json backend.url. Running it again changes nothing new.
   A backend before users and roles gets the record's owners the old way (PUT /v1/access), with one line saying so.
   --url            the backend's public https address (default: typetorch.json backend.url)

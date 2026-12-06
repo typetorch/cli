@@ -112,9 +112,9 @@ export interface SettingsBody {
 	channels?: Record<string, "prod" | "dev">;
 	access?: AccessLists;
 	backend?: BackendSection;
-	/** Before kernel 0.4: what the kernel's Fleet module reads. CLI 0.9 derives it from `backend`. */
+	/** Before kernel 0.4: what the kernel's Fleet module reads. No longer written: `backend setup` drops it. */
 	fleet?: { url: string; token?: string };
-	/** Before framework 0.4: the analytics sink settings. CLI 0.9 derives it from `backend` (other fields kept). */
+	/** Before framework 0.4: the analytics sink settings. Now written only for a Basin sink. */
 	analytics?: Record<string, unknown>;
 	game?: Record<string, unknown>;
 	/** Secrets store: { [path]: Secrets Store name } (SECRET_PATHS). Names only, never values. */

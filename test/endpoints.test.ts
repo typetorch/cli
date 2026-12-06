@@ -512,7 +512,7 @@ describe("doctor: the backend", () => {
 		const older = await backendChecks({ configUrl: HOST, creds: creds(), body: body(), seq: 5, owners: [15], fetch: fakeServer().fetch });
 		expect(older.find((c) => c.name === "owners")).toMatchObject({ status: "info" });
 	});
-	test("a record with another address or key gets its own checks and a mismatch warning; a stale fleet section warns", async () => {
+	test("a record with another address or key gets its own checks and a mismatch warning; a leftover fleet section says nothing", async () => {
 		const server = fakeServer({ ingest: [INGEST, "other-game-key-0123456789abcdef"] });
 		const checks = await backendChecks({
 			configUrl: HOST,
@@ -524,7 +524,7 @@ describe("doctor: the backend", () => {
 		expect(names).toContain("record backend url");
 		expect(names).toContain("record backend key");
 		expect(checks.find((c) => c.name === "record backend url")!.detail).toContain("other.example.com");
-		expect(checks.find((c) => c.name === "record fleet")).toMatchObject({ status: "warn" });
+		expect(names).not.toContain("record fleet");
 	});
 	test("a CLI 0.8 record (fleet and analytics, no backend): their endpoints are checked and backend setup is the fix", async () => {
 		const checks = await backendChecks({
