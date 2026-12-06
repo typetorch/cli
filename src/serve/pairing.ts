@@ -1,13 +1,12 @@
 /**
- * Who may use `typetorch serve --remote` from another machine (protocol.ts "Remote"). The owner runs `typetorch serve
- * pair`, which makes a one-time pairing code; the other person types it into the Studio plugin, which trades it at
- * `POST /tt/pair` for a device token. Tokens are 32 random bytes (base64url), kept only as SHA-256 hashes in
- * `.typetorch/serve-remote.json` (so a restart keeps them), and expire after TOKEN_DAYS. `typetorch serve unpair`
- * revokes them.
+ * Pairing helpers for `typetorch serve --remote`: one-time codes, the tunnel URL, and the old per-project pairing
+ * file. Devices themselves live in the host store (devices.ts) since the serve hub (hub.ts): one pairing per PC.
+ * Before it, each project kept its devices in `.typetorch/serve-remote.json`; the first serve of that project to
+ * register with the hub moves them there (readLegacyPairing / markLegacyMigrated).
  */
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, renameSync } from "node:fs";
+import { join } from "node:path";
 
 export const PAIRING_FILE = join(".typetorch", "serve-remote.json");
 /** No 0/O, 1/I/L: read aloud or retyped from a chat. */
@@ -17,29 +16,6 @@ export const CODE_MINUTES = 15;
 export const TOKEN_DAYS = 30;
 /** Wrong codes in a row (any caller) before pairing locks until the owner makes a new code. */
 export const MAX_BAD_CODES = 5;
-
-export interface Device {
-	/** What the person called their Studio (the plugin sends the Roblox user name). */
-	name: string;
-	/**
-	 * Their Roblox user id: whose prompts the Claude tab sends (claude.ts). The owner fixes it when making the code
-	 * (`serve pair --claude-user <id>`); a device never picks its own (security audit C-1). Absent: no Claude tab.
-	 */
-	userId?: number;
-	/** SHA-256 of the token, hex. */
-	hash: string;
-	createdAt: string;
-	expiresAt: string;
-	lastSeen?: string;
-}
-
-const hashOf = (token: string) => createHash("sha256").update(token, "utf8").digest("hex");
-
-function sameHash(a: string, b: string): boolean {
-	const x = Buffer.from(a, "hex");
-	const y = Buffer.from(b, "hex");
-	return x.length === y.length && timingSafeEqual(x, y);
-}
 
 export function newCode(random: (n: number) => Buffer = randomBytes): string {
 	const bytes = random(CODE_LENGTH);
@@ -67,118 +43,45 @@ export function normalizeUrl(raw: string): string {
 	return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, "")}`;
 }
 
-export class Pairing {
-	private devices: Device[] = [];
-	/** The owner's tunnel URL (`serve pair --url`), remembered so `serve pair` prints one link with the code in it. */
-	url?: string;
-	private code?: { code: string; expiresAt: number; userId?: number };
-	private badCodes = 0;
+/** A device as `.typetorch/serve-remote.json` kept it before the hub (devices.ts migrates them once). */
+export interface LegacyDevice {
+	name: string;
+	userId?: number;
+	hash: string;
+	createdAt: string;
+	expiresAt: string;
+}
 
-	constructor(
-		private readonly root: string,
-		private readonly now: () => number = Date.now,
-	) {
-		const file = join(root, PAIRING_FILE);
-		if (existsSync(file)) {
-			try {
-				const raw = JSON.parse(readFileSync(file, "utf8"));
-				if (typeof raw?.url === "string") this.url = raw.url;
-				if (Array.isArray(raw?.devices)) {
-					this.devices = raw.devices.filter((d: Device) => typeof d?.hash === "string" && typeof d?.name === "string" && (d.userId === undefined || Number.isSafeInteger(d.userId)));
-				}
-			} catch {
-				this.devices = [];
-			}
-		}
-		this.prune();
+/**
+ * The devices and remembered tunnel URL of a project's old per-project pairing file, for the one-time move into the
+ * host store (devices.ts). Undefined when there is nothing to move.
+ */
+export function readLegacyPairing(root: string): { url?: string; devices: LegacyDevice[] } | undefined {
+	const file = join(root, PAIRING_FILE);
+	if (!existsSync(file)) return undefined;
+	try {
+		const raw = JSON.parse(readFileSync(file, "utf8"));
+		const devices: LegacyDevice[] = Array.isArray(raw?.devices)
+			? raw.devices.filter(
+					(d: LegacyDevice) =>
+						typeof d?.hash === "string" &&
+						/^[0-9a-f]{64}$/.test(d.hash) &&
+						typeof d?.name === "string" &&
+						typeof d?.createdAt === "string" &&
+						typeof d?.expiresAt === "string" &&
+						(d.userId === undefined || (Number.isSafeInteger(d.userId) && d.userId > 0)),
+				)
+			: [];
+		const url = typeof raw?.url === "string" ? raw.url : undefined;
+		return devices.length || url ? { ...(url ? { url } : {}), devices } : undefined;
+	} catch {
+		return undefined;
 	}
+}
 
-	/**
-	 * A new one-time code (replaces any earlier one and unlocks pairing). `url`: the owner's tunnel URL, remembered for
-	 * later codes. With a URL, `link` is the one thing to share: `<url>#<code>`, which the plugin's Remote box takes as is.
-	 * `userId`: the Roblox user the owner pairs this device as (the Claude tab's user); without one the device gets none.
-	 */
-	newCode(url?: string, userId?: number): { code: string; expiresAt: string; url?: string; link?: string; userId?: number } {
-		if (userId !== undefined && (!Number.isSafeInteger(userId) || userId <= 0)) throw new Error("userId: expected a Roblox user id");
-		if (url !== undefined) {
-			this.url = normalizeUrl(url);
-			this.save();
-		}
-		const code = newCode();
-		const expiresAt = this.now() + CODE_MINUTES * 60_000;
-		this.code = { code, expiresAt, ...(userId !== undefined ? { userId } : {}) };
-		this.badCodes = 0;
-		return { code, expiresAt: new Date(expiresAt).toISOString(), ...(this.url ? { url: this.url, link: `${this.url}#${code}` } : {}), ...(userId !== undefined ? { userId } : {}) };
-	}
-
-	/**
-	 * Trades the current code for a device token; the code works once. Throws a message for the caller. `userId` (what
-	 * the plugin says its user is) must match the one the owner bound to the code, if any; the device gets the bound
-	 * one, never the caller's (an unbound code pairs without a user).
-	 */
-	pair(code: string, name: string, userId?: number): { token: string; expiresAt: string } {
-		const current = this.code;
-		if (!current || this.now() > current.expiresAt) throw new Error("no pairing code is active: ask the owner to run `typetorch serve pair`");
-		if (this.badCodes >= MAX_BAD_CODES) throw new Error("too many wrong codes: ask the owner for a new one (`typetorch serve pair`)");
-		if (normalizeCode(code) !== current.code) {
-			this.badCodes++;
-			if (this.badCodes >= MAX_BAD_CODES) this.code = undefined;
-			throw new Error("wrong pairing code");
-		}
-		if (current.userId !== undefined && userId !== current.userId) {
-			this.code = undefined;
-			throw new Error("this pairing link is for another Roblox user: ask the owner for one made for you");
-		}
-		this.code = undefined;
-		const token = randomBytes(32).toString("base64url");
-		const createdAt = this.now();
-		const device: Device = {
-			name: name.slice(0, 60) || "Studio",
-			...(current.userId !== undefined ? { userId: current.userId } : {}),
-			hash: hashOf(token),
-			createdAt: new Date(createdAt).toISOString(),
-			expiresAt: new Date(createdAt + TOKEN_DAYS * 86_400_000).toISOString(),
-		};
-		this.devices.push(device);
-		this.save();
-		return { token, expiresAt: device.expiresAt };
-	}
-
-	/** The device a token belongs to, or undefined (unknown, revoked or expired). */
-	check(token: string | undefined): Device | undefined {
-		if (!token || token.length > 200) return undefined;
-		this.prune();
-		const hash = hashOf(token);
-		const device = this.devices.find((d) => sameHash(d.hash, hash));
-		if (device) device.lastSeen = new Date(this.now()).toISOString();
-		return device;
-	}
-
-	list(): Omit<Device, "hash">[] {
-		this.prune();
-		return this.devices.map(({ hash: _, ...rest }) => rest);
-	}
-
-	/** Revokes the devices called `name`, or all of them; returns how many. */
-	revoke(name?: string): number {
-		const before = this.devices.length;
-		this.devices = name === undefined ? [] : this.devices.filter((d) => d.name !== name);
-		this.save();
-		return before - this.devices.length;
-	}
-
-	private prune() {
-		const now = this.now();
-		const kept = this.devices.filter((d) => Date.parse(d.expiresAt) > now);
-		if (kept.length !== this.devices.length) {
-			this.devices = kept;
-			this.save();
-		}
-	}
-
-	private save() {
-		const file = join(this.root, PAIRING_FILE);
-		mkdirSync(dirname(file), { recursive: true });
-		writeFileSync(file, JSON.stringify({ v: 1, ...(this.url ? { url: this.url } : {}), devices: this.devices.map(({ lastSeen: _, ...d }) => d) }, null, "\t") + "\n", { mode: 0o600 });
-	}
+/** After the hub took them: the old file is renamed (kept for reference, never read again), so a revoke sticks. */
+export function markLegacyMigrated(root: string) {
+	const file = join(root, PAIRING_FILE);
+	if (!existsSync(file)) return;
+	renameSync(file, `${file}.migrated`);
 }
