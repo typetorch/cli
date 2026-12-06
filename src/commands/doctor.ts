@@ -15,7 +15,8 @@
  *                                                             checks `backend setup` runs before signing); the record's
  *                                                             backend section too when it differs (its own key), or the old
  *                                                             fleet / analytics sections of a record from CLI 0.8
- *   owners       GET /v1/access (admin)                      the backend's owner list vs the signed record's owners
+ *   owners       GET /v1/access (admin)                      the owners the backend last got (they have the admin role
+ *                                                             as backend users) vs the signed record's owners
  *   datastore    GET DataStore TypeTorch entry "heads"         200/404 = ok, 401/403 = missing universe-datastores.objects:read
  *                                                             (the shared seq; :create/:update are checked by a deploy)
  *   datastore write SET DataStore TypeTorch entry "doctor"     200 = ok (a tiny {doctor, t} value), 401/403 = missing
@@ -146,8 +147,8 @@ export interface BackendCheckInput extends EndpointOptions {
 /**
  * The backend, end to end (plans/21 B and E): typetorch.json backend.url with your keys (url, healthz, the game key's
  * role, the admin token's role, the fleet API's server count); the live record's backend section (its own key, when
- * it differs from yours) or the old fleet / analytics sections of a CLI 0.8 record; and the backend's owner list
- * (GET /v1/access) against the signed record's owners. The same checks `backend setup` runs before it signs anything,
+ * it differs from yours) or the old fleet / analytics sections of a CLI 0.8 record; and the owners the backend
+ * last got (GET /v1/access; it gives them the admin role as backend users) against the signed record's owners. The same checks `backend setup` runs before it signs anything,
  * so a record written some other way (an old CLI, a backend whose tunnel restarted since) still gets caught.
  */
 export async function backendChecks(input: BackendCheckInput): Promise<Check[]> {
@@ -160,10 +161,10 @@ export async function backendChecks(input: BackendCheckInput): Promise<Check[]> 
 	if (configUrl) {
 		const report = await checkBackendEndpoint({ url: configUrl, key: creds.key?.value, admin: creds.admin?.value, requireKey: false, kernelRules: false, parts, ...options });
 		for (const check of reportChecks(report, "backend")) {
-			if (check.name === "backend key" && !creds.key) check.detail = `no ${BACKEND_KEY_VAR} (or ${FLEET_KEY_VAR}), the fleet key${creds.refused ? ` (${creds.refused})` : ""}: the CLI posts no alerts (auto_rollback, server_stuck) and backend setup can't run`;
+			if (check.name === "backend key" && !creds.key) check.detail = `no ${BACKEND_KEY_VAR} (or ${FLEET_KEY_VAR}), the fleet key (game servers send data with it)${creds.refused ? ` (${creds.refused})` : ""}: the CLI posts no alerts (auto_rollback, server_stuck) and backend setup can't run`;
 			if (check.name === "backend admin" && !creds.admin) {
 				check.status = "warn";
-				check.detail = `no ${ADMIN_TOKEN_VAR}: servers, report, alerts, --wait (auto-rollback) and the owner list are off`;
+				check.detail = `no ${ADMIN_TOKEN_VAR}: servers, report, alerts, --wait (auto-rollback) and the owner sync are off`;
 			}
 			checks.push(check);
 		}
@@ -221,22 +222,23 @@ export async function backendChecks(input: BackendCheckInput): Promise<Check[]> 
 		}
 	}
 
-	// The owner list (only owners may Sign in with Roblox): the backend's copy vs the signed record.
+	// The owner sync: the signed record's owners get the admin role as backend users (PUT /v1/access after each settings
+	// write). The owners the backend last got vs the signed record.
 	const ownersUrl = configUrl ?? body?.backend?.url;
 	if (ownersUrl && creds.admin && (adminOk || !configUrl)) {
 		if (!body) checks.push({ name: "owners", status: "info", detail: "not compared: the settings record wasn't read (the deploy key)" });
 		else {
 			const signed = ownersOf(body.access);
 			try {
-				const copy = await withJob("owner list", () => getAccessList({ url: ownersUrl, adminToken: creds.admin!.value, fetch: input.fetch, timeoutMs: input.timeoutMs }));
+				const copy = await withJob("owner sync", () => getAccessList({ url: ownersUrl, adminToken: creds.admin!.value, fetch: input.fetch, timeoutMs: input.timeoutMs }));
 				const same = copy.owners.join(",") === signed.join(",");
 				if (copy.seq === null) {
-					checks.push({ name: "owners", status: "warn", detail: `the backend has no owner list yet (the signed record has ${signed.length}): run typetorch access push (until then nobody can Sign in with Roblox)` });
+					checks.push({ name: "owners", status: "warn", detail: `the backend hasn't got the signed record's owners yet (${signed.length}): run typetorch access push to give them the admin role as backend users (typetorch users lists who may sign in)` });
 				} else if (!same) {
-					checks.push({ name: "owners", status: "warn", detail: `the backend's owner list (${copy.owners.length}, from settings #${copy.seq}) differs from the signed record's (${signed.length}, #${input.seq ?? "?"}): run typetorch access push` });
+					checks.push({ name: "owners", status: "warn", detail: `the owners the backend last got (${copy.owners.length}, from settings #${copy.seq}) differ from the signed record's (${signed.length}, #${input.seq ?? "?"}): run typetorch access push (the record's owners get the admin role as backend users)` });
 				} else {
 					const behind = input.seq !== undefined && copy.seq < input.seq ? ` (sent with settings #${copy.seq}; the record is #${input.seq}: same owners)` : "";
-					checks.push({ name: "owners", status: "ok", detail: `the backend's ${copy.owners.length} owner(s) match the signed record${behind}` });
+					checks.push({ name: "owners", status: "ok", detail: `the signed record's ${copy.owners.length} owner(s) have the admin role as backend users${behind}` });
 				}
 			} catch (error) {
 				checks.push({ name: "owners", status: "warn", detail: `GET /v1/access: ${(error as Error).message}` });
@@ -327,14 +329,14 @@ export function configRows(input: { proj?: Project; config: Settings; creds: Bac
 	};
 	for (const name of API_KEY_VARS) if (name === "OPENCLOUD_API_KEY" || config.get(name)) secret(name, name === "OPENCLOUD_API_KEY" ? "the shared Open Cloud key" : "alias of OPENCLOUD_API_KEY");
 	for (const job of ["assets", "deploy", "place"] as const) if (config.get(JOB_KEY_VARS[job])) secret(JOB_KEY_VARS[job], `the ${job} job's own Open Cloud key`);
-	// Which key is which, in plain words (backend plans/38 calls them the fleet key and the admin key).
-	const fleetKey = "the fleet key: game servers send data with it (write-only; backend setup signs it into the settings record)";
+	// Which key is which, in plain words: the fleet key (role fleet) and the admin key (role admin).
+	const fleetKey = "fleet key: game servers send data with it (role fleet; write-only, backend setup signs it into the settings record)";
 	if (config.get(FLEET_KEY_VAR) && !config.get(BACKEND_KEY_VAR)) secret(FLEET_KEY_VAR, creds.refused ?? `${fleetKey}; the newer name of ${BACKEND_KEY_VAR}`, creds.refused ? "warn" : undefined);
 	else {
 		secret(BACKEND_KEY_VAR, creds.refused ?? fleetKey, creds.refused ? "warn" : undefined);
 		if (config.get(FLEET_KEY_VAR)) secret(FLEET_KEY_VAR, `the newer name of ${BACKEND_KEY_VAR}: keep one of the two`, "warn");
 	}
-	secret(ADMIN_TOKEN_VAR, "the admin key: your CLI reads, changes and manages access with it; it never leaves this PC");
+	secret(ADMIN_TOKEN_VAR, "admin key: your CLI (role admin); it never leaves this PC. An MCP server or agent gets an API key with the viewer role instead (typetorch apikeys create <name> --role viewer)");
 	for (const [old, current] of Object.entries(LEGACY_BACKEND_VARS)) if (config.get(old)) secret(old, `old name of ${current} (read until the next release)`, "warn");
 	for (const name of PLAIN_VARS) {
 		const found = config.get(name);

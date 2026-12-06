@@ -12,8 +12,8 @@
  *   key      (backend) / token (fleet, analytics): GET <base>/v1/auth/check with the key (the backend's role check: no
  *            side effects) says it is the GAME key (role "game", write-only; "ingest" on the first version of the route)
  *            and that the server runs the parts (fleet, analytics: `parts`); the ADMIN token is refused (it would sit in a
- *            record every server script can read). A backend with groups (plans/38) also answers `permissions`: then
- *            the key must hold exactly ingest:write (the fleet group alone), whatever role it shows. Older servers
+ *            record every server script can read). A backend with roles (typetorch/backend#93) also answers `permissions`:
+ *            then the key must hold exactly ingest:write (the fleet role alone), whatever role it shows. Older servers
  *            without that route: GET /v1/settings (also read-only) proves the token is accepted.
  *   admin    (backend) GET /v1/auth/check with TYPETORCH_ADMIN_TOKEN says role "admin" (the CLI's reads and the owner
  *            list need it); the game key in its place is refused.
@@ -139,10 +139,10 @@ async function get(doFetch: typeof fetch, url: string, token: string | undefined
 	}
 }
 
-/** The only permissions a key in the signed settings record may hold (backend plans/38: the fleet group). */
+/** The only permissions a key in the signed settings record may hold (a backend with roles: the fleet role). */
 export const WRITE_ONLY: readonly string[] = ["ingest:write"];
 
-/** `permissions` of a /v1/auth/check (or /v1/auth/me) answer: undefined from a backend before plans/38. */
+/** `permissions` of a /v1/auth/check (or /v1/auth/me) answer: undefined from a backend before roles. */
 export function permissionsOf(body: Record<string, unknown>): string[] | undefined {
 	return Array.isArray(body.permissions) ? body.permissions.filter((p): p is string => typeof p === "string") : undefined;
 }
@@ -280,8 +280,8 @@ async function tokenStep(doFetch: typeof fetch, base: string, host: string, toke
 			reply.ms,
 		);
 	}
-	// Backend plans/38: a key is in groups and holds their permissions. The role it shows is derived ("game" for any key
-	// with ingest:write and no explorer:read), so it can't tell a write-only key from one in a custom group that also
+	// A backend with roles: a key has roles and holds their permissions. The `role` it shows is derived ("game" for any key
+	// with ingest:write and no explorer:read), so it can't tell a write-only key from one in a custom role that also
 	// manages access or data: the permissions decide. Only the write-only set may go into the record.
 	const permissions = permissionsOf(body);
 	if (permissions) {
@@ -289,12 +289,12 @@ async function tokenStep(doFetch: typeof fetch, base: string, host: string, toke
 		if (extra.length) {
 			return fatal(
 				step,
-				`this key can do more than send game data (${short(extra.join(", "), 120)}${Array.isArray(body.groups) ? `; groups ${short(body.groups.join(", "), 60)}` : ""})`,
-				`the settings record is readable by every script in your game, so it must only hold a key in the fleet group alone (permission ingest:write only). ${hint}`,
+				`this key can do more than send game data (${short(extra.join(", "), 120)}${Array.isArray(body.roles) ? `; roles ${short(body.roles.join(", "), 60)}` : ""})`,
+				`the settings record is readable by every script in your game, so it must only hold a key with the fleet role alone (permission ingest:write only). ${hint}`,
 				reply.ms,
 			);
 		}
-		if (!permissions.includes("ingest:write")) return fatal(step, "this key can't send game data (no ingest:write: it isn't in the fleet group)", hint, reply.ms);
+		if (!permissions.includes("ingest:write")) return fatal(step, "this key can't send game data (no ingest:write: it doesn't have the fleet role)", hint, reply.ms);
 	} else if (body.role !== "game" && body.role !== "ingest") {
 		return fatal(step, `${host}/v1/auth/check says role ${short(body.role, 30)}, not a game key`, hint, reply.ms);
 	}
@@ -329,12 +329,12 @@ async function adminStep(doFetch: typeof fetch, base: string, host: string, toke
 	const failed = failedRequest("admin", `${host}/v1/auth/check`, host, outcome, timeoutMs, token);
 	if (failed) return failed;
 	const body = parseJson(outcome.reply!.text);
-	if (body?.role === "admin") return pass("admin", `${name} accepted as the admin token (reads, the owner list)`, outcome.reply!.ms);
+	if (body?.role === "admin") return pass("admin", `${name} accepted as the admin key (your CLI: reads, API keys, roles and users)`, outcome.reply!.ms);
 	const permissions = body ? permissionsOf(body) : undefined;
 	if (permissions && body?.ok === true) {
-		// Backend plans/38: a key in groups. Write-only = the fleet key; anything else short of admin is named by what it may do.
+		// A backend with roles: a key has roles. Write-only = the fleet key; anything else short of admin is named by what it may do.
 		if (permissions.length > 0 && permissions.every((p) => WRITE_ONLY.includes(p))) return fail("admin", `${name} is the backend's fleet key (game servers send data with it), not its admin token`, hint, outcome.reply!.ms);
-		return fail("admin", `${name} is accepted, but it isn't an admin key (it may only: ${short(permissions.join(", ") || "nothing", 120)})`, `${hint}; a key in the admin group also works`, outcome.reply!.ms);
+		return fail("admin", `${name} is accepted, but it isn't an admin key (it may only: ${short(permissions.join(", ") || "nothing", 120)})`, `${hint}; a key with the admin role also works`, outcome.reply!.ms);
 	}
 	if (body?.role === "game" || body?.role === "ingest") return fail("admin", `${name} is the backend's GAME key, not its admin token`, hint, outcome.reply!.ms);
 	return fail("admin", `${host}/v1/auth/check answered something unexpected: ${shortBody(scrub(outcome.reply!.text, token), 80)}`, "update the backend, or check the URL points at it", outcome.reply!.ms);

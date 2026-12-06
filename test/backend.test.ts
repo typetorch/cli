@@ -280,7 +280,9 @@ describe("TYPETORCH_FLEET_KEY (backend plans/38): an alias of TYPETORCH_API_KEY"
 		expect(alias.find((r) => r.name === "TYPETORCH_API_KEY")).toBeUndefined();
 		expect(alias.find((r) => r.name === "TYPETORCH_ADMIN_TOKEN")?.note).toContain("your CLI");
 		const old = rowsFor({ TYPETORCH_API_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN });
-		expect(old.find((r) => r.name === "TYPETORCH_API_KEY")?.note).toContain("the fleet key");
+		expect(old.find((r) => r.name === "TYPETORCH_API_KEY")?.note).toContain("fleet key: game servers send data with it (role fleet");
+		expect(old.find((r) => r.name === "TYPETORCH_ADMIN_TOKEN")?.note).toContain("admin key: your CLI (role admin)");
+		expect(old.find((r) => r.name === "TYPETORCH_ADMIN_TOKEN")?.note).toContain("an API key with the viewer role");
 		const both = rowsFor({ TYPETORCH_API_KEY: INGEST, TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN });
 		expect(both.find((r) => r.name === "TYPETORCH_FLEET_KEY")).toMatchObject({ status: "warn" });
 		expect(JSON.stringify([alias, old, both])).not.toContain(INGEST);

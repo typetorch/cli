@@ -441,7 +441,7 @@ describe("enforcing the checks: what --force can't override (security review M2)
 	});
 });
 
-describe("a backend with groups (plans/38): the permissions decide, not the role", () => {
+describe("a backend with roles (backend#93): the permissions decide, not the derived role", () => {
 	/** A fake whose /v1/auth/check answers `answer` for the key and the admin token alike. */
 	const withCheck = (answer: Record<string, unknown>) => {
 		const base = fakeServer();
@@ -449,14 +449,15 @@ describe("a backend with groups (plans/38): the permissions decide, not the role
 			new URL(String(input)).pathname === "/v1/auth/check" ? new Response(JSON.stringify({ ok: true, parts: { analytics: true, fleet: true }, ...answer }), { status: 200 }) : base.fetch(input, init)) as typeof fetch;
 	};
 	test("a fleet-only key (ingest:write) passes", async () => {
-		const report = await checkBackendEndpoint({ url: HOST, key: INGEST, fetch: withCheck({ role: "game", permissions: ["ingest:write"], groups: ["fleet"] }) });
+		const report = await checkBackendEndpoint({ url: HOST, key: INGEST, fetch: withCheck({ role: "game", permissions: ["ingest:write"], roles: ["fleet"] }) });
 		expect(stepOf(report, "key").ok).toBe(true);
 	});
-	test("role game but a custom group with more (access:manage) is FATAL, --force or not", async () => {
-		const report = await checkBackendEndpoint({ url: HOST, key: INGEST, fetch: withCheck({ role: "game", permissions: ["ingest:write", "access:manage"], groups: ["fleet", "ops"] }) });
+	test("role game but a custom role with more (access:manage) is FATAL, --force or not", async () => {
+		const report = await checkBackendEndpoint({ url: HOST, key: INGEST, fetch: withCheck({ role: "game", permissions: ["ingest:write", "access:manage"], roles: ["fleet", "ops"] }) });
 		expect(stepOf(report, "key")).toMatchObject({ ok: false, fatal: true });
 		expect(stepOf(report, "key").detail).toContain("access:manage");
-		expect(stepOf(report, "key").hint).toContain("fleet group alone");
+		expect(stepOf(report, "key").detail).toContain("roles fleet, ops");
+		expect(stepOf(report, "key").hint).toContain("fleet role alone");
 		expect(() => enforceEndpoints({ reports: [report], what: "settings.backend", force: true })).toThrow(/cannot override/);
 	});
 	test("a key without ingest:write (a lookup key) is fatal; an old backend without permissions still goes by role", async () => {
@@ -510,7 +511,7 @@ describe("doctor: the backend", () => {
 		expect(differs.find((c) => c.name === "owners")).toMatchObject({ status: "warn" });
 		expect(differs.find((c) => c.name === "owners")!.detail).toContain("access push");
 		const never = await backendChecks({ configUrl: HOST, creds: creds(), body: body(), seq: 5, fetch: fakeServer().fetch });
-		expect(never.find((c) => c.name === "owners")!.detail).toContain("no owner list yet");
+		expect(never.find((c) => c.name === "owners")!.detail).toContain("hasn't got the signed record's owners yet");
 	});
 	test("a record with another address or key gets its own checks and a mismatch warning; a stale fleet section warns", async () => {
 		const server = fakeServer({ ingest: [INGEST, "other-game-key-0123456789abcdef"] });
