@@ -238,6 +238,17 @@ describe("approve re-reads the live head", () => {
 		await expect(quiet(() => approveProposal(proj, { proposal: p, status: "pending" }, { io: scriptedInteraction({ answers: ["y"] }), oc: cloud.oc as unknown as OpenCloud }))).rejects.toThrow("below dev's data floor");
 		expect(cloud.published).toEqual([]);
 	});
+	test("a --one-way deploy since the proposal: the older deploy is refused; proposed after it, it goes through", async () => {
+		const proj = project({ approval: "all" });
+		const p = propose(proj, { kind: "deploy", branch: "dev", branchChannel: "dev", artifact: artifact(47), force: false, by: "me" }, { name: "agent", explicit: false });
+		const approve = (at: number) => {
+			const floor: DataFloor = { seq: 46, assetId: 1046, artifactId: "dev-46", commit: "c46", at: new Date(at).toISOString(), by: "me", why: "w" };
+			const cloud = fakeCloud({ heads: { dev: devHead(46) }, seq: 46, floors: { dev: floor } });
+			return quiet(() => approveProposal(proj, { proposal: p, status: "pending" }, { io: scriptedInteraction({ answers: ["y"] }), oc: cloud.oc as unknown as OpenCloud }));
+		};
+		await expect(approve(Date.parse(p.at) + 1000)).rejects.toThrow("one-way deploy since this was proposed");
+		expect((await approve(Date.parse(p.at) - 1000)).value?.entry).toMatchObject({ assetId: 1047 });
+	});
 	test("the floor check at approval sees builds known only from the DataStore", async () => {
 		const proj = project({ approval: "all" });
 		const floor: DataFloor = { seq: 45, assetId: 1045, artifactId: "dev-45", commit: "c45", at: AT.toISOString(), by: "me", why: "w" };
@@ -412,6 +423,18 @@ describe("one-way deploys and the data floor (item 5)", () => {
 		expect(cloud.calls.filter((c) => c === "POST v1 floors")).toHaveLength(2);
 		expect((cloud.values.floors as Record<string, DataFloor>).dev).toMatchObject({ seq: 30, assetId: 1030 });
 		expect(cloud.published).toEqual([]);
+	});
+	test("the floor put back is the one this write replaced, not one read earlier", async () => {
+		const proj = project();
+		const cloud = fakeCloud({ heads: { dev: devHead(44) }, seq: 44, floors: { dev: { ...floor, seq: 30, assetId: 1030, artifactId: "dev-30" } } });
+		const other = { ...floor, seq: 40, assetId: 1040, artifactId: "dev-40" };
+		// Another machine's one-way deploy, between our read and our write of the floors; then one that moves the head.
+		cloud.serverWrites("floors", () => {
+			cloud.serverWrites("heads", (value) => ({ ...value, dev: devHead(50) }));
+			return { dev: other };
+		});
+		await expect(run(proj, cloud, { expected: expected(44), oneWay: { why: "w", dataVersion: 4 } })).rejects.toBeInstanceOf(HeadMovedError);
+		expect((cloud.values.floors as Record<string, DataFloor>).dev).toMatchObject({ seq: 40, assetId: 1040 });
 	});
 	test("the floor can't be written: nothing goes live (fails closed)", async () => {
 		const proj = project();

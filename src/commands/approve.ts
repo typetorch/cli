@@ -26,9 +26,11 @@ import type { LiveHead } from "../deployments.ts";
 import { settings } from "../env.ts";
 import { gitInfo } from "../git.ts";
 import { interaction, NotInteractiveError, type Interaction } from "../interact.ts";
+import { mergeKeys } from "../keyasset.ts";
 import { bold, dim, emitJson, formatTimings, info, isJson, red, Stopwatch, table, warn, yellow } from "../log.ts";
 import { branchChannel, formatSources, strictest, type Channel } from "../naming.ts";
 import { DEPLOY_TOPIC, type OpenCloud } from "../opencloud.ts";
+import { newestSigned } from "./keys.ts";
 import {
 	age,
 	appendProposal,
@@ -67,7 +69,7 @@ import { gatePolicy, skipReason, type TestSummary } from "../cloudtest.ts";
 import { checkRollout, parseRollout } from "../rollout.ts";
 import { readSharedSeq } from "../seqstore.ts";
 import { describeHead, historyForRelease, readLiveHead, type ExpectedHead } from "../livehead.ts";
-import { checkFloor, checkOneWayBuild, dataFactsFor, oneWayPlan, planRequest, readFloors, type OneWayPlan } from "../floor.ts";
+import { checkFloor, checkOneWayBuild, DataFloorError, dataFactsFor, describeFloor, oneWayPlan, planRequest, readFloors, type OneWayPlan } from "../floor.ts";
 
 export const PROPOSED_BY_VAR = "TYPETORCH_PROPOSED_BY";
 
@@ -189,8 +191,11 @@ export async function approveProposal(
 		let live: { artifactId: string; assetId: number } | undefined = head;
 		if (typeof deployer.request === "function") {
 			const shared = await readSharedSeq(deployer, proj.config.universeId);
-			const stored = shared.readable ? (shared.branches?.[p.branch] as { artifactId?: unknown; assetId?: unknown } | undefined) : undefined;
-			if (stored && typeof stored.assetId === "number" && typeof stored.artifactId === "string") live = { artifactId: stored.artifactId, assetId: stored.assetId };
+			// Only a head the project's keys signed counts (game code can write the DataStore): what keys resign picks. A key
+			// --revoke-now just revoked still counts, next to the fallback's sigF.
+			const c = proj.config;
+			const local = history.rows.filter((row) => row.branch === p.branch).at(-1);
+			if (shared.readable) live = newestSigned(p.branch, shared.branches?.[p.branch], local, mergeKeys(c.signingPublicKeys, c.revokedKeys), c.fallbackPublicKey).head ?? head;
 		}
 		if (!live || live.assetId !== p.artifact.assetId) {
 			throw new Error(`${p.branch} moved since this re-sign was proposed (it runs ${live ? `${live.artifactId}, asset ${live.assetId}` : "nothing"}); reject it (typetorch reject ${p.id}) and run \`typetorch keys resign\` to re-sign the current heads`);
@@ -218,15 +223,22 @@ export async function approveProposal(
 	}
 	// The floor as it is NOW: another proposal may have raised it since this one was written.
 	let oneWay = p.oneWay;
-	if ((p.kind === "deploy" || p.kind === "promote") && p.data?.dataVersion !== undefined && typeof deployer.request === "function") {
+	if ((p.kind === "deploy" || p.kind === "promote") && typeof deployer.request === "function") {
 		const floors = await readFloors(deployer, proj.config.universeId);
-		if (floors.readable) {
-			const plan = oneWayPlan({ flag: oneWay !== undefined, why: oneWay?.why, dataVersion: p.data.dataVersion, read: floors, branch: p.branch, prod: targetChannel === "prod", forceData: p.forceData ?? false });
+		const dataVersion = p.data?.dataVersion;
+		if (floors.readable && dataVersion !== undefined) {
+			const plan = oneWayPlan({ flag: oneWay !== undefined, why: oneWay?.why, dataVersion, read: floors, branch: p.branch, prod: targetChannel === "prod", forceData: p.forceData ?? false });
 			if (plan.oneWay && !oneWay) {
-				checkOneWayBuild(plan, p.data, p.kind, p.artifact.artifactId, p.forceData);
+				checkOneWayBuild(plan, p.data!, p.kind, p.artifact.artifactId, p.forceData);
 				warn(`ONE-WAY since it was proposed (${plan.oneWay.why}): approving writes ${p.branch}'s data floor first`);
 			}
 			oneWay ??= plan.oneWay;
+		}
+		// A deploy proposed before the branch's one-way deploy is code from before it (release() checks promotes itself).
+		const floor = floors.floors[p.branch];
+		const raises = dataVersion !== undefined && floor?.dataVersion !== undefined && dataVersion > floor.dataVersion;
+		if (p.kind === "deploy" && floor && !floor.baseline && !raises && !p.forceData && Date.parse(floor.at) > Date.parse(p.at)) {
+			throw new DataFloorError(`${p.branch} had a one-way deploy since this was proposed, ${describeFloor(floor)}: ${p.artifact.artifactId} is older code. Reject it (typetorch reject ${p.id}) and deploy again`);
 		}
 	}
 	const rollout = options.rollout ?? p.rollout;

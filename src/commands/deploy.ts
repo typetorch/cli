@@ -271,7 +271,8 @@ export async function deployCommand(args: ParsedArgs) {
 	// The health window this build carries (typetorch.json "health"; kernel 0.3.7+ reads it on each server).
 	if (meta.health) info(dim(`  health      ${describeHealth(meta.health)}`));
 	const branch = branchFlag ?? meta.branch;
-	const decision = await planFor(branch, builtBefore ? meta.dataVersion : proj.config.dataVersion);
+	// A --no-build payload without a dataVersion, in a project that has one now, is from before any.
+	const decision = await planFor(branch, builtBefore ? (meta.dataVersion ?? (proj.config.dataVersion !== undefined ? 0 : undefined)) : proj.config.dataVersion);
 	for (const line of decision.notes) warn(line);
 	if (decision.oneWay) {
 		if (meta.health?.rollback !== false) {

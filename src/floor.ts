@@ -95,15 +95,21 @@ export async function readFloors(oc: Requester, universeId: number): Promise<Flo
 	}
 }
 
-/** Raises `branch`'s floor to `floor` (never lowers it; a baseline only where the branch has none). Never throws. */
-export async function writeFloor(oc: Requester, universeId: number, branch: string, floor: DataFloor): Promise<KeyWrite> {
-	return updateEntry(oc, universeId, FLOORS_KEY, (value) => {
+/**
+ * Raises `branch`'s floor to `floor` (never lowers it; a baseline only where the branch has none). `previous`: the floor
+ * this write replaced, for restoreFloor. Never throws.
+ */
+export async function writeFloor(oc: Requester, universeId: number, branch: string, floor: DataFloor): Promise<KeyWrite & { previous?: DataFloor }> {
+	let previous: DataFloor | undefined;
+	const write = await updateEntry(oc, universeId, FLOORS_KEY, (value) => {
 		const floors = typeof value === "object" && value !== null && !Array.isArray(value) ? { ...(value as Record<string, unknown>) } : {};
 		const current = floors[branch];
 		if (isFloor(current) && (current.seq >= floor.seq || floor.baseline)) return undefined;
+		previous = isFloor(current) ? current : undefined;
 		floors[branch] = floor;
 		return floors;
 	});
+	return { ...write, ...(write.outcome === "written" && previous ? { previous } : {}) };
 }
 
 /**

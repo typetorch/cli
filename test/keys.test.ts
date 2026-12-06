@@ -92,7 +92,7 @@ interface Call {
 }
 
 /** A fake apis.roblox.com: asset create/PATCH, operations, moderation and messaging. No real network. */
-function mockOpenCloud(options: { patchFails?: boolean; assetId?: number; ds?: ReturnType<typeof fakeDataStore>; moderation?: string } = {}) {
+function mockOpenCloud(options: { patchFails?: boolean; assetId?: number; ds?: ReturnType<typeof fakeDataStore>; moderation?: string; patchModeration?: string } = {}) {
 	const calls: Call[] = [];
 	const assetId = options.assetId ?? 555;
 	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -119,7 +119,7 @@ function mockOpenCloud(options: { patchFails?: boolean; assetId?: number; ds?: R
 			return json(200, { done: true, response: { assetId: String(assetId), moderationResult: { moderationState: "Approved" } } });
 		}
 		if (method === "GET" && url.pathname === "/assets/v1/operations/op-patch") {
-			return json(200, { done: true, response: { assetId: String(assetId), revisionId: "2", moderationResult: { moderationState: "Approved" } } });
+			return json(200, { done: true, response: { assetId: String(assetId), revisionId: "2", moderationResult: { moderationState: options.patchModeration ?? "Approved" } } });
 		}
 		if (method === "POST" && url.pathname === "/cloud/v2/universes/42:publishMessage") return json(200, {});
 		// the registry: no universe:read on this key, so releases fall back to the local log
@@ -430,6 +430,21 @@ describe("keys rotate (two phases) and keys resign: from the LIVE heads and sett
 		await expect(keys(reload(proj), ["rotate", "--yes", "--propagation-wait", "0", ...keyFlags(dir)])).rejects.toThrow(/--finish/);
 	});
 
+	test("phase 1 with the key asset not Approved: the old key file keeps signing; running it again goes on with the same new key", async () => {
+		const { dir, main, proj, ds } = setup();
+		const stuck = mockOpenCloud({ ds, moderation: "Rejected", patchModeration: "Rejected" });
+		const before = readFileSync(proj.configPath, "utf8");
+		await expect(captureOutput(() => keys(proj, ["rotate", "--yes", "--propagation-wait", "0", ...keyFlags(dir)]))).rejects.toThrow(/moderation is Rejected/);
+		expect(readKeyFile(paths(dir).main, { role: "main" }).info.publicKey).toBe(main.publicKey);
+		expect(readFileSync(proj.configPath, "utf8")).toBe(before);
+		expect(stuck.some((c) => c.path.endsWith(":publishMessage"))).toBe(false);
+		const waiting = readKeyFile(`${paths(dir).main}.new`, { role: "main" }).info.publicKey;
+		mockOpenCloud({ ds });
+		await captureOutput(() => keys(reload(proj), ["rotate", "--yes", "--propagation-wait", "0", ...keyFlags(dir)]));
+		expect(readKeyFile(paths(dir).main, { role: "main" }).info.publicKey).toBe(waiting);
+		expect(reload(proj).config.signingPublicKeys).toEqual([main.publicKey, waiting]);
+	});
+
 	test("--finish: nothing left to re-sign (current), the live records verify with the new key: trust only it, revoke the old one", async () => {
 		const { dir, main, proj, ds } = setup();
 		const calls = mockOpenCloud({ ds });
@@ -552,6 +567,10 @@ describe("keys rotate (two phases) and keys resign: from the LIVE heads and sett
 		// with a deploy key that reads the DataStore, the live head decides
 		(ds.values.heads as Record<string, unknown>).prod = liveHead("prod", 10, signer);
 		const live = new OpenCloudClient(FAKE_API_KEY);
+		await expect(approveProposal(reload(proj), pending, { io: scriptedInteraction({ answers: ["y"] }), oc: live, keyPaths: paths(dir) })).rejects.toThrow(/runs 12b63b9-0000010, asset 900000010/);
+		// a forged head naming the proposal's old build doesn't pass for what is live
+		const signed = liveHead("prod", 10, signer);
+		(ds.values.heads as Record<string, unknown>).prod = { ...liveHead("prod", 11), assetId: pending.proposal.artifact.assetId, prev: [signed] };
 		await expect(approveProposal(reload(proj), pending, { io: scriptedInteraction({ answers: ["y"] }), oc: live, keyPaths: paths(dir) })).rejects.toThrow(/runs 12b63b9-0000010, asset 900000010/);
 	});
 

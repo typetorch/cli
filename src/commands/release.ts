@@ -254,7 +254,6 @@ export async function release(input: ReleaseInput): Promise<ReleaseResult> {
 				if (moved && now.head) throw new HeadMovedError(`${input.branch} moved to ${describeHead(now.head)} since this ${input.action} read it (${was ? describeHead(was) : "no head"}); nothing was published. Check that deploy, then run this again`);
 			}
 			if (!now.readable && now.scopeMissing && prod && !input.force && !input.allowNotDurable) throw new MissingScopesError(scopeRefusal(input.branch, "nothing was published"));
-			const previous = canRead ? (await readFloors(oc, proj.config.universeId)).floors[input.branch] : undefined;
 			const floorEntry: DataFloor = {
 				seq: entry.seq,
 				assetId: entry.assetId,
@@ -265,10 +264,10 @@ export async function release(input: ReleaseInput): Promise<ReleaseResult> {
 				by: input.by,
 				why: input.oneWay.why,
 			};
-			const wrote = canRead ? await writeFloor(oc, proj.config.universeId, input.branch, floorEntry) : { error: "no Open Cloud client that reads the DataStore" };
+			const wrote = canRead ? await writeFloor(oc, proj.config.universeId, input.branch, floorEntry) : { outcome: undefined, error: "no Open Cloud client that reads the DataStore" };
 			if (!wrote.outcome) throw new DataFloorError(`the data floor couldn't be written (${wrote.error ?? "unknown"}); nothing was published: a one-way deploy writes its floor first (the deploy key needs ${DURABLE_SCOPES})`);
 			info(`  floor       DataStore floors.${input.branch} = ${describeFloor(floorEntry)} (one-way)`);
-			floorWritten = { floor: floorEntry, previous };
+			if (wrote.outcome === "written") floorWritten = { floor: floorEntry, previous: wrote.previous };
 		}
 		try {
 		// 2. The durable head, compare-and-set on the branch head the command read: servers that start later (or run but

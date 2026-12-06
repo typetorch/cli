@@ -200,6 +200,14 @@ test("deploy: a new branch with dataVersion 3 records a baseline floor and stays
 	expect((fake.store.values.floors as Record<string, DataFloor>).dev.baseline).toBeUndefined();
 });
 
+test("deploy --no-build: a payload from before typetorch.json had a dataVersion is below the floor", async () => {
+	const root = game({ dataVersion: 3 });
+	built(root, { channel: "dev" });
+	const fake = cloud({ floors: { dev: floor() } });
+	expect((await deploy(root, "--branch", "dev", "--no-build")).error?.message).toContain("below dev's data floor");
+	expect(fake.calls).toEqual([]);
+});
+
 test("deploy: the live head can't be read: what it replaces comes from this machine's log, with a warning", async () => {
 	const root = game();
 	built(root, { channel: "dev" });
