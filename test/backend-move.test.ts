@@ -168,6 +168,24 @@ describe("backend setup: the analytics sink (plans/35 B)", () => {
 		noSecrets(kept.out + dry.out + back.out);
 	});
 
+	test("a kept Basin sink whose token is only in the Secrets Store: kept without it, written back with --inline-secrets", async () => {
+		const signer = newSigner();
+		const body = { backend: { url: HOST, key: INGEST }, fleet: { url: HOST, token: INGEST }, analytics: { backend: "basin", events: EVENTS, recordings: RECORDINGS }, secrets: { "analytics.token": "tt_basin" } };
+		const cloud = fakeDataStoreCloud({ settings: signSettings(signer, 5, "2026-12-05T00:00:00.000Z", body as SettingsBody) });
+		const net = network();
+		const noToken = project();
+		const kept = await setup(["--flush-seconds", "30"], { proj: noToken, cloud, signer, fetch: net.fetch });
+		expect(kept.error).toBeUndefined();
+		expect(bodyOf(cloud).analytics).toEqual({ backend: "basin", events: EVENTS, recordings: RECORDINGS, flushSeconds: 30 });
+		expect((await setup(["--inline-secrets"], { proj: noToken, cloud, signer, fetch: net.fetch })).error?.message).toContain("BASIN_SEND_TOKEN");
+		const withToken = project({}, { ...KEYS, BASIN_SEND_TOKEN: SEND });
+		expect((await setup(["--flush-seconds", "20"], { proj: withToken, cloud, signer, fetch: net.fetch })).error).toBeUndefined();
+		expect(JSON.stringify(bodyOf(cloud))).not.toContain(SEND);
+		const inline = await setup(["--inline-secrets"], { proj: withToken, cloud, signer, fetch: net.fetch });
+		expect(inline.error).toBeUndefined();
+		expect((bodyOf(cloud).analytics as Record<string, unknown>).token).toBe(SEND);
+		noSecrets(inline.out);
+	});
 	test("refusals: no send token, no streams, --events without --analytics basin, http streams, a token flag; nothing written", async () => {
 		const noToken = project();
 		const cloud = fakeDataStoreCloud();
