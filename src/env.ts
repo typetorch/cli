@@ -263,6 +263,11 @@ export class Settings {
 		return real;
 	}
 
+	/** Whether Bun auto-loaded this value from a `.env*` file in the working directory (not a real env var). */
+	autoLoadedValue(name: string, value: string): boolean {
+		return this.autoLoaded.get(name)?.some((loaded) => loaded.trim() === value.trim()) ?? false;
+	}
+
 	get(name: string): Setting | undefined {
 		const real = this.realValue(name);
 		if (real) return { value: real, source: "environment" };
@@ -443,4 +448,29 @@ export function childEnv(extra: Record<string, string> = {}, options: { env?: Re
 	}
 	env.GIT_TERMINAL_PROMPT = "0";
 	return { ...env, ...extra };
+}
+
+/**
+ * The real environment minus every secret, for a child that needs the user's own setup rather than CHILD_ENV_ALLOW
+ * (Claude Code started by `init`, a package manager in `update`, an OS installer, the dev-server): drops
+ * NEVER_CHILD_VARS (except the names in `keep`), any value equal to a known secret, and whatever Bun auto-loaded from a
+ * `.env*` file (audit 2026-12-05, S3).
+ */
+export function inheritedEnv(options: { keep?: readonly string[]; env?: Record<string, string | undefined>; settings?: Settings } = {}): Record<string, string> {
+	const real = options.env ?? process.env;
+	const config = options.settings ?? settings();
+	const keep = new Set((options.keep ?? []).map((name) => name.toUpperCase()));
+	const secretNames = new Set(NEVER_CHILD_VARS.map((name) => name.toUpperCase()).filter((name) => !keep.has(name)));
+	const keptValues = new Set([...keep].map((name) => real[name]).filter((value): value is string => typeof value === "string"));
+	const secrets = new Set(config.secrets().filter((s) => s.length >= 8 && !keptValues.has(s)));
+	const env: Record<string, string> = {};
+	for (const [key, value] of Object.entries(real)) {
+		if (value === undefined) continue;
+		if (secretNames.has(key.toUpperCase()) || secrets.has(value)) continue;
+		const source = config.get(key)?.source;
+		if (source !== undefined && source !== "environment") continue; // from the game's .env, not the environment
+		if (config.autoLoadedValue(key, value)) continue; // Bun auto-loaded it (.env.local & co.)
+		env[key] = value;
+	}
+	return env;
 }
