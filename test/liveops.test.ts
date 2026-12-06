@@ -9,7 +9,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { autoRollbackHook } from "../src/commands/autorollback";
 import { withLocal } from "../src/commands/common";
-import { clockOffset } from "../src/commands/pin";
+import { approveProposal, propose } from "../src/commands/approve";
+import { clockOffset, pinCommand, pinFlags } from "../src/commands/pin";
+import { parseArgs } from "../src/args";
+import { scriptedInteraction } from "../src/interact";
+import { previousDifferent } from "../src/deployments";
+import { historyForRelease } from "../src/livehead";
 import { MissingScopesError, release } from "../src/commands/release";
 import { validateConfig, type Project } from "../src/config";
 import { appendLocalLog, readLocalLog, type LocalDeployment } from "../src/deployments";
@@ -207,6 +212,44 @@ describe("the live history (item 2)", () => {
 	});
 });
 
+describe("approve re-reads the live head", () => {
+	test("the branch moved since the proposal: a loud line before the y/N, the compare-and-set on the head as it is now", async () => {
+		const proj = project({ approval: "all" });
+		const p = propose(proj, { kind: "deploy", branch: "dev", branchChannel: "dev", artifact: artifact(47), force: false, by: "me", expected: expected(44) }, { name: "agent", explicit: false });
+		const cloud = fakeCloud({ heads: { dev: devHead(46) }, seq: 46 });
+		const { value, lines } = await quiet(() => approveProposal(proj, { proposal: p, status: "pending" }, { io: scriptedInteraction({ answers: ["y"] }), oc: cloud.oc as unknown as OpenCloud }));
+		expect(lines.join("\n")).toContain("dev MOVED since this was proposed: proposed against #44 dev-44");
+		expect(value?.entry).toMatchObject({ seq: 47, fromArtifactId: "dev-46" });
+		expect(cloud.published).toHaveLength(1);
+	});
+	test("a proposal below the floor with --force-data says so before the y/N", async () => {
+		const proj = project({ approval: "all" });
+		const p = propose(proj, { kind: "rollback", branch: "dev", branchChannel: "dev", artifact: artifact(41), force: false, by: "me", forceData: true }, { name: "agent", explicit: false });
+		const cloud = fakeCloud({ heads: { dev: devHead(46) }, seq: 46 });
+		const { lines } = await quiet(() => approveProposal(proj, { proposal: p, status: "pending" }, { io: scriptedInteraction({ answers: ["n"] }), oc: cloud.oc as unknown as OpenCloud }));
+		expect(lines.join("\n")).toContain("--force-data: this rollback may go below dev's data floor");
+	});
+});
+
+describe("rollback from the live history", () => {
+	test("an empty local log: the target comes from the DataStore head's prev", async () => {
+		const proj = project();
+		const cloud = fakeCloud({ heads: { dev: { ...devHead(44), prev: [devHead(43), devHead(42)] } } });
+		const live = await historyForRelease(proj, cloud.oc as unknown as OpenCloud, "dev", () => {});
+		const head = live.history.heads.get("dev")!;
+		expect(head).toMatchObject({ seq: 44 });
+		expect(previousDifferent(live.history.rows, "dev", head)).toMatchObject({ seq: 43, assetId: 1043, source: "registry" });
+		expect(live.expected).toMatchObject({ seq: 44, assetId: 1044 });
+	});
+	test("unreadable: the local log alone, with a warning", async () => {
+		const proj = project();
+		const warned: string[] = [];
+		const live = await historyForRelease(proj, fakeCloud({}, { v2Status: 403 }).oc as unknown as OpenCloud, "dev", (line) => warned.push(line));
+		expect(live.expected).toBeUndefined();
+		expect(warned[0]).toContain("choosing from this machine's log only");
+	});
+});
+
 describe("the automatic rollback re-reads the live head (item 2)", () => {
 	const fleet = { postAlert: async () => true } as unknown as FleetClient;
 	function deployed(proj: Project): LocalDeployment {
@@ -324,6 +367,28 @@ describe("one-way deploys and the data floor (item 5)", () => {
 		expect(cloud.values.floors).toMatchObject({ dev: { seq: 45, assetId: 1047, dataVersion: 4, why: "migrate inventories", by: "me" } });
 		expect(value.entry.oneWay).toEqual({ why: "migrate inventories", dataVersion: 4 });
 	});
+	test("entry.oneWay comes from the input (approve passes no extra): auto-rollback stays off", async () => {
+		const proj = project();
+		const cloud = fakeCloud({ heads: { dev: devHead(44) }, seq: 44 });
+		const { value } = await run(proj, cloud, { expected: expected(44), oneWay: { why: "w" } });
+		expect(value.entry.oneWay).toEqual({ why: "w" });
+	});
+	test("a one-way deploy whose head moved leaves no floor behind", async () => {
+		const proj = project();
+		const cloud = fakeCloud({ heads: { dev: devHead(46) }, seq: 46 });
+		await expect(run(proj, cloud, { expected: expected(44), oneWay: { why: "w", dataVersion: 4 } })).rejects.toBeInstanceOf(HeadMovedError);
+		expect(cloud.values.floors).toBeUndefined();
+		expect(cloud.calls).not.toContain("POST v1 floors");
+	});
+	test("a deploy that lands between the floor and the head write: the earlier floor comes back", async () => {
+		const proj = project();
+		const cloud = fakeCloud({ heads: { dev: devHead(44) }, seq: 44, floors: { dev: { ...floor, seq: 30, assetId: 1030, artifactId: "dev-30" } } });
+		cloud.serverWrites("heads", (value) => ({ ...value, dev: devHead(50) }));
+		await expect(run(proj, cloud, { expected: expected(44), oneWay: { why: "w", dataVersion: 4 } })).rejects.toBeInstanceOf(HeadMovedError);
+		expect(cloud.calls.filter((c) => c === "POST v1 floors")).toHaveLength(2);
+		expect((cloud.values.floors as Record<string, DataFloor>).dev).toMatchObject({ seq: 30, assetId: 1030 });
+		expect(cloud.published).toEqual([]);
+	});
 	test("the floor can't be written: nothing goes live (fails closed)", async () => {
 		const proj = project();
 		const cloud = fakeCloud({ heads: { dev: devHead(44) }, seq: 44 }, { failKeys: ["floors"] });
@@ -385,6 +450,34 @@ describe("one-way deploys and the data floor (item 5)", () => {
 		expect(project({ dataVersion: 2 }).config.dataVersion).toBe(2);
 		expect(() => project({ dataVersion: -1 })).toThrow();
 		expect(() => project({ dataVersion: 1.5 })).toThrow();
+	});
+});
+
+describe("pin (items 5 and 6)", () => {
+	function setup(cloud: ReturnType<typeof fakeCloud>) {
+		const proj = project({ members: { "12345": "owner" } });
+		for (const seq of [2, 60]) appendLocalLog(state(proj), { seq, at: AT.toISOString(), action: "deploy", branch: "dev", channel: "dev", artifactId: `dev-${seq}`, assetId: 1000 + seq, commit: `c${seq}`, commitHash: "", dirty: false, by: "me", universeId: 42 });
+		const pin = (argv: string[]) => quiet(() => pinCommand(parseArgs([...argv, "--branch", "dev", "--servers", "5f0c1a2b-0000-4000-8000-000000000001", "--config", proj.configPath], pinFlags), { oc: cloud.oc as unknown as OpenCloud, io: scriptedInteraction({ interactive: false }), now: () => Date.UTC(2026, 11, 6, 12, 0, 0) }));
+		return { proj, pin };
+	}
+	test("the PC's clock 60 s behind Roblox's: t from the Date header, the correction logged", async () => {
+		const cloud = fakeCloud({}, { date: "Sun, 06 Dec 2026 12:01:00 GMT" });
+		const { proj, pin } = setup(cloud);
+		const { lines } = await pin(["#60"]);
+		expect(lines.join("\n")).toContain("this PC's clock is");
+		const t = JSON.parse(cloud.published[0].message).t;
+		// the PC says 12:00:00; Roblox (the Date header, read about now) says 12:01:00
+		expect(Math.abs(t - Date.UTC(2026, 11, 6, 12, 1, 0))).toBeLessThan(5_000);
+		expect(require("node:fs").readFileSync(join(state(proj), "pins.jsonl"), "utf8")).toContain("clockCorrectionMs");
+	});
+	test("below the data floor: refused without --force-data", async () => {
+		const floor: DataFloor = { seq: 50, assetId: 1050, artifactId: "dev-50", commit: "c50", at: AT.toISOString(), by: "me", why: "migrate" };
+		const cloud = fakeCloud({ floors: { dev: floor } });
+		const { pin } = setup(cloud);
+		await expect(pin(["#2"])).rejects.toThrow("had a one-way deploy");
+		expect(cloud.published).toEqual([]);
+		await pin(["#60"]);
+		expect(cloud.published).toHaveLength(1);
 	});
 });
 

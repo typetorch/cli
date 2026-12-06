@@ -97,6 +97,21 @@ export async function writeFloor(oc: Requester, universeId: number, branch: stri
 	});
 }
 
+/**
+ * Undoes `writeFloor` after the deploy it was written for didn't go live: `branch` gets `previous` back (or no floor),
+ * only while its floor is still the one written (a later one-way deploy's floor stays). Never throws.
+ */
+export async function restoreFloor(oc: Requester, universeId: number, branch: string, written: DataFloor, previous: DataFloor | undefined): Promise<KeyWrite> {
+	return updateEntry(oc, universeId, FLOORS_KEY, (value) => {
+		const floors = typeof value === "object" && value !== null && !Array.isArray(value) ? { ...(value as Record<string, unknown>) } : {};
+		const current = floors[branch];
+		if (!isFloor(current) || current.seq !== written.seq || current.assetId !== written.assetId) return undefined;
+		if (previous) floors[branch] = previous;
+		else delete floors[branch];
+		return floors;
+	});
+}
+
 export function describeFloor(floor: DataFloor): string {
 	return `#${floor.seq} ${floor.artifactId}${floor.dataVersion !== undefined ? ` (dataVersion ${floor.dataVersion})` : ""}: "${floor.why}"`;
 }

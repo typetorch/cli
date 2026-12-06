@@ -66,7 +66,7 @@ import { describeTest, GATE_FLAGS, gateRelease, type TestDeps } from "./test.ts"
 import { gatePolicy, skipReason, type TestSummary } from "../cloudtest.ts";
 import { checkRollout, parseRollout } from "../rollout.ts";
 import { readSharedSeq } from "../seqstore.ts";
-import type { ExpectedHead } from "../livehead.ts";
+import { describeHead, readLiveHead, type ExpectedHead } from "../livehead.ts";
 import { checkFloor, readFloors } from "../floor.ts";
 
 export const PROPOSED_BY_VAR = "TYPETORCH_PROPOSED_BY";
@@ -176,6 +176,7 @@ export async function approveProposal(
 	const history = await watch.stage("read", () => readHistory(proj));
 	const head = history.heads.get(p.branch);
 	for (const line of describeProposal(state, head)) info(line);
+	if (p.forceData) warn(`--force-data: this ${p.kind} may go below ${p.branch}'s data floor (a one-way deploy); old code could read or overwrite migrated player data`);
 	if (p.oneWay) warn(`ONE-WAY deploy ("${p.oneWay.why}"${p.oneWay.dataVersion !== undefined ? `, dataVersion ${p.oneWay.dataVersion}` : ""}): approving writes ${p.branch}'s data floor first; rollback / promote / pin below it need --force-data afterwards`);
 
 	const targetChannel = approvalChannel(proj, p);
@@ -195,6 +196,22 @@ export async function approveProposal(
 		if (p.kind === "promote") checkPromoteChannel({ branch: p.branch, branchChannel: targetChannel, artifactId: p.artifact.artifactId, artifactChannel: p.artifact.channel });
 		checkChannelGuard({ branch: p.branch, branchChannel: targetChannel, artifactChannel: p.artifact.channel, dirty: p.artifact.dirty, force: p.force });
 		if (head && head.assetId === p.artifact.assetId) throw new Error(`${p.artifact.artifactId} is already live on ${p.branch}; reject the proposal (typetorch reject ${p.id})`);
+	}
+	// The compare-and-set uses the head as it is NOW (a proposal may wait hours, and approving one moves the branch for
+	// the next); when it moved since the proposal was written, say so loudly before the y/N.
+	let expected = p.expected;
+	if (p.kind !== "resign") {
+		const now = await readLiveHead(deployer, proj, p.branch);
+		if (now.readable) {
+			expected = now.head ?? null;
+			if (now.head?.assetId === p.artifact.assetId) throw new Error(`${p.artifact.artifactId} is already live on ${p.branch}; reject the proposal (typetorch reject ${p.id})`);
+			const moved = p.expected !== undefined && (p.expected === null ? now.head !== undefined : !now.head || now.head.seq !== p.expected.seq || now.head.assetId !== p.expected.assetId);
+			if (moved) {
+				warn(`${p.branch} MOVED since this was proposed: proposed against ${p.expected ? describeHead(p.expected) : "no head"}, it now runs ${now.head ? describeHead(now.head) : "nothing"}. Approving replaces what runs now`);
+			}
+		} else if (p.expected !== undefined) {
+			warn(`the live head couldn't be read (${now.error ?? "unknown"}); the publish is checked against the head read when this was proposed`);
+		}
 	}
 	const rollout = options.rollout ?? p.rollout;
 	checkRollout(p.branch, targetChannel, rollout);
@@ -257,7 +274,7 @@ export async function approveProposal(
 				...(test ? { test } : {}),
 			},
 			rollout,
-			expected: p.expected,
+			expected,
 			oneWay: p.oneWay,
 			forceData: p.forceData,
 		});

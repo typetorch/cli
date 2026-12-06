@@ -27,12 +27,12 @@
  */
 import type { Project } from "../config.ts";
 import { appendLocalLog, liveHeads, mergeDeployments, nextSeqFrom, readLocalLog, type LocalDeployment } from "../deployments.ts";
-import { debug, formatSeconds, info, warn, type Stopwatch } from "../log.ts";
-import { nextSharedSeq, type SharedSeq } from "../seqstore.ts";
+import { debug, dim, formatSeconds, info, warn, type Stopwatch } from "../log.ts";
+import { nextSharedSeq, SEQ_DATASTORE, type SharedSeq } from "../seqstore.ts";
 import { DURABLE_SCOPES, reportDurableHead, storeDurableHead, type DurableHeadResult } from "../durablehead.ts";
-import { checkFloor, DataFloorError, describeFloor, readFloors, writeFloor, type DataFloor } from "../floor.ts";
+import { checkFloor, DataFloorError, describeFloor, readFloors, restoreFloor, writeFloor, type DataFloor } from "../floor.ts";
 import { genuineHead } from "../headtrust.ts";
-import { describeHead, HeadMovedError, headMoved, type ExpectedHead } from "../livehead.ts";
+import { describeHead, HeadMovedError, headMoved, readLiveHead, type ExpectedHead } from "../livehead.ts";
 import type { BuildSources, Channel } from "../naming.ts";
 import { DEPLOY_TOPIC, deployMessage, encodeDeployMessage, type DeployMessage, type OpenCloud } from "../opencloud.ts";
 import type { DualSigner } from "../signing.ts";
@@ -192,7 +192,9 @@ export async function release(input: ReleaseInput): Promise<ReleaseResult> {
 		checkFloor({
 			read: await readFloors(oc, proj.config.universeId),
 			branch: input.branch,
-			prod: input.branchChannel === "prod",
+			// An unreadable floor refuses on prod, except for the automatic rollback (to the build the failed deploy
+			// replaced, live a minute ago): there it warns, like the missing durable head.
+			prod: input.branchChannel === "prod" && !input.allowNotDurable,
 			target: input.artifact,
 			rows: history.rows,
 			uploads: history.uploads,
@@ -228,10 +230,24 @@ export async function release(input: ReleaseInput): Promise<ReleaseResult> {
 			...(input.rollout !== undefined ? { rollout: input.rollout } : {}),
 			seqSource: decided.how,
 			...input.extra,
+			...(input.oneWay ? { oneWay: input.oneWay } : {}),
 		};
 		const text = encodeDeployMessage(message);
-		// 1. One-way (floor.ts): the data floor before anything goes live; a failed write stops here (fail closed).
+		const prod = input.branchChannel === "prod";
+		// 1. One-way (floor.ts): the data floor before anything goes live; a failed write stops here (fail closed). First
+		// the checks the head write would fail on, so a deploy that can't go live leaves no floor behind.
+		let floorWritten: { floor: DataFloor; previous: DataFloor | undefined } | undefined;
+		/** The head is stored or the message went out: from here the floor stays. */
+		let live = false;
 		if (input.oneWay) {
+			const now = await readLiveHead(oc, proj, input.branch);
+			if (now.readable && input.expected !== undefined) {
+				const was = input.expected;
+				const moved = was === null ? now.head !== undefined : !now.head || now.head.seq !== was.seq || now.head.assetId !== was.assetId;
+				if (moved && now.head) throw new HeadMovedError(`${input.branch} moved to ${describeHead(now.head)} since this ${input.action} read it (${was ? describeHead(was) : "no head"}); nothing was published. Check that deploy, then run this again`);
+			}
+			if (!now.readable && now.scopeMissing && prod && !input.force && !input.allowNotDurable) throw new MissingScopesError(scopeRefusal(input.branch, "nothing was published"));
+			const previous = canRead ? (await readFloors(oc, proj.config.universeId)).floors[input.branch] : undefined;
 			const floorEntry: DataFloor = {
 				seq: entry.seq,
 				assetId: entry.assetId,
@@ -245,10 +261,11 @@ export async function release(input: ReleaseInput): Promise<ReleaseResult> {
 			const wrote = canRead ? await writeFloor(oc, proj.config.universeId, input.branch, floorEntry) : { error: "no Open Cloud client that reads the DataStore" };
 			if (!wrote.outcome) throw new DataFloorError(`the data floor couldn't be written (${wrote.error ?? "unknown"}); nothing was published: a one-way deploy writes its floor first (the deploy key needs ${DURABLE_SCOPES})`);
 			info(`  floor       DataStore floors.${input.branch} = ${describeFloor(floorEntry)} (one-way)`);
+			floorWritten = { floor: floorEntry, previous };
 		}
+		try {
 		// 2. The durable head, compare-and-set on the branch head the command read: servers that start later (or run but
 		// miss the message) find it, and a deploy that landed meanwhile stops this one.
-		const prod = input.branchChannel === "prod";
 		const durable = await storeDurableHead(oc, proj.config.universeId, message, new Date(), {
 			expected: input.expected,
 			genuine: (value) => genuineHead(proj.config, input.branch, prod, value) !== undefined,
@@ -263,6 +280,7 @@ export async function release(input: ReleaseInput): Promise<ReleaseResult> {
 		}
 		reportDurableHead(durable, message);
 		const stored = durable.heads.outcome !== undefined;
+		live = stored;
 		const publish = () => watch.stage("publish", () => oc.publishMessage(proj.config.universeId, DEPLOY_TOPIC, text));
 		let logged: LocalDeployment;
 		if (stored) {
@@ -278,11 +296,21 @@ export async function release(input: ReleaseInput): Promise<ReleaseResult> {
 		} else {
 			// Not stored (no scopes, an outage, a client that can't read): the message is the only way out.
 			await publish();
+			live = true;
 			info(`  publish     ${formatSeconds(watch.timings.publish)}  ${DEPLOY_TOPIC} ${describeMessage(message)}`);
 			logged = { ...localEntry, timings: watch.total() };
 			appendLocalLog(history.stateDir, logged);
 		}
 		return { entry: logged, message, registry, durable };
+		} catch (error) {
+			// Not live (the head moved, no scopes, the only message failed): the floor goes back to what it was.
+			if (floorWritten && !live) {
+				const undone = await restoreFloor(oc, proj.config.universeId, input.branch, floorWritten.floor, floorWritten.previous);
+				if (undone.error) warn(`the data floor written for #${entry.seq} couldn't be restored (${undone.error}); check DataStore ${SEQ_DATASTORE}/floors.${input.branch}`);
+				else info(dim(`  floor       restored (#${entry.seq} didn't go live)`));
+			}
+			throw error;
+		}
 	});
 	// The explorer's chart mark (and the backend's deploy start for stuck servers). Best effort, after the lock.
 	const e = result.entry;

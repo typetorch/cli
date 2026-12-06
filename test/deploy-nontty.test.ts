@@ -75,7 +75,7 @@ const server = Bun.serve({
 });
 afterAll(() => server.stop(true));
 
-function game(): string {
+function game(channel: "dev" | "prod" = "dev"): string {
 	const root = mkdtempSync(join(tmpdir(), "tt-nontty-"));
 	writeFileSync(
 		join(root, "typetorch.json"),
@@ -87,9 +87,9 @@ function game(): string {
 	const meta = {
 		artifactId: "abc1234-0f0f0f",
 		project: "game",
-		channel: "dev",
-		branch: "dev",
-		gitBranch: "dev",
+		channel,
+		branch: channel,
+		gitBranch: channel,
 		commit: "abc1234",
 		commitHash: "abc1234".padEnd(40, "0"),
 		dirty: false,
@@ -180,6 +180,33 @@ describe("non-interactive deploys never wait on stdin", () => {
 					expect(output).toContain(`unknown option ${flag}`);
 					expect(requests).toEqual([]); // nothing read or uploaded
 				}
+			} finally {
+				dataStoreStatus = 0;
+			}
+		},
+		45_000,
+	);
+	test(
+		"save before send: a prod deploy whose key lacks the DataStore scopes is refused before the upload, with how to add them",
+		async () => {
+			const root = game("prod");
+			dataStoreStatus = 403;
+			requests.length = 0;
+			try {
+				const child = Bun.spawn(["bun", "--preload", join(root, "redirect.ts"), CLI, "deploy", "--branch", "prod", "--no-registry", "--no-build"], {
+					cwd: root,
+					stdin: "ignore",
+					stdout: "pipe",
+					stderr: "pipe",
+					env: childEnv(join(root, "home")),
+				});
+				const code = await child.exited;
+				const output = (await new Response(child.stdout).text()) + (await new Response(child.stderr).text());
+				expect(code).not.toBe(0);
+				expect(output).toContain("refusing to deploy to prod-channel branch prod");
+				expect(output).toContain("nothing was uploaded");
+				expect(output).toContain("Creator Hub > Open Cloud > API Keys");
+				expect(requests).not.toContain("create");
 			} finally {
 				dataStoreStatus = 0;
 			}

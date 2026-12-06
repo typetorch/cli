@@ -192,8 +192,12 @@ export async function pinCommand(args: ParsedArgs, deps: PinDeps = {}) {
 	const channel = branchChannel(proj.config, branch);
 	const reader = oc && typeof oc.request === "function" ? oc : undefined;
 	// The live history (builds deployed elsewhere count for the floor), the floors and Roblox's clock, in parallel.
+	const clock = deps.now ?? Date.now;
+	const before = clock();
 	const [live, floors] = await Promise.all([liveHistory(proj, reader), reader ? readFloors(reader, proj.config.universeId) : Promise.resolve(undefined)]);
 	const history = live.history;
+	// This PC's time halfway through the read, on the clock `t` is taken from.
+	const localDate = Math.round((before + clock()) / 2);
 
 	let artifact: Candidate | undefined;
 	if (wanted) {
@@ -204,11 +208,10 @@ export async function pinCommand(args: ParsedArgs, deps: PinDeps = {}) {
 			checkFloor({ read: floors, branch, prod: channel === "prod", target: artifact, rows: history.rows, uploads: history.uploads, forceData: flagBool(args, "force-data"), what: "pin" });
 		}
 	}
-	const offset = clockOffset(floors);
+	const offset = clockOffset(floors?.serverDate !== undefined ? { serverDate: floors.serverDate, localDate } : undefined);
 	if (offset !== 0) warn(`this PC's clock is ${Math.round(Math.abs(offset) / 1000)} s ${offset > 0 ? "behind" : "ahead of"} Roblox's: the pin's time comes from Roblox's clock (servers drop pins more than 120 s off)`);
 	const signed = channel === "prod";
 	const fields = { b: branch, by, ...(artifact ? { a: artifact.assetId } : {}), ...(unpin ? { unpin: true as const } : {}) };
-	const clock = deps.now ?? Date.now;
 	const now = () => clock() + offset;
 	const planned = pinMessages(fields, target, signed, now());
 	const keyPaths = signingKeyPaths(proj, args);
