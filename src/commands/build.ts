@@ -3,11 +3,13 @@ import { flagBool, flagInt, flagString, UsageError, type ParsedArgs } from "../a
 import { buildPayload, payloadBytes, PAYLOAD_FILE, readBuiltPayload, type PayloadMeta } from "../build.ts";
 import { appendUpload } from "../deployments.ts";
 import { gitInfo } from "../git.ts";
-import { dim, emitJson, formatBytes, formatSeconds, formatTimings, info, isJson, Stopwatch } from "../log.ts";
-import { branchNameError, formatSources } from "../naming.ts";
+import { dim, emitJson, formatBytes, formatSeconds, formatTimings, info, isJson, Stopwatch, warn, yellow } from "../log.ts";
+import { branchChannel, branchNameError, formatSources } from "../naming.ts";
 import { describeProtocol } from "../protocol.ts";
 import { describeHealth } from "../health.ts";
 import { keepPayload } from "../payloads.ts";
+import { oneWayPlan, readFloors } from "../floor.ts";
+import { liveHistory } from "../livehead.ts";
 import { fixCensoredName, uploadPayload } from "../upload.ts";
 import { channelFlag, openCloud, project, projectStateDir } from "./common.ts";
 
@@ -44,6 +46,8 @@ export const uploadFlags = {
 	channel: "string",
 	"no-build": "boolean",
 	"moderation-timeout": "string",
+	/** The build migrates player data: HealthRollback = false, so it can be promoted one-way (floor.ts). */
+	"one-way": "boolean",
 } as const;
 
 /** Build (clean, unless --no-build) and upload the payload; no registry change, no deploy message. */
@@ -53,10 +57,30 @@ export async function uploadCommand(args: ParsedArgs) {
 	const watch = new Stopwatch();
 	let meta: PayloadMeta;
 	let bytes: Uint8Array;
+	const oneWayFlag = flagBool(args, "one-way");
 	if (flagBool(args, "no-build")) {
 		({ meta, bytes } = readBuiltPayload(proj.root));
+		if (oneWayFlag && meta.health?.rollback !== false) throw new UsageError("--one-way: the payload was built with HealthRollback on; rebuild (drop --no-build)");
 	} else {
-		const built = await watch.stage("build", () => buildPayload(proj, { branch: flagString(args, "branch"), channel: channelFlag(args), clean: true, minify: !flagBool(args, "no-minify") }));
+		// Like deploy: the notes compare with what the branch runs (the DataStore), and a build whose dataVersion is above
+		// the branch's floor gets HealthRollback = false now (an uploaded payload can't change it when it is promoted).
+		const deployer = openCloud("deploy", true);
+		const liveRead = liveHistory(proj, deployer);
+		const notes = async (branch: string) => {
+			const read = await liveRead;
+			if (!read.live) warn(`the live history couldn't be read (${read.error ?? "unknown"}): the build notes use this machine's log`);
+			return { previous: read.history.heads.get(branch) };
+		};
+		const floors = deployer && proj.config.dataVersion !== undefined ? readFloors(deployer, proj.config.universeId) : Promise.resolve(undefined);
+		const oneWay = async (branch: string) => {
+			if (oneWayFlag) return true;
+			const read = await floors;
+			// Nothing goes live here, so a low dataVersion isn't refused; promote decides again.
+			const plan = oneWayPlan({ flag: false, dataVersion: proj.config.dataVersion, read, branch, prod: branchChannel(proj.config, branch) === "prod", forceData: read?.readable === true });
+			if (plan.oneWay) info(yellow(`  one-way     ${plan.oneWay.why}: built with HealthRollback off`));
+			return plan.oneWay !== undefined;
+		};
+		const built = await watch.stage("build", () => buildPayload(proj, { branch: flagString(args, "branch"), channel: channelFlag(args), clean: true, notes, oneWay, minify: !flagBool(args, "no-minify") }));
 		meta = built.meta;
 		bytes = payloadBytes(proj.root);
 		info(`  build       ${formatSeconds(watch.timings.build)}  ${describeBuild(meta)}`);
@@ -89,6 +113,8 @@ export async function uploadCommand(args: ParsedArgs) {
 				bytes: meta.bytes,
 				builtAt: meta.builtAt,
 				assetName: displayName,
+				...(meta.dataVersion !== undefined ? { dataVersion: meta.dataVersion } : {}),
+				...(meta.health ? { healthRollback: meta.health.rollback } : {}),
 				universeId: proj.config.universeId,
 				project: proj.config.project,
 				by,
@@ -102,5 +128,5 @@ export async function uploadCommand(args: ParsedArgs) {
 	if (name.renamed) info(dim(`  asset name was censored by Roblox's text filter; renamed to "${name.name}"`));
 	if (isJson()) return emitJson({ ...meta, branch, asset: { ...result, storedName: name.name }, timings });
 	info(`uploaded ${meta.artifactId} as asset ${result.assetId} (${name.name ?? result.displayName}), ${result.moderationState}, ${formatSeconds(timings.total)}`);
-	info(dim(`  publish it with: typetorch promote ${branch} ${result.assetId}`));
+	info(dim(`  publish it with: typetorch promote ${branch} ${result.assetId}${oneWayFlag ? " --one-way" : ""}`));
 }

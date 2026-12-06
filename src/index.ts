@@ -93,10 +93,12 @@ const COMMANDS: Record<string, Command> = {
 		flags: uploadFlags,
 		run: uploadCommand,
 		summary: "build and upload a payload, no deploy",
-		usage: `typetorch upload [--branch <b>] [--channel prod|dev] [--no-minify] [--no-build] [--moderation-timeout <s>]
+		usage: `typetorch upload [--branch <b>] [--channel prod|dev] [--no-minify] [--no-build] [--one-way] [--moderation-timeout <s>]
 
   Uploads the payload as a NEW private Model asset named tt-<branch>-<commit>[-dirty] and waits for moderation.
-  Does not touch live servers.`,
+  Does not touch live servers.
+  --one-way  the build migrates player data: HealthRollback = false, so \`promote --one-way\` can send it. Automatic
+             when typetorch.json "dataVersion" is above the branch's data floor`,
 	},
 	deploy: {
 		flags: deployFlags,
@@ -104,6 +106,7 @@ const COMMANDS: Record<string, Command> = {
 		summary: "build, upload, approve and send to live servers",
 		usage: `typetorch deploy [--branch <b>] [--channel prod|dev] [--no-build] [--no-minify] [--dry-run] [--message <text>] [--force] [--reupload <build>]
                  [--no-registry] [--moderation-timeout <s>] [--propose] [--proposed-by <who>]
+                 [--one-way] [--force-data] [--replace-live]
                  [--key-file <path>] [--fallback-key-file <path>]
 
   clean build -> upload (new Model asset) -> moderation = Approved -> "uploaded" record -> approval ->
@@ -115,7 +118,21 @@ const COMMANDS: Record<string, Command> = {
   --proposed-by <who>  who prepares it: cli, agent, dev-server/claude... (default: cli at a terminal, else agent)
   --dry-run      build and show what would be uploaded and sent; nothing leaves the machine except the seq read
   --no-build     deploy the last build (.typetorch/payload.rbxm)
-  --force        allow a dev-channel or dirty artifact on a prod-channel branch
+  --force        allow a dev-channel or dirty artifact on a prod-channel branch; on prod, also send the message when
+                 the deploy key lacks the DataStore scopes (otherwise refused before the upload)
+  Save before send: the branch head goes into the DataStore first (compare-and-set on the head this deploy read: a
+  deploy that landed meanwhile stops this one, naming it), then deployments.jsonl, then the message (a failed message
+  is a warning: servers read the stored head within about 60 s).
+  Prod-channel branches: refused when this checkout is behind the live commit, the live commit isn't in this clone
+  (git fetch), or it diverged from a live deploy made elsewhere; diverged from one made on this machine: a warning.
+  --replace-live   deploy anyway
+  --one-way        this deploy migrates player data: the branch's data floor is written to the DataStore before it
+                 goes live, the build gets HealthRollback = false, no automatic rollback, and rollback / promote / pin
+                 below it need --force-data. A raise of typetorch.json "dataVersion" above the branch's floor makes a deploy one-way by
+                 itself (the first deploy to a branch only records its dataVersion as the starting floor).
+                 --reupload follows the same rules with the build's own dataVersion.
+                 A guard against operator mistakes only: the kernel's own fallbacks can still run older builds
+  --force-data     deploy a typetorch.json "dataVersion" below the branch's data floor (--reupload: an older build too)
   --no-registry  does nothing since CLI 0.8 (there is no ConfigService registry; accepted for old scripts)
   Prod-channel branches: the message is signed with both keys (sig + sigF) when it is published; the key files are
   checked before the upload. Dev-channel messages are unsigned. See \`typetorch keys\`.
@@ -136,13 +153,19 @@ ${WIDEN_USAGE}`,
 		flags: promoteFlags,
 		run: promoteCommand,
 		summary: "point a branch at an uploaded build, no rebuild",
-		usage: `typetorch promote <branch> <artifactId|assetId|#seq|commit> [--force] [--dry-run] [--no-registry] [--message <text>]
+		usage: `typetorch promote <branch> <artifactId|assetId|#seq|commit> [--force] [--one-way] [--force-data] [--dry-run] [--no-registry] [--message <text>]
                   [--key-file <path>] [--fallback-key-file <path>]
 
   Re-publishes an approved payload asset to <branch> with a new seq (signed with both keys on a prod-channel branch).
   Finds it in the deployments (any branch) or in uploads.jsonl (an upload whose deploy stopped, or \`typetorch
   upload\`). A prod-channel branch takes only prod-channel artifacts, even with --force ("rebuild for prod"); a dirty
   one needs --force. \`promote <artifact> <branch>\` works too when only the second is a known branch.
+  The live history: the DataStore heads (with prev) and deployments join this machine's log (a warning when they
+  can't be read); "from" is the branch's live head, and the publish is a compare-and-set on it.
+  --one-way      the build migrates player data: the data floor is written first. Automatic when the build's dataVersion
+                 is above the branch's floor. Refused for a build with HealthRollback on (upload --one-way builds one
+                 with it off); no automatic rollback
+  --force-data   promote a build older than the branch's data floor (a one-way deploy; see deploy --one-way)
   Approval (typetorch.json "approval": "all" by default, "prod", or "none"): a person at a terminal approves right
   after the upload (y/N). Anyone else (an agent, the dev-server, --propose) only writes a proposal:
   approve it with \`typetorch approve <id>\`.
@@ -156,11 +179,14 @@ ${ROLLOUT_USAGE}`,
 		flags: rollbackFlags,
 		run: rollbackCommand,
 		summary: "point a branch back at an earlier build",
-		usage: `typetorch rollback [--branch <b>] [--to <commit|artifactId|assetId|#seq>] [--force] [--dry-run] [--no-registry]
+		usage: `typetorch rollback [--branch <b>] [--to <commit|artifactId|assetId|#seq>] [--force] [--force-data] [--dry-run] [--no-registry]
                    [--key-file <path>] [--fallback-key-file <path>]
 
   No build, upload or moderation wait. Without --to: the newest earlier deployment on the branch whose artifact
-  differs from the live one. Searches the local log.
+  differs from the live one. Searches the live history: the DataStore heads (with prev) and deployments, so deploys
+  made elsewhere count, plus the local log (the local log alone, with a warning, when the DataStore can't be read).
+  The publish is a compare-and-set on the live head it read.
+  --force-data   roll back below the branch's data floor (a one-way deploy; see deploy --one-way)
   Approval (typetorch.json "approval": "all" by default, "prod", or "none"): a person at a terminal approves right
   after the upload (y/N). Anyone else (an agent, the dev-server, --propose) only writes a proposal:
   approve it with \`typetorch approve <id>\`.
@@ -361,14 +387,16 @@ ${ROLLOUT_USAGE}`,
 		summary: "A/B pins: run a build on some servers",
 		usage: `typetorch pin <artifactId|assetId|#seq|commit> --branch <b> (--servers <jobId,...> | --pct <1-99>) [--by <userId>]
 typetorch pin --unpin --branch <b> (--servers <jobId,...> | --all) [<artifact>] [--by <userId>]
-              [--dry-run] [--no-registry] [--key-file <path>] [--fallback-key-file <path>]
+              [--dry-run] [--no-registry] [--force-data] [--key-file <path>] [--fallback-key-file <path>]
 
   Publishes TypeTorch/pin (kernel 0.2.3): servers of branch <b> whose JobId is listed, or whose bucket is below
   --pct, run the artifact until the next deploy reaches them, an unpin, or they close. --all (unpin only) = every
   server. Prod-channel branches: signed with both keys (sig + sigF) when published. Approval follows typetorch.json
   "approval" like a deploy: a y/N here (pins can't be proposals: servers drop them after 120 s). --by: the userId
   sent as the pinner (default: the only "owner" in members, else the creator userId); servers accept owners only.
-  Many JobIds are split over several messages (1 KiB each), each signed.`,
+  Many JobIds are split over several messages (1 KiB each), each signed.
+  A build below the branch's data floor (a one-way deploy) needs --force-data. When this PC's clock is more than 30 s
+  off Roblox's (the DataStore read's Date header), the pin's time comes from Roblox's clock (logged in pins.jsonl).`,
 	},
 	keys: {
 		flags: keysFlags,

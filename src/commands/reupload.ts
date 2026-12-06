@@ -14,8 +14,10 @@ import { flagBool, flagInt, flagString, UsageError, type ParsedArgs } from "../a
 import { sha256, type PayloadMeta } from "../build.ts";
 import { appendUpload, matchDeployment, type UploadRecord } from "../deployments.ts";
 import { gitInfo } from "../git.ts";
-import { bold, dim, emitJson, formatSeconds, formatTimings, info, isJson, Stopwatch } from "../log.ts";
+import { bold, dim, emitJson, formatSeconds, formatTimings, info, isJson, Stopwatch, warn, yellow } from "../log.ts";
 import { branchChannel, branchNameError } from "../naming.ts";
+import { checkFloor, checkOneWayBuild, dataFactsFor, oneWayPlan, planRequest, readFloors, type OneWayPlan } from "../floor.ts";
+import { historyForRelease } from "../livehead.ts";
 import { readKeptPayload } from "../payloads.ts";
 import { checkPayloadContents } from "../rbxm.ts";
 import { fixCensoredName, uploadPayload } from "../upload.ts";
@@ -70,8 +72,10 @@ export async function reuploadCommand(args: ParsedArgs) {
 	if (branchFlag && branchNameError(branchFlag)) throw new UsageError(branchNameError(branchFlag)!);
 	const dryRun = flagBool(args, "dry-run");
 	const force = flagBool(args, "force");
-	const history = withLocal(proj);
-	const found = findBuild(history, wanted, branchFlag);
+	const oneWayFlag = flagBool(args, "one-way");
+	const forceData = flagBool(args, "force-data");
+	const local = withLocal(proj);
+	const found = findBuild(local, wanted, branchFlag);
 	if (!found) throw new UsageError(`nothing matches "${wanted}" in this machine's deployments or uploads; try a #seq, asset id, artifact id or commit from \`typetorch deployments\``);
 	const branch = branchFlag ?? found.branch;
 	const stateDir = projectStateDir(proj);
@@ -87,11 +91,28 @@ export async function reuploadCommand(args: ParsedArgs) {
 	const targetChannel = branchChannel(proj.config, branch);
 	checkPromoteChannel({ branch, branchChannel: targetChannel, artifactId: found.artifactId, artifactChannel: found.channel });
 	checkChannelGuard({ branch, branchChannel: targetChannel, artifactChannel: found.channel, dirty: found.dirty, force });
+	const deployer = openCloud("deploy", true);
+	// What the branch runs (the DataStore), for "from", the compare-and-set and the floor check.
+	const live = await historyForRelease(proj, deployer, branch, warn);
+	const history = live.history;
 	const head = history.heads.get(branch);
+	// The data floor (floor.ts): the same one-way / dataVersion rules as deploy, with the build's own dataVersion, and, as
+	// these are old bytes under a new asset id, the same "never older than a one-way deploy" rule as promote.
+	const facts = dataFactsFor(history, found.artifactId);
+	let oneWay: OneWayPlan = { notes: [] };
+	if (deployer) {
+		const read = await readFloors(deployer, proj.config.universeId);
+		const prod = targetChannel === "prod";
+		oneWay = oneWayPlan({ flag: oneWayFlag, why: flagString(args, "message"), dataVersion: facts.dataVersion, read, branch, prod, forceData });
+		for (const line of oneWay.notes) warn(line);
+		checkOneWayBuild(oneWay, facts, "re-upload", found.artifactId, forceData);
+		const target = { assetId: found.assetId, artifactId: found.artifactId, ...(facts.dataVersion !== undefined ? { dataVersion: facts.dataVersion } : {}) };
+		checkFloor({ read, branch, prod, target, rows: history.rows, uploads: history.uploads, forceData, what: "re-upload" });
+	}
 	const by = gitInfo(proj.root).userName;
 	const summary = `${found.artifactId} (asset ${found.assetId}${found.seq >= 0 ? `, #${found.seq} on ${found.branch}` : ", an upload"}) as a NEW asset, then deploy it to ${branch}`;
 	if (dryRun) {
-		const plan = { dryRun: true, reupload: { artifactId: found.artifactId, oldAssetId: found.assetId, bytes: bytes.length, sha256: sha256(bytes) }, branch, branchChannel: targetChannel, head: head ?? null };
+		const plan = { dryRun: true, reupload: { artifactId: found.artifactId, oldAssetId: found.assetId, bytes: bytes.length, sha256: sha256(bytes) }, branch, branchChannel: targetChannel, head: head ?? null, oneWay: oneWay.oneWay ?? null };
 		if (isJson()) return emitJson(plan);
 		info(bold(`dry run: would re-upload ${summary}`));
 		info(`  bytes     ${bytes.length} (sha256 ${sha256(bytes).slice(0, 16)}), the kept payload`);
@@ -104,9 +125,9 @@ export async function reuploadCommand(args: ParsedArgs) {
 	// Published here (a person's y/N, or approval "none") to a prod-channel branch: both keys now, before the upload.
 	const signer = decided.mode.kind !== "propose" ? signerFor(proj, targetChannel, keyPaths) : undefined;
 	const assets = openCloud("assets")!;
-	const deployer = openCloud("deploy", true);
 	const watch = new Stopwatch();
 	info(`re-uploading ${summary}`);
+	if (oneWay.oneWay) info(yellow(`  one-way     ${oneWay.oneWay.why}: the data floor is written before it goes live`));
 	const meta = { artifactId: found.artifactId, channel: found.channel, commit: found.commit } as PayloadMeta;
 	const message = `re-upload of ${found.artifactId} (asset ${found.assetId} was taken down or unavailable)`;
 	const upload = await uploadPayload(assets, proj.config, meta, bytes, branch, {
@@ -130,6 +151,7 @@ export async function reuploadCommand(args: ParsedArgs) {
 				...(found.builtAt ? { builtAt: found.builtAt } : {}),
 				assetName: displayName,
 				...(found.protocolHash ? { protocolHash: found.protocolHash } : {}),
+				...facts,
 				universeId: proj.config.universeId,
 				project: proj.config.project,
 				by,
@@ -172,7 +194,7 @@ export async function reuploadCommand(args: ParsedArgs) {
 		proj,
 		mode: decided.mode,
 		proposer: decided.proposer,
-		request: { kind: "deploy", branch, branchChannel: targetChannel, artifact, message, changes: found.changes, force, by, from: head, ...(test ? { test } : {}) },
+		request: { kind: "deploy", branch, branchChannel: targetChannel, artifact, message, changes: found.changes, force, by, from: head, ...(test ? { test } : {}), ...(live.expected !== undefined ? { expected: live.expected } : {}), ...(forceData ? { forceData } : {}), ...planRequest(oneWay, facts) },
 		oc: deployer,
 		history,
 		watch,

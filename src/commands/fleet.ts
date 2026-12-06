@@ -292,7 +292,7 @@ export interface AutoRollbackHook {
 	/** Percent of the servers that tried the seq. */
 	threshold: number;
 	/** Rolls the branch back (autorollback.ts); called once, after the summary. */
-	run(input: { summary: FleetSummary; decision: RollbackDecision; reason: string }): Promise<{ rolledBack: boolean; kept?: boolean; seq?: number }>;
+	run(input: { summary: FleetSummary; decision: RollbackDecision; reason: string }): Promise<{ rolledBack: boolean; kept?: boolean; seq?: number; stopped?: string }>;
 }
 
 export interface WaitResult {
@@ -301,7 +301,7 @@ export interface WaitResult {
 	timedOut: boolean;
 	resent: boolean;
 	decision?: RollbackDecision;
-	autoRollback?: { rolledBack: boolean; kept?: boolean; seq?: number };
+	autoRollback?: { rolledBack: boolean; kept?: boolean; seq?: number; stopped?: string };
 	/** Servers that never reported (no failures anywhere). */
 	stuck?: string[];
 	/** Why there is no summary (not configured, an API error). */

@@ -38,6 +38,7 @@ import { payloadNotes, sourceChanges } from "./changes.ts";
 import { liveHeads, readLocalLog } from "./deployments.ts";
 import { stateDir } from "./state.ts";
 import { compatNote, PROTOCOL_ATTRIBUTE, protocolHash, protocolStatus, type ProtocolStatus } from "./protocol.ts";
+import { DATA_VERSION_ATTRIBUTE } from "./floor.ts";
 import { effectiveHealth, healthAttributes, type EffectiveHealth } from "./health.ts";
 import { buildCacheEnabled, cacheUnsupported, removeStrayBuildInfo, restoreBuildCache, saveBuildCache, withFullInvalidation } from "./build-cache.ts";
 
@@ -87,6 +88,8 @@ export interface PayloadMeta {
 	protocol?: { status: ProtocolStatus; since?: number; networks: number; files: string[] };
 	/** The health window stamped as HealthErrors / HealthWindow / HealthRollback (typetorch.json "health", health.ts). */
 	health?: EffectiveHealth;
+	/** typetorch.json "dataVersion" at build time, stamped as DataVersion (floor.ts: promote and --reupload read it). */
+	dataVersion?: number;
 }
 
 export interface BuildTarget {
@@ -413,6 +416,11 @@ export interface BuildOptions {
 	 * read started with the build has usually finished). Default: no message, the previous head from the local log.
 	 */
 	notes?: (branch: string) => Promise<NotesInput> | NotesInput;
+	/**
+	 * A one-way deploy (floor.ts): true stamps HealthRollback = false, so no server rolls the build back by itself.
+	 * Called with `notes` (after rbxtsc), so the data floor read started with the build has usually finished.
+	 */
+	oneWay?: (branch: string) => Promise<boolean> | boolean;
 }
 
 export interface NotesInput {
@@ -578,7 +586,8 @@ export async function buildPayload(project: Project, options: BuildOptions = {})
 	const payloadPath = join(root, PAYLOAD_FILE);
 	// The health window (kernel 0.3.7, plans/17 blocker 5): typetorch.json "health" for this build's channel, always
 	// stamped (the defaults without settings), so the build carries its own thresholds wherever it is promoted.
-	const health = effectiveHealth(project.config.health, target.channel);
+	const configured = effectiveHealth(project.config.health, target.channel);
+	const health: EffectiveHealth = options.oneWay && (await options.oneWay(target.branch)) ? { ...configured, rollback: false, source: "one-way deploy" } : configured;
 	const attributes = (id: string): Record<string, string | number | boolean> => {
 		const stamped: Record<string, string | number | boolean> = {
 			ArtifactId: id,
@@ -593,6 +602,7 @@ export async function buildPayload(project: Project, options: BuildOptions = {})
 		stamped.Notes = notes;
 		if (protocol.hash) stamped[PROTOCOL_ATTRIBUTE] = protocol.hash;
 		stamped[ASSETS_PAYLOAD_ATTRIBUTE] = assetsJson;
+		if (project.config.dataVersion !== undefined) stamped[DATA_VERSION_ATTRIBUTE] = project.config.dataVersion;
 		Object.assign(stamped, healthAttributes(health));
 		return stamped;
 	};
@@ -662,6 +672,7 @@ export async function buildPayload(project: Project, options: BuildOptions = {})
 		...(protocol.hash ? { protocolHash: protocol.hash } : {}),
 		protocol: { status: protocolState, ...(previous?.seq !== undefined ? { since: previous.seq } : {}), networks: protocol.networks, files: protocol.files },
 		health,
+		...(project.config.dataVersion !== undefined ? { dataVersion: project.config.dataVersion } : {}),
 	};
 	writeFileSync(join(root, PAYLOAD_META), JSON.stringify(meta, null, "\t") + "\n");
 	return { compiler: compilerKey, meta, timings: watch.total(), target };

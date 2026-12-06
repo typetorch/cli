@@ -39,7 +39,9 @@ import { KEY_FILE_FLAGS, noteRegistryFlags, openCloud, project, readHistory } fr
 import { loadSigner } from "../keyfiles.ts";
 import { readSettings, verifySettingsRecord } from "../settings.ts";
 import { HEADS_KEY, readSharedSeq } from "../seqstore.ts";
-import { keyFingerprint, RESIGN, verifyFields, type SignedFields } from "../signing.ts";
+import { keyFingerprint } from "../signing.ts";
+import { asSignedHead, signedByKey, signedByProject, type SignedHead } from "../headtrust.ts";
+export { asSignedHead, signedByKey, signedByProject, type SignedHead } from "../headtrust.ts";
 import { sleep } from "../runtime.ts";
 import { changeSettings } from "./settings.ts";
 import { apiKeysCommand, type ApiKeysDeps } from "./apikeys.ts";
@@ -291,8 +293,6 @@ export async function initFallback(ctx: KeysContext) {
 /** Seconds between the overlap key asset and the re-signs: the rekey hint's 30 s rate limit plus LoadAsset's lag. */
 export const PROPAGATION_SECONDS = 60;
 
-/** Seqs above this are junk a game server wrote (the same bound as the audit's SEQ_SANE_MAX). */
-const SANE_SEQ_MAX = 2 ** 40;
 
 /** The key file's public key, or undefined (missing or unreadable: a lost key is one reason to rotate). */
 function keyFilePublicKey(path: string): string | undefined {
@@ -531,58 +531,6 @@ export interface ResignResult {
 	seq?: number;
 	proposalId?: string;
 	error?: string;
-}
-
-/** A branch head as signed: the DataStore's `heads.<branch>` (or a `prev` entry), or a line of the local log. */
-export interface SignedHead {
-	seq: number;
-	assetId: number;
-	artifactId: string;
-	commit: string;
-	channel: string;
-	t: number;
-	r?: unknown;
-	rollback?: unknown;
-	sig?: unknown;
-	sigF?: unknown;
-	deployedAt?: string;
-	at?: string;
-	commitHash?: string;
-	dirty?: boolean;
-	sources?: BuildSources;
-	by?: string;
-}
-
-const wholeNumber = (value: unknown, max = Number.MAX_SAFE_INTEGER): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max;
-
-/** `value` as a head with every signed field in a sane shape, or undefined (junk a game server could have written). */
-export function asSignedHead(value: unknown): SignedHead | undefined {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-	const head = value as Record<string, unknown>;
-	if (!wholeNumber(head.seq, SANE_SEQ_MAX) || !wholeNumber(head.assetId) || head.assetId === 0 || !wholeNumber(head.t)) return undefined;
-	for (const field of ["artifactId", "commit", "channel"]) if (typeof head[field] !== "string") return undefined;
-	return head as unknown as SignedHead;
-}
-
-function signedFields(branch: string, head: SignedHead): SignedFields {
-	const r = head.r === RESIGN ? RESIGN : head.r === 1 || head.rollback === true ? 1 : undefined;
-	return { b: branch, a: head.assetId, i: head.artifactId, s: head.seq, c: head.commit, ch: head.channel, t: head.t, ...(r !== undefined ? { r } : {}) };
-}
-
-/** `sig` verifies with `key` (whatever `sigF` says). */
-export function signedByKey(branch: string, head: SignedHead, key: string): boolean {
-	return typeof head.sig === "string" && verifyFields(key, signedFields(branch, head), head.sig);
-}
-
-/**
- * A head the project's keys made: `sigF` by the fallback key AND `sig` by one of `mainKeys`. Game code can write the
- * DataStore but can make neither, and a leaked main key alone can't make `sigF`; so a head that passes is safe to sign
- * again with a new key, and one that doesn't is never re-signed.
- */
-export function signedByProject(branch: string, head: SignedHead, mainKeys: readonly string[], fallbackKey: string | undefined): boolean {
-	if (!fallbackKey || typeof head.sigF !== "string" || typeof head.sig !== "string") return false;
-	const fields = signedFields(branch, head);
-	return verifyFields(fallbackKey, fields, head.sigF) && mainKeys.some((key) => verifyFields(key, fields, head.sig as string));
 }
 
 /**
