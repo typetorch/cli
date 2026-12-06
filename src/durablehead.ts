@@ -27,7 +27,7 @@
 import { createHash } from "node:crypto";
 import { debug, info, warn } from "./log.ts";
 import type { DeployMessage, OpenCloud } from "./opencloud.ts";
-import { DEPLOYMENTS_KEY, HEADS_KEY, SEQ_DATASTORE } from "./seqstore.ts";
+import { DEPLOYMENTS_KEY, HEADS_KEY, SEQ_DATASTORE, SEQ_SANE_MAX } from "./seqstore.ts";
 
 /** The kernel keeps this many deployments (Constants.DEPLOYMENTS_KEPT). */
 export const DEPLOYMENTS_KEPT = 100;
@@ -111,6 +111,8 @@ const isSigned = (head: Record<string, unknown>) => typeof head.sig === "string"
  */
 export function headReplaces(stored: unknown, head: KernelHead): boolean {
 	if (!isHead(stored)) return true;
+	// A stored seq above SEQ_SANE_MAX is junk (game-written, audit S2), signed-looking or not: it never blocks a head.
+	if (typeof stored.seq === "number" && stored.seq > SEQ_SANE_MAX) return true;
 	if (isSigned(stored) && !isSigned(head as unknown as Record<string, unknown>)) return false;
 	const storedSeq = typeof stored.seq === "number" ? stored.seq : 0;
 	if (head.seq !== storedSeq) return head.seq > storedSeq;

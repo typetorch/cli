@@ -504,6 +504,20 @@ describe("doctor: the backend", () => {
 		expect(byName["record backend"]).toMatchObject({ status: "warn" });
 		expect(byName["record backend"]!.detail).toContain("backend setup");
 	});
+	test("no backend.url in typetorch.json: the admin token goes to the record's address only when the record verified (audit S1)", async () => {
+		const sentAdmin = (server: ReturnType<typeof fakeServer>) => async (input: string | URL | Request, init?: RequestInit) => {
+			if (JSON.stringify(init?.headers ?? {}).includes(ADMIN)) server.calls.push({ method: "ADMIN", url: String(input) } as never);
+			return server.fetch(input as string, init);
+		};
+		const forged = fakeServer({ access: { seq: 5, owners: [15] } });
+		const untrusted = await backendChecks({ creds: creds(), body: body(), seq: 5, fetch: sentAdmin(forged) as typeof fetch });
+		expect(untrusted.find((c) => c.name === "owners")).toBeUndefined();
+		expect(forged.calls.some((c) => c.method === "ADMIN")).toBe(false);
+		const signed = fakeServer({ access: { seq: 5, owners: [15] } });
+		const trusted = await backendChecks({ creds: creds(), body: body(), seq: 5, trusted: true, fetch: sentAdmin(signed) as typeof fetch });
+		expect(trusted.find((c) => c.name === "owners")).toMatchObject({ status: "ok" });
+		expect(signed.calls.some((c) => c.method === "ADMIN")).toBe(true);
+	});
 	test("no admin token: a warning naming what is off, and no owner check", async () => {
 		const checks = await backendChecks({ configUrl: HOST, creds: creds(INGEST, null), body: body(), fetch: fakeServer().fetch });
 		expect(checks.find((c) => c.name === "backend admin")).toMatchObject({ status: "warn" });

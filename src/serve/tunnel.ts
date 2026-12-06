@@ -13,7 +13,7 @@ import { chmodSync, existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { tunnelUrlIn } from "../backendrun.ts";
-import { childEnv } from "../env.ts";
+import { childEnv, inheritedEnv } from "../env.ts";
 import { cloudflaredInstall } from "../init/thispc.ts";
 import { which } from "../runtime.ts";
 
@@ -45,7 +45,7 @@ export async function ensureCloudflared(log: Log): Promise<string> {
 	if (!how.cmd || !which(how.cmd[0])) throw new Error(`cloudflared isn't installed: ${how.show}`);
 	log("info", `cloudflared isn't installed; installing it (${how.show})`);
 	const code = await new Promise<number | null>((done) => {
-		const child = spawn(how.cmd![0], how.cmd!.slice(1), { stdio: "ignore", windowsHide: true });
+		const child = spawn(how.cmd![0], how.cmd!.slice(1), { stdio: "ignore", windowsHide: true, env: inheritedEnv() });
 		child.on("error", () => done(-1));
 		child.on("exit", done);
 	});

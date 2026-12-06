@@ -19,7 +19,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { settings } from "../env.ts";
+import { API_KEY_VARS, inheritedEnv, JOB_KEY_VARS } from "../env.ts";
 import { red } from "../log.ts";
 import { isBun, resolveCommand, which } from "../runtime.ts";
 
@@ -122,17 +122,13 @@ export const REMOTE_CLAUDE_USAGE = `typetorch remote-claude [--users <id,id,...>
   next to this CLI (npm installs it there: npm i -g ${DEV_SERVER_PACKAGE}), or a sibling ../dev-server checkout.
   With npx: npx -p @typetorch/cli -p ${DEV_SERVER_PACKAGE} typetorch remote-claude ...`;
 
-/** The environment for the dev-server: the real one, minus what Bun auto-loaded from .env files here. */
+/**
+ * The environment for the dev-server: the real one, minus what Bun auto-loaded from .env files here, minus every secret
+ * it has no use for (audit S3: signing key paths, backend and Basin tokens). It keeps the Open Cloud key variables:
+ * it hands them to its own deploys (and scrubs them from Claude's environment itself).
+ */
 export function devServerEnv(): Record<string, string> {
-	const config = settings();
-	const env: Record<string, string> = {};
-	for (const [key, value] of Object.entries(process.env)) {
-		if (value === undefined) continue;
-		const source = config.get(key)?.source;
-		if (source !== undefined && source !== "environment") continue;
-		env[key] = value;
-	}
-	return env;
+	return inheritedEnv({ keep: [...API_KEY_VARS, ...Object.values(JOB_KEY_VARS)] });
 }
 
 /** Runs the dev-server with `argv`; resolves with its exit code. */
