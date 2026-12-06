@@ -220,7 +220,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 
 	if (dryRun) {
 		const reports: EndpointReport[] = [
-			await checkBackendEndpoint({ url, key: choice.value, admin, requireAdmin: choice.source === "new", requireKey: choice.source !== "new", kernelRules: true, fetch: deps.fetch, parts: plan.sink === "duckdb" ? ["fleet", "analytics"] : ["fleet"] }),
+			await checkBackendEndpoint({ url, key: choice.value, admin, requireAdmin: true, requireKey: choice.source !== "new", kernelRules: true, fetch: deps.fetch, parts: plan.sink === "duckdb" ? ["fleet", "analytics"] : ["fleet"] }),
 		];
 		if (plan.sink !== "duckdb") reports.push(await checkAnalyticsEndpoint(plan.sink, { fetch: deps.fetch }));
 		if (ingest && choice.value) reports.push(await checkIngestEndpoint({ url: ingest, key: choice.value, fetch: deps.fetch }));
