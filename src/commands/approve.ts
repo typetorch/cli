@@ -66,7 +66,7 @@ import { describeTest, GATE_FLAGS, gateRelease, type TestDeps } from "./test.ts"
 import { gatePolicy, skipReason, type TestSummary } from "../cloudtest.ts";
 import { checkRollout, parseRollout } from "../rollout.ts";
 import { readSharedSeq } from "../seqstore.ts";
-import { describeHead, readLiveHead, type ExpectedHead } from "../livehead.ts";
+import { describeHead, historyForRelease, readLiveHead, type ExpectedHead } from "../livehead.ts";
 import { checkFloor, readFloors } from "../floor.ts";
 
 export const PROPOSED_BY_VAR = "TYPETORCH_PROPOSED_BY";
@@ -173,7 +173,10 @@ export async function approveProposal(
 	const dir = projectStateDir(proj);
 	const deployer = options.oc ?? openCloud("deploy")!;
 	const watch = new Stopwatch();
-	const history = await watch.stage("read", () => readHistory(proj));
+	// The live history (livehead.ts) for releases, so the floor check sees builds deployed elsewhere; a re-sign keeps
+	// this machine's log (its own check below reads the DataStore head).
+	const history =
+		p.kind === "resign" ? await watch.stage("read", () => readHistory(proj)) : (await watch.stage("read", () => historyForRelease(proj, deployer, p.branch, warn))).history;
 	const head = history.heads.get(p.branch);
 	for (const line of describeProposal(state, head)) info(line);
 	if (p.forceData) warn(`--force-data: this ${p.kind} may go below ${p.branch}'s data floor (a one-way deploy); old code could read or overwrite migrated player data`);

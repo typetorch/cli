@@ -666,8 +666,8 @@ the dev-server, a teammate or another worktree). Since this release:
   superseded the failed one; its own publish is a compare-and-set on the failed deploy.
 - **The stale-checkout guard** (prod-channel `deploy` only): passes when the build contains the live commit; refuses
   when the checkout is behind it, when the live commit isn't in this clone (`git fetch`), or when they diverged and
-  the live deploy wasn't made from this machine (made here: a warning). `--replace-live` overrides. Backtested on two
-  real deploy logs: one diverged prod pair (a hotfix from this machine), so the guard only warns there.
+  the live deploy wasn't made from this machine (made here: a warning). `--replace-live` overrides. Backtested on four
+  real single-machine deploy logs: no prod refusals, 3 diverged prod pairs (hotfixes) that only warn.
 
 #### One-way deploys
 

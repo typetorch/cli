@@ -283,6 +283,9 @@ export async function deployCommand(args: ParsedArgs) {
 		// Save before send (release.ts): without the DataStore scopes a prod deploy is refused before the upload.
 		if (shared?.scopeMissing && !force) throw new MissingScopesError(scopeRefusal(branch, "nothing was uploaded"));
 		if (shared && !shared.readable && !shared.scopeMissing) warn(`the live branch heads couldn't be read (${shared.error ?? "unknown"}): this deploy isn't checked against what ${branch} runs`);
+		if (live === null && shared?.branches?.[branch] !== undefined) {
+			warn(`${branch}'s live head isn't signed by the keys in typetorch.json (signingPublicKeys + fallbackPublicKey), so it was ignored: this deploy isn't checked against it (stale checkout, compare-and-set). Pull typetorch.json if the keys were rotated elsewhere`);
+		}
 		const stale = applyStaleVerdict(staleVerdict({ live: live ?? undefined, build: meta.commitHash, git: gitAncestry(proj.root), localRows: history.local }), replaceLive);
 		if (stale) warn(stale);
 	}

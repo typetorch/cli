@@ -10,8 +10,9 @@
  *   - diverged (a hotfix branch, a cherry-pick): a warning when the live deploy is in this machine's log (it was made
  *     here, so whoever deploys knows about it), else refused.
  *
- * `--replace-live` overrides every refusal. The backtest over two real deploy logs (gnome-game: 82 prod deploys,
- * zomvival-2) found one diverged prod pair (a 2-commit hotfix deployed from this machine), so the guard warns there.
+ * `--replace-live` overrides every refusal. A backtest over four real single-machine deploy logs (142 prod deploy
+ * pairs, short commits only) refused none and warned on 3 diverged pairs (e.g. a 2-commit hotfix); it couldn't
+ * exercise the other-machine cases.
  */
 import { query } from "./proc.ts";
 

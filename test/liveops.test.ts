@@ -204,6 +204,12 @@ describe("the live history (item 2)", () => {
 		const live = await liveHistory(proj, cloud.oc as unknown as OpenCloud);
 		expect(live.history.rows.map((row) => row.seq)).toEqual([20]);
 	});
+	test("signed prod rows in the deployments list count (the kernel keeps sig, sigF and t there)", async () => {
+		const proj = project();
+		const cloud = fakeCloud({ heads: { prod: kernelHead(prodMessage(20), AT) }, deployments: { list: [kernelDeployment(prodMessage(20), AT), kernelDeployment(prodMessage(12), AT)] } });
+		const live = await liveHistory(proj, cloud.oc as unknown as OpenCloud);
+		expect(live.history.rows.map((row) => row.seq).sort()).toEqual([12, 20]);
+	});
 	test("unreadable: this machine's log alone, flagged", async () => {
 		const proj = project();
 		const live = await liveHistory(proj, fakeCloud({}, { v2Status: 503 }).oc as unknown as OpenCloud);
@@ -221,6 +227,14 @@ describe("approve re-reads the live head", () => {
 		expect(lines.join("\n")).toContain("dev MOVED since this was proposed: proposed against #44 dev-44");
 		expect(value?.entry).toMatchObject({ seq: 47, fromArtifactId: "dev-46" });
 		expect(cloud.published).toHaveLength(1);
+	});
+	test("the floor check at approval sees builds known only from the DataStore", async () => {
+		const proj = project({ approval: "all" });
+		const floor: DataFloor = { seq: 45, assetId: 1045, artifactId: "dev-45", commit: "c45", at: AT.toISOString(), by: "me", why: "w" };
+		const p = propose(proj, { kind: "rollback", branch: "dev", branchChannel: "dev", artifact: artifact(46), force: false, by: "me" }, { name: "agent", explicit: false });
+		const cloud = fakeCloud({ heads: { dev: { ...devHead(47), prev: [devHead(46), devHead(45)] } }, seq: 47, floors: { dev: floor } });
+		const { value } = await quiet(() => approveProposal(proj, { proposal: p, status: "pending" }, { io: scriptedInteraction({ answers: ["y"] }), oc: cloud.oc as unknown as OpenCloud }));
+		expect(value?.entry).toMatchObject({ seq: 48, assetId: 1046 });
 	});
 	test("a proposal below the floor with --force-data says so before the y/N", async () => {
 		const proj = project({ approval: "all" });
