@@ -151,10 +151,10 @@ describe("non-interactive deploys never wait on stdin", () => {
 			expect({ code, output }).toMatchObject({ code: 0 });
 			expect(output).toContain("deployed #1 dev");
 			expect(requests.filter((r) => !r.startsWith("store "))).toEqual(["create", "publish TypeTorch/deploy dev", "name check", "place read"]);
-			// The durable head after the message: heads and deployments (in parallel).
+			// Save before send (plans/40 item 1): the durable head (heads, then deployments) before the message.
 			const stores = requests.filter((r) => r.startsWith("store "));
-			expect([...stores].sort()).toEqual(["store deployments", "store heads"]);
-			for (const store of stores) expect(requests.indexOf(store)).toBeGreaterThan(requests.indexOf("publish TypeTorch/deploy dev"));
+			expect(stores).toEqual(["store heads", "store deployments"]);
+			for (const store of stores) expect(requests.indexOf(store)).toBeLessThan(requests.indexOf("publish TypeTorch/deploy dev"));
 			expect(seqClaims).toEqual([1]); // the seq was claimed from the shared counter
 		},
 		45_000,

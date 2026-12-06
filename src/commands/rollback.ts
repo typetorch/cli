@@ -7,10 +7,11 @@
 import { flagBool, flagString, UsageError, type ParsedArgs } from "../args.ts";
 import { matchDeployment, previousDifferent } from "../deployments.ts";
 import { gitInfo } from "../git.ts";
-import { Stopwatch } from "../log.ts";
+import { Stopwatch, warn } from "../log.ts";
 import { branchChannel, branchFromGit, branchNameError } from "../naming.ts";
 import { releaseExisting } from "./approve.ts";
-import { KEY_FILE_FLAGS, noteRegistryFlags, openCloud, project, readHistory } from "./common.ts";
+import { KEY_FILE_FLAGS, noteRegistryFlags, openCloud, project } from "./common.ts";
+import { historyForRelease } from "../livehead.ts";
 import { WAIT_FLAGS } from "./fleet.ts";
 import { GATE_FLAGS } from "./test.ts";
 import { checkChannelGuard } from "./deploy.ts";
@@ -24,6 +25,8 @@ export const rollbackFlags = {
 	message: "string",
 	propose: "boolean",
 	"proposed-by": "string",
+	/** Go below a one-way deploy's data floor anyway (floor.ts). */
+	"force-data": "boolean",
 	...GATE_FLAGS,
 	...WAIT_FLAGS,
 	...KEY_FILE_FLAGS,
@@ -42,12 +45,14 @@ export async function rollbackCommand(args: ParsedArgs) {
 	// Optional: proposing needs no key; publishing (finishRelease) does.
 	const oc = openCloud("deploy", true);
 	const watch = new Stopwatch();
-	const history = await watch.stage("read", () => readHistory(proj));
+	// What the branch runs and ran, from the DataStore (deploys made elsewhere too); this machine's log as the fallback.
+	const live = await watch.stage("read", () => historyForRelease(proj, oc, branch, warn));
+	const history = live.history;
 
 	const head = history.heads.get(branch);
 	if (!head) {
 		throw new Error(
-			`branch "${branch}" has no deployments in the local log (${history.stateDir}/deployments.jsonl)`,
+			`branch "${branch}" has no deployments ${live.live ? "in the DataStore history or" : "in"} the local log (${history.stateDir}/deployments.jsonl)`,
 		);
 	}
 	const wanted = flagString(args, "to");
@@ -90,5 +95,6 @@ export async function rollbackCommand(args: ParsedArgs) {
 		by: git.userName,
 		summary: `${branch}: ${head.artifactId} (asset ${head.assetId}) -> ${target.artifactId} (asset ${target.assetId}, #${target.seq})`,
 		dryRun,
+		expected: live.expected,
 	});
 }

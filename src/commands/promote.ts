@@ -11,12 +11,13 @@
 import { flagBool, UsageError, type ParsedArgs } from "../args.ts";
 import { matchDeployment, type UploadRecord } from "../deployments.ts";
 import { gitInfo } from "../git.ts";
-import { Stopwatch } from "../log.ts";
+import { Stopwatch, warn } from "../log.ts";
 import { branchChannel, branchNameError } from "../naming.ts";
 import type { ProposalArtifact } from "../proposals.ts";
 import { releaseExisting } from "./approve.ts";
 import type { Project } from "../config.ts";
-import { KEY_FILE_FLAGS, noteRegistryFlags, openCloud, project, readHistory, type History } from "./common.ts";
+import { KEY_FILE_FLAGS, noteRegistryFlags, openCloud, project, withLocal, type History } from "./common.ts";
+import { historyForRelease } from "../livehead.ts";
 import { WAIT_FLAGS } from "./fleet.ts";
 import { GATE_FLAGS } from "./test.ts";
 import { checkChannelGuard, checkPromoteChannel } from "./deploy.ts";
@@ -28,6 +29,8 @@ export const promoteFlags = {
 	message: "string",
 	propose: "boolean",
 	"proposed-by": "string",
+	/** Go below a one-way deploy's data floor anyway (floor.ts). */
+	"force-data": "boolean",
 	rollout: "string",
 	...GATE_FLAGS,
 	...WAIT_FLAGS,
@@ -92,9 +95,12 @@ export async function promoteCommand(args: ParsedArgs) {
 	// Optional: proposing needs no key; publishing (finishRelease) does.
 	const oc = openCloud("deploy", true);
 	const watch = new Stopwatch();
-	const history = await watch.stage("read", () => readHistory(proj));
-	const { branch, wanted } = promoteArguments(first, second, knownBranches(proj, history));
+	const local = withLocal(proj);
+	const { branch, wanted } = promoteArguments(first, second, knownBranches(proj, local));
 	if (branchNameError(branch)) throw new UsageError(branchNameError(branch)!);
+	// What the branch runs and ran, from the DataStore (deploys made elsewhere too); this machine's log as the fallback.
+	const live = await watch.stage("read", () => historyForRelease(proj, oc, branch, warn));
+	const history = live.history;
 
 	// Anything deployed before (newest first, this branch first), then uploads that never went out.
 	const deployed = matchDeployment(history.rows, wanted, branch);
@@ -153,5 +159,6 @@ export async function promoteCommand(args: ParsedArgs) {
 		by: git.userName,
 		summary: `${branch}: ${head ? `${head.artifactId} (asset ${head.assetId})` : "(no head)"} -> ${target.artifactId} (asset ${target.assetId}, ${target.channel} channel, from ${from === "deployments" ? `#${target.seq} on ${target.branch}` : "an upload"})`,
 		dryRun,
+		expected: live.expected,
 	});
 }

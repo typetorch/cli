@@ -42,6 +42,8 @@ export interface LocalDeployment extends RegistryDeployment {
 	protocolHash?: string;
 	/** An automatic rollback (--wait): why, and the deploy it undid. */
 	autoRollback?: { reason: string; fromSeq: number; fromArtifactId: string };
+	/** A one-way deploy (floor.ts): it wrote the branch's data floor. */
+	oneWay?: { why: string; dataVersion?: number };
 	/** Where the seq came from (seqstore.ts): the DataStore counter, the shared sources read, or this machine only. */
 	seqSource?: "counter" | "read" | "local";
 	/**

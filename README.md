@@ -88,6 +88,8 @@ By hand, a game repo has `typetorch.json` next to `default.project.json`:
   // optional safety thresholds (see "Health window and auto-rollback settings"):
   "health": { "errors": 3, "window": 30, "rollback": true, "dev": { "rollback": false } },
   "autoRollback": { "failedPct": 20 },
+  // optional: the player data format's version; a raise makes the next deploy one-way (see "One-way deploys")
+  "dataVersion": 0,
   // optional: the place's backup build (see "Backup build"); these are the defaults
   "backup": { "refresh": "auto", "healthyHours": 3 },
   // optional: "goblox" (needs `bun add -d goblox`) | "rbxtsc"; unset: goblox when installed, else rbxtsc (see "Compiler")
@@ -237,10 +239,10 @@ show whether signing is ready, with placeholders instead of real signatures. Any
 | `typetorch init [--dir <folder>] [--phase <name>] [--answers <file>] [--agent] [--teardown]` | the guided setup, from an empty folder to a live game (see "Setup"); `--agent` prints `AGENT_PROMPT.md` again; `--teardown` removes the backend step 6 installed (asks first; its data only when you say so) |
 | `typetorch build [--branch <b>] [--channel prod\|dev] [--clean] [--no-minify]` | writes `src/shared/build.ts`, runs the compiler (goblox when installed, else rbxtsc; `bun run build` if the repo has a build script), and rojo-builds `.typetorch/payload.rbxm` with the identity stamped on the root; checks it holds only Folders and ModuleScripts; writes `.typetorch/payload.json`. `--clean`: `git clean -fdX` out/ and include/ first, then restore the build cache |
 | `typetorch upload [--branch <b>] [--channel prod\|dev] [--no-build] [--no-minify] [--moderation-timeout <s>]` | clean build, upload as a new Model asset, wait for moderation; no deploy (then `promote` it) |
-| `typetorch deploy [--branch] [--channel] [--no-build] [--no-minify] [--dry-run] [--message <text>] [--force] [--propose] [--proposed-by <who>] [--moderation-timeout <s>] [--test] [--skip-test <reason>] [--wait [s]] [--no-wait] [--no-auto-rollback] [--rollback-at <pct>] [--rollout <1-99>]` | clean build, upload, wait until Approved, log "uploaded"; the cloud test (always for prod-channel branches); then approve here (a person at a terminal) or write a proposal; on approval: deploy message, durable head, log "published"; then (prod: by default) wait for the servers' reports. Per-stage timings |
+| `typetorch deploy [--branch] [--channel] [--no-build] [--no-minify] [--dry-run] [--message <text>] [--force] [--propose] [--proposed-by <who>] [--moderation-timeout <s>] [--test] [--skip-test <reason>] [--wait [s]] [--no-wait] [--no-auto-rollback] [--rollback-at <pct>] [--rollout <1-99>] [--one-way] [--force-data] [--replace-live]` | clean build, upload, wait until Approved, log "uploaded"; the cloud test (always for prod-channel branches); then approve here (a person at a terminal) or write a proposal; on approval: durable head (compare-and-set), log "published", deploy message; then (prod: by default) wait for the servers' reports. Per-stage timings. Prod: the stale-checkout guard (`--replace-live`); `--one-way`: see "Live ops" |
 | `typetorch deploy --widen <1-100> [--branch]` | re-send the branch's live deploy (same seq) to more servers; dev-channel branches only (see "Rollouts") |
-| `typetorch promote <branch> <artifactId\|assetId\|#seq\|commit> [--force] [--dry-run] [--test] [--skip-test <reason>] [--wait [s]] [--rollout <1-99>]` | point a branch at an already uploaded, approved payload (from the deployments or `uploads.jsonl`) with a new seq; no rebuild. A prod-channel branch only takes prod-channel artifacts, even with `--force` ("rebuild for prod"). `promote <artifact> <branch>` works too when only the second is a known branch |
-| `typetorch rollback [--branch] [--to <commit\|artifactId\|assetId\|#seq>] [--force] [--dry-run] [--message <text>] [--propose] [--test] [--wait [s]]` | point the branch at an earlier, already approved asset (no build or upload) and tell its servers; no cloud test unless `--test` (it is an earlier build) |
+| `typetorch promote <branch> <artifactId\|assetId\|#seq\|commit> [--force] [--force-data] [--dry-run] [--test] [--skip-test <reason>] [--wait [s]] [--rollout <1-99>]` | point a branch at an already uploaded, approved payload (from the deployments or `uploads.jsonl`) with a new seq; no rebuild. A prod-channel branch only takes prod-channel artifacts, even with `--force` ("rebuild for prod"). `promote <artifact> <branch>` works too when only the second is a known branch |
+| `typetorch rollback [--branch] [--to <commit\|artifactId\|assetId\|#seq>] [--force] [--force-data] [--dry-run] [--message <text>] [--propose] [--test] [--wait [s]]` | point the branch at an earlier, already approved asset (no build or upload) and tell its servers; chooses from the live history (the DataStore heads and deployments plus this machine's log); no cloud test unless `--test` (it is an earlier build) |
 | `typetorch deployments [--branch] [--limit n]` | deployment history with git identity; `*` = each branch's live head; lists uploads that never went out |
 | `typetorch branch ls` | branches (the kernel's DataStore heads and this machine's log), channels, heads, signed or not, live servers per branch; warns from 28 of the kernel's 32 stored branches |
 | `typetorch branch rm <branch>` | removes a dev branch's head from the DataStore heads (y/N or `--yes`; `--dry-run`). Refuses the default and prod-channel branches, a branch live servers run (the fleet API; without it only with `--force`), and a head that changed meanwhile. Servers' MemoryStore copy keeps it until it expires (up to 45 days) |
@@ -265,7 +267,7 @@ show whether signing is ready, with placeholders instead of real signatures. Any
 | `typetorch report <seq\|artifact\|latest> [--branch]` | what the servers did with one deploy; exits 1 when one failed or rolled back (see "Fleet") |
 | `typetorch keys init [--key-file]` / `keys init --fallback [--force] [--yes]` / `keys rotate [--yes] [--propagation-wait <s>]` / `keys rotate --finish` / `keys rotate --revoke-now` / `keys resign` | the signing keys: see "Signing prod deploys" |
 | `typetorch keys create --name <name> --role <game\|lookup\|support\|analyst\|admin> [--expires 365d\|90d\|1y]` / `keys list [--all]` / `keys revoke <id>` | (CLI 0.19.0) named API keys with roles on the backend (plans/31), with `TYPETORCH_ADMIN_TOKEN`: for tools that must not hold the admin token (a support bot reading one player's rows). `create` prints the key `ttk_<id>_<secret>` ONCE (`--json`: in `key`) and never writes it anywhere; `list` shows id, name, role, scopes, expiry, last use, built-in / revoked; `revoke` ends one at once (built-in `env:*` keys, the env tokens, are rotated in the backend's environment instead) |
-| `typetorch pin <artifact> --branch <b> (--servers <ids> \| --pct <1-99>)` / `pin --unpin --branch <b> (--servers <ids> \| --all)` | A/B experiment pins, signed on prod-channel branches; `--by`, `--dry-run` |
+| `typetorch pin <artifact> --branch <b> (--servers <ids> \| --pct <1-99>)` / `pin --unpin --branch <b> (--servers <ids> \| --all)` | A/B experiment pins, signed on prod-channel branches; `--by`, `--dry-run`, `--force-data` (below a data floor); the pin's time comes from Roblox's clock when this PC's is more than 30 s off |
 | `typetorch reject <id> [--reason]` / `typetorch proposals [--all]` | drop a proposal / list them |
 | `typetorch assets sync [--dry-run] [--deploy <branch>] [--place-version <n> \| --studio-export <file>]` | hot assets: export the instances marked `TypeTorchAsset` from the place's latest published version (or the Studio plugin's export), upload new and changed ones, write `typetorch.assets.lock.json`; see "Hot assets" |
 | `typetorch assets status` / `typetorch assets list` | export + diff without uploading / the lockfile |
@@ -626,15 +628,16 @@ Without the read scope a deploy warns and uses this machine's log only.
 
 ### The durable head
 
-After the deploy message goes out (`deploy`, `promote`, `rollback`, `approve`, the automatic rollback, and `deploy
---widen`), the CLI also writes the head into the game's DataStore `TypeTorch`: `heads.<branch>` (the shape the kernel
+Before the deploy message goes out (`deploy`, `promote`, `rollback`, `approve`, the automatic rollback; `deploy
+--widen` after it), the CLI writes the head into the game's DataStore `TypeTorch`: `heads.<branch>` (the shape the kernel
 stores, with `sig`/`sigF` for prod) and the deploy's entry in `deployments` (newest first, 100 kept). So a deploy made
 while **no server of that branch runs** isn't lost: with kernel 0.3.5, new servers boot it and running ones pick it up
 within about a minute (the kernel reads this copy every ~60 s and writes the MemoryStore copy back). It is a
 read-merge-write guarded by the entry's version (DataStores v1 `matchVersion`, or `exclusiveCreate` for a new key),
 retried when a game server wrote the key meanwhile, and a branch's seq is never lowered. It needs the shared seq's
-scopes (`universe-datastores.objects:read`, `:create`, `:update`); without them the deploy still succeeds, with one
-warning: "the head isn't stored durably: deploys reach only running servers". `typetorch doctor` checks the write
+scopes (`universe-datastores.objects:read`, `:create`, `:update`); without them a dev-channel deploy still succeeds,
+with one warning: "the head isn't stored durably: deploys reach only running servers", and a prod-channel one is
+refused (see "Live ops"). `typetorch doctor` checks the write
 scopes (`scope datastore write`, a tiny value under the key `doctor`).
 
 CLI 0.8.1 (kernel 0.3.9): `heads.<branch>` also keeps the branch's last 3 heads before it as `prev` (newest first, the
@@ -643,6 +646,45 @@ servers take only a previous head whose signature verifies); `typetorch rollback
 branch back. Records written before have no `prev` (the kernel falls back to the deployment history).
 `typetorch deployments` shows each row's branch channel (prod: the default branch or one configured prod), with the
 build's channel in brackets when it differs.
+
+### Live ops: save before send, the live head, one-way deploys
+
+What a branch runs is its DataStore head, not this machine's `deployments.jsonl` (which misses deploys made from CI,
+the dev-server, a teammate or another worktree). Since this release:
+
+- **Save before send.** A release stores the head first, then appends `deployments.jsonl`, then sends the message. A
+  failed message is a warning: the head is stored, and servers read it within about 60 s. On a prod-channel branch a
+  deploy key without the DataStore scopes is refused before the upload (the message reads how to add them in Creator
+  Hub > Open Cloud > API Keys); `--force` sends the message alone. A DataStore outage warns. Dev branches warn.
+- **Compare-and-set.** `deploy`, `promote`, `rollback` and `approve` remember the branch head they read when they
+  started; the head is written only while it is still that one (inside the read-merge-write). A deploy that landed
+  meanwhile stops the command with one line naming it, before anything is published.
+- **The live history.** `rollback`, `promote` and the automatic rollback choose from the DataStore `heads` (with their
+  `prev`) and `deployments`, merged with this machine's log; prod-channel entries count only when the project's keys
+  signed them (forged data can block a command, never pick its target). Unreadable: the local log, with a warning.
+- **The automatic rollback** reads the branch head again after its 10 s notice and stops when another deploy
+  superseded the failed one; its own publish is a compare-and-set on the failed deploy.
+- **The stale-checkout guard** (prod-channel `deploy` only): passes when the build contains the live commit; refuses
+  when the checkout is behind it, when the live commit isn't in this clone (`git fetch`), or when they diverged and
+  the live deploy wasn't made from this machine (made here: a warning). `--replace-live` overrides. Backtested on two
+  real deploy logs: one diverged prod pair (a hotfix from this machine), so the guard only warns there.
+
+#### One-way deploys
+
+A deploy that migrates player data must not be followed by older code. `deploy --one-way`, or a raise of
+typetorch.json `"dataVersion"` (a whole number; no floor counts as 0), makes a deploy one-way:
+
+1. before it goes live, the branch's **data floor** is written to the DataStore (`floors.<branch>`: seq, asset,
+   commit, dataVersion, who, why); a failed write stops the deploy before anything is published;
+2. the build carries `HealthRollback = false` (no server rolls it back by itself), and `--wait` doesn't roll back;
+3. `rollback`, `promote`, `pin` and the automatic rollback refuse a build older than the floor (first deployed before
+   it, or uploaded before it; unknown counts as older) unless `--force-data` (never the automatic rollback). On a
+   prod-channel branch an unreadable floor refuses too. A `dataVersion` below the floor's refuses a deploy.
+
+**This guards against operator mistakes only.** The kernel never reads the floor: its own fallbacks (the
+BootstrapHeads build, the place's backup build, a server's last good build, `/tt rollback` from `prev`) can still run
+older code, and older CLIs ignore the floor. Your game's own record versioning (refuse to load a record newer than the
+code) is the real protection. `approve` shows a one-way proposal in yellow.
 
 ### Chart marks on the backend
 

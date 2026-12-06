@@ -26,7 +26,7 @@ import type { LiveHead } from "../deployments.ts";
 import { settings } from "../env.ts";
 import { gitInfo } from "../git.ts";
 import { interaction, NotInteractiveError, type Interaction } from "../interact.ts";
-import { bold, dim, emitJson, formatTimings, info, isJson, red, Stopwatch, table, yellow } from "../log.ts";
+import { bold, dim, emitJson, formatTimings, info, isJson, red, Stopwatch, table, warn, yellow } from "../log.ts";
 import { branchChannel, formatSources, strictest, type Channel } from "../naming.ts";
 import { DEPLOY_TOPIC, type OpenCloud } from "../opencloud.ts";
 import {
@@ -66,6 +66,8 @@ import { describeTest, GATE_FLAGS, gateRelease, type TestDeps } from "./test.ts"
 import { gatePolicy, skipReason, type TestSummary } from "../cloudtest.ts";
 import { checkRollout, parseRollout } from "../rollout.ts";
 import { readSharedSeq } from "../seqstore.ts";
+import type { ExpectedHead } from "../livehead.ts";
+import { checkFloor, readFloors } from "../floor.ts";
 
 export const PROPOSED_BY_VAR = "TYPETORCH_PROPOSED_BY";
 
@@ -174,6 +176,7 @@ export async function approveProposal(
 	const history = await watch.stage("read", () => readHistory(proj));
 	const head = history.heads.get(p.branch);
 	for (const line of describeProposal(state, head)) info(line);
+	if (p.oneWay) warn(`ONE-WAY deploy ("${p.oneWay.why}"${p.oneWay.dataVersion !== undefined ? `, dataVersion ${p.oneWay.dataVersion}` : ""}): approving writes ${p.branch}'s data floor first; rollback / promote / pin below it need --force-data afterwards`);
 
 	const targetChannel = approvalChannel(proj, p);
 	if (p.kind === "resign") {
@@ -254,6 +257,9 @@ export async function approveProposal(
 				...(test ? { test } : {}),
 			},
 			rollout,
+			expected: p.expected,
+			oneWay: p.oneWay,
+			forceData: p.forceData,
 		});
 	} catch (error) {
 		appendProposalEvent(dir, { event: "failed", id: p.id, by: approver, error: (error as Error).message.slice(0, 300) });
@@ -277,6 +283,12 @@ export interface ReleaseRequest {
 	test?: TestSummary;
 	/** Dev-channel rollout % (`--rollout`). */
 	rollout?: number;
+	/** The live branch head the command read (compare-and-set, release.ts); undefined: not read. */
+	expected?: ExpectedHead | null;
+	/** A one-way deploy (floor.ts). */
+	oneWay?: { why: string; dataVersion?: number };
+	/** --force-data (rollback / promote below the data floor). */
+	forceData?: boolean;
 }
 
 /** Writes a proposal for a request (nothing is published). */
@@ -294,6 +306,9 @@ export function propose(proj: Project, request: ReleaseRequest, proposer: Propos
 		...(request.from ? { from: { artifactId: request.from.artifactId, assetId: request.from.assetId, seq: request.from.seq } } : {}),
 		...(request.test ? { test: request.test } : {}),
 		...(request.rollout !== undefined ? { rollout: request.rollout } : {}),
+		...(request.expected !== undefined ? { expected: request.expected } : {}),
+		...(request.oneWay ? { oneWay: request.oneWay } : {}),
+		...(request.forceData ? { forceData: true } : {}),
 		universeId: proj.config.universeId,
 		project: proj.config.project,
 	});
@@ -362,7 +377,10 @@ export async function finishRelease(input: {
 		branchChannel: request.branchChannel,
 		signer,
 		rollout: request.rollout,
-		extra: { ...(request.changes ? { changes: request.changes } : {}), proposedBy: input.proposer.name, ...(request.test ? { test: request.test } : {}), ...input.extra },
+		expected: request.expected,
+		oneWay: request.oneWay,
+		forceData: request.forceData,
+		extra: { ...(request.changes ? { changes: request.changes } : {}), proposedBy: input.proposer.name, ...(request.test ? { test: request.test } : {}), ...(request.oneWay ? { oneWay: request.oneWay } : {}), ...input.extra },
 	});
 	return { kind: "published", result };
 }
@@ -386,8 +404,24 @@ export async function releaseExisting(input: {
 	by: string;
 	summary: string;
 	dryRun: boolean;
+	/** The live branch head the command read (compare-and-set, release.ts). */
+	expected?: ExpectedHead | null;
 }) {
 	const { proj, args, kind, branch, history } = input;
+	const forceData = flagBool(args, "force-data");
+	// The data floor (floor.ts), checked now so a refused target never becomes a proposal; release() checks it again.
+	if (typeof input.oc?.request === "function") {
+		checkFloor({
+			read: await readFloors(input.oc, proj.config.universeId),
+			branch,
+			prod: input.branchChannel === "prod",
+			target: input.artifact,
+			rows: history.rows,
+			uploads: history.uploads,
+			forceData,
+			what: kind,
+		});
+	}
 	const note = flagString(args, "message");
 	const head = history.heads.get(branch);
 	const keyPaths = signingKeyPaths(proj, args);
@@ -434,7 +468,21 @@ export async function releaseExisting(input: {
 		proj,
 		mode,
 		proposer,
-		request: { kind, branch, branchChannel: input.branchChannel, artifact: input.artifact, message: note, changes: input.changes, force: input.force, by: input.by, from: head, test, rollout },
+		request: {
+			kind,
+			branch,
+			branchChannel: input.branchChannel,
+			artifact: input.artifact,
+			message: note,
+			changes: input.changes,
+			force: input.force,
+			by: input.by,
+			from: head,
+			test,
+			rollout,
+			...(input.expected !== undefined ? { expected: input.expected } : {}),
+			...(forceData ? { forceData } : {}),
+		},
 		oc: input.oc,
 		history,
 		watch: input.watch,
@@ -476,6 +524,12 @@ export async function waitAfterRelease(
 	},
 ): Promise<WaitResult | undefined> {
 	if (options.seconds === undefined) return undefined;
+	let threshold = options.threshold;
+	if (result.entry.oneWay && threshold !== undefined) {
+		// A one-way deploy is never rolled back by itself (floor.ts): the wait reports, a failure alerts.
+		info(dim("  auto-rollback off: a one-way deploy is never rolled back automatically (typetorch rollback --force-data, by a person)"));
+		threshold = undefined;
+	}
 	const setup = fleetFor(proj, options.deps);
 	if (!setup.client) {
 		info(dim(`  not waiting for the servers' reports: ${setup.missing}`));
@@ -483,7 +537,7 @@ export async function waitAfterRelease(
 	}
 	// The threshold in use and where it comes from (--rollback-at, typetorch.json autoRollback.failedPct, the default).
 	if (result.entry.action !== "rollback") {
-		info(dim(`  ${describeRollbackSetting({ threshold: options.threshold, source: options.thresholdSource ?? (options.threshold === undefined ? "--no-auto-rollback" : "default") })}`));
+		info(dim(`  ${describeRollbackSetting({ threshold, source: options.thresholdSource ?? (threshold === undefined ? "--no-auto-rollback" : "default") })}`));
 	}
 	const fleet = setup.client;
 	const oc = options.oc ?? openCloud("deploy")!;
@@ -499,7 +553,7 @@ export async function waitAfterRelease(
 		// The same message (same seq and signature): kernels that applied it ignore it.
 		resend: () => oc.publishMessage(proj.config.universeId, DEPLOY_TOPIC, text),
 		autoRollback:
-			options.threshold === undefined || result.entry.action === "rollback"
+			threshold === undefined || result.entry.action === "rollback"
 				? undefined
 				: autoRollbackHook(
 						{
@@ -514,7 +568,7 @@ export async function waitAfterRelease(
 							waitAfter: (rollback) =>
 								waitForFleet({ fleet, branch: rollback.entry.branch, seq: rollback.entry.seq, artifactId: rollback.entry.artifactId, seconds, deps: options.deps }),
 						},
-						options.threshold,
+						threshold,
 					),
 		deps: options.deps,
 	});

@@ -413,6 +413,11 @@ export interface BuildOptions {
 	 * read started with the build has usually finished). Default: no message, the previous head from the local log.
 	 */
 	notes?: (branch: string) => Promise<NotesInput> | NotesInput;
+	/**
+	 * A one-way deploy (floor.ts): true stamps HealthRollback = false, so no server rolls the build back by itself.
+	 * Called with `notes` (after rbxtsc), so the data floor read started with the build has usually finished.
+	 */
+	oneWay?: (branch: string) => Promise<boolean> | boolean;
 }
 
 export interface NotesInput {
@@ -578,7 +583,8 @@ export async function buildPayload(project: Project, options: BuildOptions = {})
 	const payloadPath = join(root, PAYLOAD_FILE);
 	// The health window (kernel 0.3.7, plans/17 blocker 5): typetorch.json "health" for this build's channel, always
 	// stamped (the defaults without settings), so the build carries its own thresholds wherever it is promoted.
-	const health = effectiveHealth(project.config.health, target.channel);
+	const configured = effectiveHealth(project.config.health, target.channel);
+	const health: EffectiveHealth = options.oneWay && (await options.oneWay(target.branch)) ? { ...configured, rollback: false, source: "one-way deploy" } : configured;
 	const attributes = (id: string): Record<string, string | number | boolean> => {
 		const stamped: Record<string, string | number | boolean> = {
 			ArtifactId: id,

@@ -10,7 +10,7 @@ import { accessStatus, accessWarning } from "../access.ts";
 import { assertNoIdCollision, buildPayload, payloadBytes, readBuiltPayload, type PayloadMeta } from "../build.ts";
 import { appendUpload } from "../deployments.ts";
 import { gitInfo } from "../git.ts";
-import { bold, dim, emitJson, formatBytes, formatSeconds, formatTimings, info, isJson, Stopwatch, warn } from "../log.ts";
+import { bold, dim, emitJson, formatBytes, formatSeconds, formatTimings, info, isJson, Stopwatch, warn, yellow } from "../log.ts";
 import { branchChannel, branchNameError, formatSources, type Channel } from "../naming.ts";
 import { DEPLOY_TOPIC } from "../opencloud.ts";
 import { keepPayload } from "../payloads.ts";
@@ -39,7 +39,10 @@ import {
 	signingStatus,
 	withLocal,
 } from "./common.ts";
-import { makeEntry, messageFor } from "./release.ts";
+import { makeEntry, messageFor, MissingScopesError, scopeRefusal } from "./release.ts";
+import { oneWayPlan, readFloors, type FloorsRead, type OneWayPlan } from "../floor.ts";
+import { describeHead, expectedHead, type ExpectedHead } from "../livehead.ts";
+import { applyStaleVerdict, gitAncestry, staleVerdict } from "../staleguard.ts";
 import { autoRefreshBackup } from "./backup.ts";
 import { defaultBranchHead, defaultBranchWarning, deployDefaultHint, readPlaceGame, SERVER_SLOT } from "../livecheck.ts";
 import { branchCapWarning } from "../branches.ts";
@@ -64,6 +67,12 @@ export const deployFlags = {
 	widen: "string",
 	/** Re-upload an earlier build's kept payload as a NEW asset and deploy it (moderation took the old asset down). */
 	reupload: "string",
+	/** Prod: deploy even when the checkout is behind or diverged from the live commit (staleguard.ts). */
+	"replace-live": "boolean",
+	/** A deploy that migrates player data: writes the branch's data floor first, HealthRollback off (floor.ts). */
+	"one-way": "boolean",
+	/** Deploy a typetorch.json dataVersion below the branch's data floor anyway. */
+	"force-data": "boolean",
 	...GATE_FLAGS,
 	...WAIT_FLAGS,
 	...KEY_FILE_FLAGS,
@@ -169,6 +178,15 @@ export async function defaultBranchNotice(input: {
 	return defaultBranchWarning({ config: proj.config, branch, head, kernel, backup, kernelSource });
 }
 
+/**
+ * The branch head from the shared read: the project's own head (headtrust.ts), null when the branch has none, undefined
+ * when the heads couldn't be read (then no compare-and-set).
+ */
+export function liveHeadFor(proj: Pick<Project, "config">, branch: string, shared: SharedSeq | undefined): ExpectedHead | null | undefined {
+	if (!shared?.branches) return undefined;
+	return expectedHead(proj.config as Project["config"], branch, shared.branches[branch]) ?? null;
+}
+
 export async function deployCommand(args: ParsedArgs) {
 	if (flagString(args, "widen") !== undefined) return widenCommand(args);
 	if (flagString(args, "reupload") !== undefined) return reuploadCommand(args);
@@ -188,6 +206,9 @@ export async function deployCommand(args: ParsedArgs) {
 	const channelOverride = channelFlag(args);
 	if (branchFlag && branchNameError(branchFlag)) throw new UsageError(branchNameError(branchFlag)!);
 	const noBuild = flagBool(args, "no-build");
+	const replaceLive = flagBool(args, "replace-live");
+	const oneWayFlag = flagBool(args, "one-way");
+	const forceData = flagBool(args, "force-data");
 
 	const builtBefore = noBuild ? readBuiltPayload(proj.root) : undefined;
 
@@ -198,6 +219,21 @@ export async function deployCommand(args: ParsedArgs) {
 
 	// The shared seq sources (seqstore.ts: the kernel's DataStore heads and the CLI's counter), read while we build too.
 	const sharedRead: Promise<SharedSeq | undefined> = deployer ? readSharedSeq(deployer, proj.config.universeId) : Promise.resolve(undefined);
+	// The data floors (floor.ts), only when this deploy can be one-way: --one-way or a typetorch.json dataVersion.
+	const floorsRead: Promise<FloorsRead | undefined> =
+		deployer && typeof deployer.request === "function" && (oneWayFlag || proj.config.dataVersion !== undefined) ? readFloors(deployer, proj.config.universeId) : Promise.resolve(undefined);
+	const plans = new Map<string, Promise<OneWayPlan>>();
+	const planFor = (branch: string) => {
+		if (!plans.has(branch)) {
+			plans.set(
+				branch,
+				floorsRead.then((read) =>
+					oneWayPlan({ flag: oneWayFlag, why: note, dataVersion: proj.config.dataVersion, read, branch, prod: branchChannel(proj.config, branch) === "prod", forceData }),
+				),
+			);
+		}
+		return plans.get(branch)!;
+	};
 
 	let meta: PayloadMeta;
 	let bytes: Uint8Array;
@@ -211,7 +247,8 @@ export async function deployCommand(args: ParsedArgs) {
 		info(`using ${describeBuild(meta)}`);
 	} else {
 		const notes = async (branch: string) => ({ message: note, previous: withLocal(proj).heads.get(branch) });
-		const built = await watch.stage("build", () => buildPayload(proj, { branch: branchFlag, channel: channelOverride, clean: true, notes, minify: !flagBool(args, "no-minify") }));
+		const oneWay = async (branch: string) => (await planFor(branch)).oneWay !== undefined;
+		const built = await watch.stage("build", () => buildPayload(proj, { branch: branchFlag, channel: channelOverride, clean: true, notes, oneWay, minify: !flagBool(args, "no-minify") }));
 		meta = built.meta;
 		by = built.target.git.userName;
 		bytes = payloadBytes(proj.root);
@@ -223,6 +260,15 @@ export async function deployCommand(args: ParsedArgs) {
 	// The health window this build carries (typetorch.json "health"; kernel 0.3.7+ reads it on each server).
 	if (meta.health) info(dim(`  health      ${describeHealth(meta.health)}`));
 	const branch = branchFlag ?? meta.branch;
+	const decision = await planFor(branch);
+	for (const line of decision.notes) warn(line);
+	if (decision.oneWay) {
+		if (meta.health?.rollback !== false) {
+			throw new UsageError(`this deploy is one-way (${decision.oneWay.why}), but the payload was built with HealthRollback on; rebuild (drop --no-build) so no server rolls it back by itself`);
+		}
+		info(yellow(`  one-way     ${decision.oneWay.why}: the data floor is written before it goes live; HealthRollback off; rollback / promote / pin below it need --force-data`));
+		info(dim("              (a guard against operator mistakes only: the kernel's own fallbacks can still run older builds)"));
+	}
 
 	const shared = await sharedRead;
 	const history = withLocal(proj);
@@ -231,6 +277,15 @@ export async function deployCommand(args: ParsedArgs) {
 
 	const targetChannel = branchChannel(proj.config, branch);
 	checkChannelGuard({ branch, branchChannel: targetChannel, artifactChannel: meta.channel, dirty: meta.dirty, force });
+	// Live-head truth (livehead.ts): the branch head as the DataStore has it, for the compare-and-set and the stale guard.
+	const live = liveHeadFor(proj, branch, shared);
+	if (targetChannel === "prod") {
+		// Save before send (release.ts): without the DataStore scopes a prod deploy is refused before the upload.
+		if (shared?.scopeMissing && !force) throw new MissingScopesError(scopeRefusal(branch, "nothing was uploaded"));
+		if (shared && !shared.readable && !shared.scopeMissing) warn(`the live branch heads couldn't be read (${shared.error ?? "unknown"}): this deploy isn't checked against what ${branch} runs`);
+		const stale = applyStaleVerdict(staleVerdict({ live: live ?? undefined, build: meta.commitHash, git: gitAncestry(proj.root), localRows: history.local }), replaceLive);
+		if (stale) warn(stale);
+	}
 	checkRollout(branch, targetChannel, rollout);
 	for (const line of newBranchNotes({ config: proj.config, branch, branchFlag, gitBranch: gitInfo(proj.root).gitBranch, shared, local: history.heads })) warn(line);
 	const wait = waitSeconds(args, targetChannel);
@@ -279,6 +334,8 @@ export async function deployCommand(args: ParsedArgs) {
 			signing,
 			seq: entry.seq,
 			sharedSeq: shared ?? null,
+			liveHead: live ?? null,
+			oneWay: decision.oneWay ?? null,
 			from: entry.fromArtifactId ? { artifactId: entry.fromArtifactId, assetId: entry.fromAssetId } : undefined,
 			message: { topic: DEPLOY_TOPIC, data },
 			stateDir: history.stateDir,
@@ -299,7 +356,8 @@ export async function deployCommand(args: ParsedArgs) {
 		info(`  assets       ${meta.assets?.placeVersion !== undefined ? `${meta.assets.count} hot asset(s) from place v${meta.assets.placeVersion}` : "none (no typetorch.assets.lock.json)"}`);
 		info(`  creator      ${JSON.stringify(proj.config.creator)}`);
 		info(`  seq          #${entry.seq} (at least; claimed when published). Shared: ${describeShared(shared)}`);
-		if (entry.fromArtifactId) info(`  replaces     ${entry.fromArtifactId} (asset ${entry.fromAssetId})`);
+		if (live) info(`  live head    ${describeHead(live)}`);
+		else if (entry.fromArtifactId) info(`  replaces     ${entry.fromArtifactId} (asset ${entry.fromAssetId})`);
 		info(`  message      ${DEPLOY_TOPIC} ${JSON.stringify({ ...data, a: "<assetId>" })}`);
 		const unreached = await defaultBranchNotice({ proj, branch, shared, local: history.heads, assets });
 		if (unreached) warn(unreached);
@@ -382,6 +440,8 @@ export async function deployCommand(args: ParsedArgs) {
 			from: previousHead,
 			...(test ? { test } : {}),
 			...(rollout !== undefined ? { rollout } : {}),
+			...(live !== undefined ? { expected: live } : {}),
+			...(decision.oneWay ? { oneWay: decision.oneWay } : {}),
 		},
 		oc: deployer!,
 		history,

@@ -1,7 +1,21 @@
 /**
  * Pointing a branch at an (already approved) payload asset: shared by `deploy`, `rollback` and `promote`.
- *   lock the state dir -> seq -> message (signed for prod-channel branches) -> deploy message -> durable head
- *   (DataStore `heads` + `deployments`, durablehead.ts) -> local log -> unlock -> chart mark on the backend (marks.ts)
+ *   [rollback / promote: the data floor, floor.ts] -> lock the state dir -> seq -> message (signed for prod-channel
+ *   branches) -> [one-way: the data floor written, fail closed] -> durable head (DataStore `heads` + `deployments`,
+ *   durablehead.ts; compare-and-set on the branch head the command read) -> local log -> deploy message -> unlock ->
+ *   chart mark on the backend (marks.ts)
+ *
+ * Save before send (plans/40 item 1): the durable head is written BEFORE the message, so a CLI that dies (a sleeping
+ * laptop, a killed agent) or a MessagingService outage after it still leaves the deploy live: servers poll the durable
+ * copy about every 60 s. A failed message is then a warning. When the head couldn't be stored, the message goes first
+ * as before (it is the only way out) and a failed one fails the release.
+ *   - Compare-and-set: with `expected` (the branch head the command read when it started; deploy, promote, rollback,
+ *     approve, the automatic rollback, re-signs), the head is written only while the stored one is still that head. A
+ *     deploy that landed meanwhile stops this one with one line naming it (HeadMovedError); nothing is published.
+ *   - Missing DataStore scopes (the key can't store the head): on a prod-channel branch the release is refused unless
+ *     --force (a message-only prod deploy reaches only running servers, and two deployers can't see each other); on a
+ *     dev-channel branch one warning, and the message goes out. A DataStore outage (5xx) is a warning on both: the
+ *     message still goes out, so an incident hotfix or rollback isn't blocked by it.
  *
  * Signing (plans/03 "Signed prod messages and heads"): a release to a prod-channel branch must come with a signer (both
  * keys, keyfiles.ts `loadSigner`); the message and the durable head get `sig` and `sigF`. Dev-channel releases are
@@ -15,7 +29,10 @@ import type { Project } from "../config.ts";
 import { appendLocalLog, liveHeads, mergeDeployments, nextSeqFrom, readLocalLog, type LocalDeployment } from "../deployments.ts";
 import { debug, formatSeconds, info, warn, type Stopwatch } from "../log.ts";
 import { nextSharedSeq, type SharedSeq } from "../seqstore.ts";
-import { reportDurableHead, storeDurableHead, type DurableHeadResult } from "../durablehead.ts";
+import { DURABLE_SCOPES, reportDurableHead, storeDurableHead, type DurableHeadResult } from "../durablehead.ts";
+import { checkFloor, DataFloorError, describeFloor, readFloors, writeFloor, type DataFloor } from "../floor.ts";
+import { genuineHead } from "../headtrust.ts";
+import { describeHead, HeadMovedError, headMoved, type ExpectedHead } from "../livehead.ts";
 import type { BuildSources, Channel } from "../naming.ts";
 import { DEPLOY_TOPIC, deployMessage, encodeDeployMessage, type DeployMessage, type OpenCloud } from "../opencloud.ts";
 import type { DualSigner } from "../signing.ts";
@@ -59,6 +76,17 @@ export interface ReleaseInput {
 	extra?: Partial<LocalDeployment>;
 	/** Where the chart mark goes (tests); default: the project's backend with the game key, if configured. null: none. */
 	marks?: MarkPoster | null;
+	/**
+	 * The branch head this release replaces, read when the command started (compare-and-set; null: the branch had
+	 * none). Undefined: not read, no check.
+	 */
+	expected?: ExpectedHead | null;
+	/** A one-way deploy (floor.ts): the data floor is written before anything goes live. */
+	oneWay?: { why: string; dataVersion?: number };
+	/** --force-data: a rollback / promote below the data floor. */
+	forceData?: boolean;
+	/** The automatic rollback: allowed without a durable head (the deploy it undoes already was). */
+	allowNotDurable?: boolean;
 }
 
 export interface ReleaseResult {
@@ -142,6 +170,15 @@ export function registryMessage(action: string, branch: string, artifactId: stri
 	return `typetorch ${action} ${branch} ${artifactId}${note ? `: ${note}` : ""}`;
 }
 
+export class MissingScopesError extends Error {
+	override name = "MissingScopesError";
+}
+
+/** Why a prod-channel release without the DataStore scopes is refused, and how to add them. */
+export function scopeRefusal(branch: string, outcome: string): string {
+	return `refusing to deploy to prod-channel branch ${branch}: the deploy key can't store the durable head (it needs ${DURABLE_SCOPES}), so the deploy would reach only running servers, new servers would boot the old build, and a concurrent deploy couldn't be seen; ${outcome}. Add the scopes: Creator Hub > Open Cloud > API Keys > the deploy key > Access Permissions > universe-datastores.objects: read, create, update for this experience (typetorch doctor checks them). Or pass --force to send the message alone`;
+}
+
 export async function release(input: ReleaseInput): Promise<ReleaseResult> {
 	const { proj, oc, history, watch } = input;
 	// Prod-channel branches are signed (both keys); dev-channel ones never are.
@@ -149,6 +186,20 @@ export async function release(input: ReleaseInput): Promise<ReleaseResult> {
 		throw new SigningRequiredError(`${input.branch} is a prod-channel branch: its deploy message must be signed, and no signing keys were loaded`);
 	}
 	const signer = input.branchChannel === "prod" ? input.signer : undefined;
+	const canRead = typeof oc?.request === "function";
+	// Going back (rollback, promote): never below a one-way deploy's data floor without --force-data (floor.ts).
+	if ((input.action === "rollback" || input.action === "promote") && canRead) {
+		checkFloor({
+			read: await readFloors(oc, proj.config.universeId),
+			branch: input.branch,
+			prod: input.branchChannel === "prod",
+			target: input.artifact,
+			rows: history.rows,
+			uploads: history.uploads,
+			forceData: input.forceData ?? false,
+			what: input.action,
+		});
+	}
 	const result = await withStateLock(history.stateDir, `${input.action} ${input.branch} ${input.artifact.artifactId}`, async () => {
 		// Re-read the log under the lock: another deploy from this machine may have appended since history was read.
 		const local = readLocalLog(history.stateDir, proj.config.universeId);
@@ -159,6 +210,11 @@ export async function release(input: ReleaseInput): Promise<ReleaseResult> {
 		else if (decided.how === "read" && decided.note) debug(`seq #${decided.seq} from the DataStore sources; the counter wasn't claimed: ${decided.note}`);
 		const floor = decided.seq;
 		const entry = makeEntry(input, undefined, local, floor);
+		// "from" is what the branch ran when the command read it (this machine's log may be behind).
+		if (input.expected) {
+			entry.fromAssetId = input.expected.assetId;
+			entry.fromArtifactId = input.expected.artifactId;
+		}
 		const message = messageFor(entry, signer, { rollout: input.rollout });
 		const registry: ReleaseResult["registry"] = "skipped";
 
@@ -174,14 +230,58 @@ export async function release(input: ReleaseInput): Promise<ReleaseResult> {
 			...input.extra,
 		};
 		const text = encodeDeployMessage(message);
-		await watch.stage("publish", () => oc.publishMessage(proj.config.universeId, DEPLOY_TOPIC, text));
-		info(`  publish     ${formatSeconds(watch.timings.publish)}  ${DEPLOY_TOPIC} ${describeMessage(message)}`);
-		// The durable head: servers that start later (or run but missed the message) find it even when no server on the
-		// branch heard the message. A failure (missing scopes) is one warning; the deploy stands.
-		const durable = await storeDurableHead(oc, proj.config.universeId, message);
+		// 1. One-way (floor.ts): the data floor before anything goes live; a failed write stops here (fail closed).
+		if (input.oneWay) {
+			const floorEntry: DataFloor = {
+				seq: entry.seq,
+				assetId: entry.assetId,
+				artifactId: entry.artifactId,
+				commit: entry.commit,
+				...(input.oneWay.dataVersion !== undefined ? { dataVersion: input.oneWay.dataVersion } : {}),
+				at: new Date().toISOString(),
+				by: input.by,
+				why: input.oneWay.why,
+			};
+			const wrote = canRead ? await writeFloor(oc, proj.config.universeId, input.branch, floorEntry) : { error: "no Open Cloud client that reads the DataStore" };
+			if (!wrote.outcome) throw new DataFloorError(`the data floor couldn't be written (${wrote.error ?? "unknown"}); nothing was published: a one-way deploy writes its floor first (the deploy key needs ${DURABLE_SCOPES})`);
+			info(`  floor       DataStore floors.${input.branch} = ${describeFloor(floorEntry)} (one-way)`);
+		}
+		// 2. The durable head, compare-and-set on the branch head the command read: servers that start later (or run but
+		// miss the message) find it, and a deploy that landed meanwhile stops this one.
+		const prod = input.branchChannel === "prod";
+		const durable = await storeDurableHead(oc, proj.config.universeId, message, new Date(), {
+			expected: input.expected,
+			genuine: (value) => genuineHead(proj.config, input.branch, prod, value) !== undefined,
+			moved: headMoved,
+		});
+		if (durable.heads.moved) {
+			const was = input.expected ? describeHead(input.expected) : "no head";
+			throw new HeadMovedError(`${input.branch} moved to ${describeHead(durable.heads.moved)} since this ${input.action} read it (${was}); nothing was published. Check that deploy, then run this again`);
+		}
+		if (durable.heads.outcome === undefined && durable.heads.scopeMissing && prod && !input.force && !input.allowNotDurable) {
+			throw new MissingScopesError(scopeRefusal(input.branch, "nothing was published"));
+		}
 		reportDurableHead(durable, message);
-		const logged: LocalDeployment = { ...localEntry, timings: watch.total() };
-		appendLocalLog(history.stateDir, logged);
+		const stored = durable.heads.outcome !== undefined;
+		const publish = () => watch.stage("publish", () => oc.publishMessage(proj.config.universeId, DEPLOY_TOPIC, text));
+		let logged: LocalDeployment;
+		if (stored) {
+			// 3. The local log, then 4. the message; it is live already, so a failed message is a warning.
+			logged = { ...localEntry, timings: watch.total() };
+			appendLocalLog(history.stateDir, logged);
+			try {
+				await publish();
+				info(`  publish     ${formatSeconds(watch.timings.publish)}  ${DEPLOY_TOPIC} ${describeMessage(message)}`);
+			} catch (error) {
+				warn(`the deploy message failed (${(error as Error).message}); #${entry.seq} is stored in the DataStore, so servers pick it up from there within about 60 s`);
+			}
+		} else {
+			// Not stored (no scopes, an outage, a client that can't read): the message is the only way out.
+			await publish();
+			info(`  publish     ${formatSeconds(watch.timings.publish)}  ${DEPLOY_TOPIC} ${describeMessage(message)}`);
+			logged = { ...localEntry, timings: watch.total() };
+			appendLocalLog(history.stateDir, logged);
+		}
 		return { entry: logged, message, registry, durable };
 	});
 	// The explorer's chart mark (and the backend's deploy start for stuck servers). Best effort, after the lock.
