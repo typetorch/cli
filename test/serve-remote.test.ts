@@ -239,6 +239,11 @@ describe("serve hub", () => {
 	});
 	rojo.on("upgrade", (req, socket) => {
 		rojoHits.push(`UPGRADE ${req.url}`);
+		// like Rojo for a request it doesn't upgrade: plain HTTP, the connection kept open for more requests
+		if (req.url === "/api/socket/plain") {
+			socket.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+			return void socket.on("data", (data) => rojoHits.push(`SMUGGLED ${data}`));
+		}
 		socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
 		socket.on("data", (data) => socket.write(data));
 	});
@@ -442,6 +447,49 @@ describe("serve hub", () => {
 		expect((await exchange(`/r/${onlyA}/api/write`)).startsWith("HTTP/1.1 403")).toBe(true);
 		expect((await exchange(`/tt/claude/stream`)).startsWith("HTTP/1.1 401")).toBe(true);
 	});
+
+	/** Opens a raw upgrade; resolves with the socket once the first bytes are back. */
+	const raw = (first: string) =>
+		new Promise<{ text: string; socket: ReturnType<typeof connect>; closed: Promise<void> }>((done) => {
+			const socket = connect(hub.port, "127.0.0.1", () => socket.write(`${first}\r\nHost: tunnel.example\r\nConnection: Upgrade\r\n\r\n`));
+			const closed = new Promise<void>((end) => socket.on("close", () => end()));
+			socket.on("error", () => {});
+			socket.once("data", (data) => done({ text: data.toString(), socket, closed }));
+		});
+
+	test("only a WebSocket upgrade Rojo accepts is joined: never a plain connection to Rojo's port", async () => {
+		const path = `/r/${onlyA}/p/1-2/api/socket`;
+		expect((await raw(`POST ${path}/0 HTTP/1.1\r\nUpgrade: websocket`)).text).toStartWith("HTTP/1.1 400");
+		expect((await raw(`GET ${path}/0 HTTP/1.1\r\nUpgrade: h2c`)).text).toStartWith("HTTP/1.1 400");
+		const plain = await raw(`GET ${path}/plain HTTP/1.1\r\nUpgrade: websocket`);
+		expect(plain.text).toStartWith("HTTP/1.1 502");
+		plain.socket.write("POST /api/write HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+		await plain.closed;
+		expect(rojoHits.filter((hit) => hit.startsWith("SMUGGLED") || hit.startsWith("POST /api/write"))).toEqual([]);
+	}, 5000);
+
+	test("a narrower grant or a revoke ends the device's open sockets, not another device's", async () => {
+		const pair = async (name: string) => {
+			const { code } = await hubCall<{ code: string }>(admin, "POST", "/hub/code", { grant: "all" });
+			return ((await (await fetch(`${base}/tt/pair`, { method: "POST", body: JSON.stringify({ code, name }) })).json()) as { token: string }).token;
+		};
+		const open = async (token: string) => {
+			const answer = await raw(`GET /r/${token}/p/1-2/api/socket/0 HTTP/1.1\r\nUpgrade: websocket`);
+			expect(answer.text).toStartWith("HTTP/1.1 101");
+			return answer;
+		};
+		const narrowed = await open(await pair("narrowed"));
+		const revoked = await open(await pair("revoked"));
+		const kept = await open(onlyA);
+		await hubCall(admin, "POST", "/hub/grant", { device: "narrowed", grant: [B] });
+		await narrowed.closed;
+		expect(revoked.socket.destroyed).toBe(false);
+		await hubCall(admin, "POST", "/hub/revoke", { device: "revoked" });
+		await revoked.closed;
+		await hubCall(admin, "POST", "/hub/revoke", { device: "narrowed" });
+		expect(kept.socket.destroyed).toBe(false);
+		kept.socket.destroy();
+	}, 5000);
 
 	test("devices and grants through the admin API; a new grant applies at once", async () => {
 		const { devices } = await hubCall<{ devices: { id: string; name: string; grant: Grant }[] }>(admin, "GET", "/hub/devices");

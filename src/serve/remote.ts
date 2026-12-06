@@ -34,6 +34,8 @@ import { deviceLabel, describeGrant, grantAllows, grantCoversExperience, type De
 export const REMOTE_DEFAULT_PORT = 34890;
 const ROJO_ROUTES = new Set(["rojo", "read", "serialize", "ref-patch"]);
 const MAX_PAIR_BODY = 4096;
+/** The most a local port may answer an upgrade with before its headers end. */
+const MAX_ANSWER_HEAD = 16_384;
 export const PLACE_HEADER = "x-typetorch-place";
 export const HUB_HEADER = "x-typetorch-hub";
 export const DEVICE_HEADER = "x-typetorch-device";
@@ -148,6 +150,8 @@ export class RemoteGateway {
 	private server?: Server;
 	/** Joined sockets (Rojo, Claude stream): server.close() doesn't end upgraded sockets, so close() does. */
 	private readonly sockets = new Set<Socket>();
+	/** Each joined caller's token and serve, so a revoke or a narrower grant ends it (dropRefused). */
+	private readonly joined = new Map<Socket, { token: string | undefined; serve: HubServe }>();
 	port = 0;
 
 	constructor(private readonly options: GatewayOptions) {}
@@ -263,12 +267,12 @@ export class RemoteGateway {
 	}
 
 	/** Checks a Rojo path's token, grant and route; returns the local path or an error. */
-	private rojoTarget(parsed: NonNullable<ReturnType<typeof rojoPath>>, socket: boolean): { path: string; port: number } | { status: number; error: string } {
+	private rojoTarget(parsed: NonNullable<ReturnType<typeof rojoPath>>, socket: boolean): { path: string; port: number; serve: HubServe } | { status: number; error: string } {
 		const target = this.route(parsed.token, parsed.place);
 		if ("error" in target) return target;
 		if (socket ? parsed.route !== "socket" : !ROJO_ROUTES.has(parsed.route)) return { status: 403, error: `Rojo's /api/${parsed.route} isn't available remotely` };
 		if (!target.serve.rojoPort) return { status: 503, error: `Rojo of ${target.serve.project} isn't running` };
-		return { path: parsed.path, port: target.serve.rojoPort };
+		return { path: parsed.path, port: target.serve.rojoPort, serve: target.serve };
 	}
 
 	private proxyRojo(req: IncomingMessage, res: ServerResponse, parsed: NonNullable<ReturnType<typeof rojoPath>>, search: string) {
@@ -290,18 +294,27 @@ export class RemoteGateway {
 		req.pipe(upstream);
 	}
 
-	/** Replays an upgrade request to a local port and joins the two sockets. */
-	private join(socket: Socket, head: Buffer, port: number, requestLine: string, headers: Record<string, string | string[] | undefined>) {
+	/** Ends the joined sockets whose device was revoked or may no longer use their project. */
+	dropRefused() {
+		for (const [socket, { token, serve }] of this.joined) {
+			const device = this.options.devices.check(token);
+			if (!device || !grantAllows(device.grant, serve)) socket.destroy();
+		}
+	}
+
+	/**
+	 * Replays a WebSocket upgrade to a local port and, only once that port switched protocols (101), joins the two
+	 * sockets. Any other answer is refused: joined to plain HTTP, the caller could send any request to the port.
+	 */
+	private join(socket: Socket, head: Buffer, caller: { token: string | undefined; serve: HubServe }, port: number, path: string, headers: Record<string, string | string[] | undefined>) {
 		this.sockets.add(socket);
+		this.joined.set(socket, caller);
 		const upstream = connect(port, "127.0.0.1", () => {
-			let raw = `${requestLine}\r\n`;
+			let raw = `GET ${path} HTTP/1.1\r\n`;
 			for (const [key, value] of Object.entries(headers)) {
 				for (const v of Array.isArray(value) ? value : [value]) if (v !== undefined) raw += `${key}: ${v}\r\n`;
 			}
 			upstream.write(raw + "\r\n");
-			if (head.length) upstream.write(head);
-			upstream.pipe(socket);
-			socket.pipe(upstream);
 		});
 		this.sockets.add(upstream);
 		const close = () => {
@@ -309,10 +322,31 @@ export class RemoteGateway {
 			socket.destroy();
 			this.sockets.delete(upstream);
 			this.sockets.delete(socket);
+			this.joined.delete(socket);
 		};
+		let refused = false;
+		let answer = Buffer.alloc(0);
+		const onAnswer = (chunk: Buffer) => {
+			answer = Buffer.concat([answer, chunk]);
+			const ended = answer.includes("\r\n\r\n");
+			if (!ended && answer.length < MAX_ANSWER_HEAD) return;
+			upstream.off("data", onAnswer);
+			const status = ended ? /^HTTP\/1\.1 (\d{3})[ \r]/.exec(answer.toString("latin1", 0, 16))?.[1] : undefined;
+			if (status !== "101") {
+				refused = true;
+				socket.end(`HTTP/1.1 ${status && status >= "400" ? status : "502"} Refused\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, close);
+				upstream.destroy();
+				return;
+			}
+			socket.write(answer);
+			if (head.length) upstream.write(head);
+			upstream.pipe(socket);
+			socket.pipe(upstream);
+		};
+		upstream.on("data", onAnswer);
 		upstream.on("error", close);
 		socket.on("error", close);
-		upstream.on("close", close);
+		upstream.on("close", () => (refused ? undefined : close())); // refused: once the answer is out
 		socket.on("close", close);
 	}
 
@@ -323,12 +357,13 @@ export class RemoteGateway {
 			socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 		};
 		if (req.headers.origin !== undefined) return refuse(403);
+		if (req.method !== "GET" || req.headers.upgrade?.toLowerCase() !== "websocket") return refuse(400);
 		const url = new URL(req.url ?? "/", "http://remote");
 		if (url.pathname === "/tt/claude/stream") {
 			const target = this.route(bearer(req), parsePlace(req.headers[PLACE_HEADER]));
 			if ("error" in target) return refuse(target.status);
 			const headers = forwardHeaders(req, target.serve, target.device, FORWARD_WS_HEADERS);
-			return this.join(socket, head, target.serve.controlPort, `GET ${url.pathname}${url.search} HTTP/1.1`, headers);
+			return this.join(socket, head, { token: bearer(req), serve: target.serve }, target.serve.controlPort, url.pathname + url.search, headers);
 		}
 		const parsed = rojoPath(url.pathname);
 		if (!parsed) return refuse(404);
@@ -336,6 +371,6 @@ export class RemoteGateway {
 		if ("error" in target) return refuse(target.status);
 		const headers: Record<string, string | string[] | undefined> = { ...req.headers, host: `localhost:${target.port}` };
 		for (const key of ["authorization", PLACE_HEADER, HUB_HEADER, DEVICE_HEADER, USER_HEADER]) delete headers[key];
-		this.join(socket, head, target.port, `${req.method} ${target.path}${url.search} HTTP/1.1`, headers);
+		this.join(socket, head, { token: parsed.token, serve: target.serve }, target.port, target.path + url.search, headers);
 	}
 }

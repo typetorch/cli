@@ -41,6 +41,8 @@ describe("--projects", () => {
 		await expect(grantFromFlag(true, known, alpha, false, never)).rejects.toThrow("--projects needs a value");
 		await expect(grantFromFlag(undefined, known, undefined, false, never)).rejects.toThrow("--projects");
 		expect(await grantFromFlag(undefined, [known[1]], undefined, false, never)).toEqual([beta]);
+		// this repo's project counts even before its first serve
+		expect(await grantFromFlag("alpha", [known[1]], alpha, false, never)).toEqual([alpha]);
 		await expect(grantFromFlag("nope", known, alpha, false, never)).rejects.toBeInstanceOf(UsageError);
 	});
 

@@ -315,7 +315,8 @@ export async function grantFromFlag(
 	interactive: boolean,
 	pick: (items: { label: string; detail?: string }[], preselect: number[]) => Promise<"all" | number[] | "cancel">,
 ): Promise<Grant> {
-	const options = known.length ? known : here ? [{ ...here, running: false }] : [];
+	const listed = here && known.some((p) => p.universeId === here.universeId && p.placeId === here.placeId);
+	const options = here && !listed ? [...known, { ...here, running: false }] : known;
 	const viaPicker = async (): Promise<Grant> => {
 		if (options.length === 0) throw new UsageError("--projects: no known projects yet: start `typetorch serve --remote` in a game repo once, or pass --projects all");
 		const preselect = here ? options.flatMap((p, i) => (p.universeId === here.universeId && p.placeId === here.placeId ? [i] : [])) : [];

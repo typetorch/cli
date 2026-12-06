@@ -324,11 +324,15 @@ export class Hub {
 			case "POST /hub/revoke": {
 				const device = body.device === undefined ? undefined : text(body.device, "device", 80);
 				if (device === undefined && body.all !== true) throw new HubError(400, "device or all: true");
-				return { revoked: this.store.revoke(device) };
+				const revoked = this.store.revoke(device);
+				this.gateway.dropRefused();
+				return { revoked };
 			}
 			case "POST /hub/grant": {
 				try {
-					return { device: this.store.setGrant(text(body.device, "device", 80), parseGrant(body.grant)) };
+					const device = this.store.setGrant(text(body.device, "device", 80), parseGrant(body.grant));
+					this.gateway.dropRefused();
+					return { device };
 				} catch (error) {
 					throw new HubError(400, (error as Error).message);
 				}
