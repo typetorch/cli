@@ -44,6 +44,13 @@ describe("validateConfig", () => {
 		expect(config?.creator).toEqual({ groupId: 555 });
 		expect(config?.revoked).toBeUndefined();
 	});
+	test('"minify": false is kept (no unknown-key warning); a non-boolean is an error (audit C4)', () => {
+		const off = validateConfig({ ...good, minify: false });
+		expect(off.config?.minify).toBe(false);
+		expect(off.warnings).toEqual([]);
+		expect(validateConfig(good).config?.minify).toBeUndefined();
+		expect(validateConfig({ ...good, minify: "no" }).errors).toContain('"minify" must be true or false');
+	});
 	test("defaults", () => {
 		const { config } = validateConfig({ project: "p", universeId: "1", placeId: 2, creator: { userId: 3 } });
 		expect(config).toMatchObject({ universeId: 1, defaultBranch: "prod", branches: {}, channels: {}, members: {}, devBadgeId: null });
