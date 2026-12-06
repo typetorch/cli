@@ -33,7 +33,7 @@ import { extendedOf } from "../extended.ts";
 import { backendUrlError, updateProjectConfig, type Project } from "../config.ts";
 import { checkAnalyticsEndpoint, checkBackendEndpoint, checkIngestEndpoint, enforceEndpoints, reportsJson, type EndpointReport } from "../endpoints.ts";
 import { ADMIN_TOKEN_VAR, BACKEND_KEY_VAR, BASIN_SEND_TOKEN_VAR, childEnv, registerSecret, settings } from "../env.ts";
-import { bold, dim, emitJson, info, isJson } from "../log.ts";
+import { bold, dim, emitJson, info, isJson, warn } from "../log.ts";
 import type { OpenCloud } from "../opencloud.ts";
 import {
 	describeFields,
@@ -43,13 +43,16 @@ import {
 	maskSecrets,
 	readSettings,
 	RECORD_SHARE_BOUNDS,
+	settingsTrust,
+	trustedBody,
 	withBackend,
 	type BackendAnalytics,
 	type BasinSink,
 	type SettingsBody,
 } from "../settings.ts";
 import type { DualSigner } from "../signing.ts";
-import { KEY_FILE_FLAGS, openCloud, project } from "./common.ts";
+import { loadSigner } from "../keyfiles.ts";
+import { KEY_FILE_FLAGS, openCloud, project, signingKeyPaths } from "./common.ts";
 import { streamUrlError } from "../migration.ts";
 import { MIGRATE_FLAGS, MIGRATE_ONLY_FLAGS, MIGRATE_USAGE, migrateCommand, type MigrateDeps } from "./migrate-backend.ts";
 import { changeSettings, ENDPOINT_SECTIONS, reportChange, settingsSigner } from "./settings.ts";
@@ -204,7 +207,17 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 	// one's sink isn't the one checked here.
 	const read = await readSettings(oc, proj.config.universeId);
 	if (read.error) throw new Error(`reading the settings record failed: ${read.error}. Nothing was written`);
-	const current = read.body ?? {};
+	// Addresses we send TYPETORCH_API_KEY / BASIN_SEND_TOKEN to come from the flags or a record that verifies with
+	// typetorch.json's public keys or your key files (audit S1: game code can write the entry). An unverified record
+	// counts as empty here, as it does for the write (which refuses it without --force and drops its fields with it).
+	let localSigner = deps.signer;
+	if (!localSigner) {
+		try {
+			localSigner = loadSigner(proj, signingKeyPaths(proj, args));
+		} catch {}
+	}
+	const current = trustedBody(read, settingsTrust(proj.config, localSigner)) ?? {};
+	if (read.record && current !== read.body) warn("the stored settings record isn't signed by your keys: its addresses are ignored here (typetorch settings status shows why)");
 	const plan = sinkPlan(request, current);
 	const ingest = ingestFlag === undefined ? current.backend?.ingest : (ingestFlag ?? undefined);
 
@@ -244,7 +257,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 		for (const line of describeFields(next)) info(`  ${line}`);
 		return;
 	}
-	const signer = deps.signer ?? settingsSigner(proj, args);
+	const signer = localSigner ?? settingsSigner(proj, args);
 	const result = await changeSettings({
 		proj,
 		oc,

@@ -4,7 +4,7 @@
  * network, ~/.config or a real git remote; HOME points at a temp dir.
  */
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -182,6 +182,12 @@ describe("files init writes", () => {
 		expect(upsertDotEnv(file, { A: "new", C: "3" })).toEqual({ created: false, changed: ["A", "C"] });
 		expect(readFileSync(file, "utf8")).toBe("# keep me\nA=new\nexport B=2\nC=3\n");
 		expect(upsertDotEnv(file, { A: "new" }).changed).toEqual([]);
+		// It holds keys: owner-only on POSIX, also when it existed with looser bits (audit S5).
+		if (process.platform !== "win32") {
+			chmodSync(file, 0o644);
+			upsertDotEnv(file, { D: "4" });
+			expect(statSync(file).mode & 0o777).toBe(0o600);
+		}
 	});
 
 	test("ensureGitignored adds .env once", () => {

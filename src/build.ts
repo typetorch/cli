@@ -14,7 +14,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import type { Project } from "./config.ts";
 import { debugMacroModule, debugMacrosFor, needsStripTransformer, prodTsconfig, PROD_TSCONFIG, readTsconfig, STRIP_TRANSFORMER_FILE, STRIP_TRANSFORMER_SOURCE } from "./debug-macros.ts";
 import { compilerVersion, pluginsIgnoredByGoblox, resolveCompiler, scriptCompiler, scriptEndsWith, type CompilerName, type ResolvedCompiler, type ResolveOptions } from "./compiler.ts";
-import { settings } from "./env.ts";
+import { childEnv, settings } from "./env.ts";
 import { gitInfo, isGeneratedPath, porcelainPaths, type GitInfo } from "./git.ts";
 import { isRecord, parseJsonc } from "./json.ts";
 import { debug, Stopwatch, warn } from "./log.ts";
@@ -252,7 +252,7 @@ export function darkluaBinary(): string {
 /** The installed darklua's version line, or undefined when it can't run. */
 export function darkluaVersion(): string | undefined {
 	try {
-		return execFileSync(darkluaBinary(), ["--version"], { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+		return execFileSync(darkluaBinary(), ["--version"], { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"], env: childEnv() }).trim();
 	} catch {
 		return undefined;
 	}
