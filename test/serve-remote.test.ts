@@ -193,6 +193,8 @@ describe("routing (resolveTarget)", () => {
 		expect(ok(resolveTarget([serve(A)], [A2], { universeId: 1, placeId: 2 }))).toBe(403);
 		expect(ok(resolveTarget([], [A2], { universeId: 1, placeId: 2 }))).toBe(403);
 		expect(ok(resolveTarget([serve(A2)], [A2], { universeId: 1, placeId: 2 }))).toBe("alpha-lobby");
+		// granted 1/2 only, while the experience's only running serve is the lobby: nothing it may use runs
+		expect(ok(resolveTarget([serve(A2)], [A], { universeId: 1, placeId: 2 }))).toBe(404);
 	});
 
 	test("an old plugin (no place) gets the one running serve its grant allows", () => {
@@ -306,8 +308,13 @@ describe("serve hub", () => {
 		expect((await fetch(`${base}/hub/code`, { method: "POST", headers: { authorization: `Bearer ${admin.secret}` }, body: "{}" })).status).toBe(404);
 	});
 
-	test("a second serve for the same place is refused", async () => {
+	test("a second serve for the same place is refused, unless the first one's process is gone", async () => {
 		await expect(register(A, "serve-alpha-2", portA, secretA)).rejects.toThrow("another serve already runs for alpha");
+		const dead = { project: "gamma", universeId: 5, placeId: 6 };
+		await hubCall(admin, "POST", "/hub/register", { ...dead, id: "serve-gamma-1", root: "/g", controlPort: portB, pid: 2 ** 22 + 12345, forwardSecret: secretB });
+		await hubCall(admin, "POST", "/hub/register", { ...dead, id: "serve-gamma-2", root: "/g", controlPort: portB, pid: process.pid, forwardSecret: secretB });
+		expect(hub.live().filter((s) => s.project === "gamma").map((s) => s.id)).toEqual(["serve-gamma-2"]);
+		await hubCall(admin, "POST", "/hub/unregister", { id: "serve-gamma-2" });
 	});
 
 	test("/tt/ping answers without a token; nothing else does", async () => {

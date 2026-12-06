@@ -19,6 +19,8 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
+import { registerSecret } from "../env.ts";
+import { pidAlive } from "./client.ts";
 import { describeGrant, DeviceStore, parseGrant, type ProjectRef } from "./devices.ts";
 import { normalizeUrl, type LegacyDevice } from "./pairing.ts";
 import { REMOTE_DEFAULT_PORT, RemoteGateway, type HubServe } from "./remote.ts";
@@ -75,6 +77,7 @@ export function hostSecret(dir: string): string {
 	}
 	const secret = readFileSync(file, "utf8").trim();
 	if (secret.length < 32) throw new Error(`${file} is broken (too short): delete it and start serve again`);
+	registerSecret(secret);
 	return secret;
 }
 
@@ -172,6 +175,8 @@ export class Hub {
 		for (const [id, serve] of this.serves) {
 			if (now - serve.seenAt <= SERVE_TTL_MS) continue;
 			this.serves.delete(id);
+			// the idle clock starts now (after a sleep, every serve looks expired at once)
+			this.lastBusy = now;
 			this.options.log("warn", `${serve.project} serve (pid ${serve.pid}) stopped heartbeating; dropped`);
 		}
 		if (this.serves.size) this.lastBusy = now;
@@ -353,7 +358,12 @@ export class Hub {
 			forwardSecret: text(body.forwardSecret, "forwardSecret", 200, /^[A-Za-z0-9_-]{32,200}$/),
 			seenAt: this.now(),
 		};
-		const other = this.live().find((s) => s.id !== serve.id && s.universeId === serve.universeId && s.placeId === serve.placeId);
+		let other = this.live().find((s) => s.id !== serve.id && s.universeId === serve.universeId && s.placeId === serve.placeId);
+		// a serve that crashed (no unregister) doesn't block its restart until its heartbeat times out
+		if (other && !pidAlive(other.pid)) {
+			this.serves.delete(other.id);
+			other = undefined;
+		}
 		if (other) throw new HubError(409, `another serve already runs for ${other.project} (experience ${other.universeId} place ${other.placeId}) in ${other.root} (pid ${other.pid}): stop it first (\`typetorch serve stop\` there)`);
 		const isNew = !this.serves.has(serve.id);
 		this.serves.set(serve.id, serve);

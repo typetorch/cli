@@ -97,8 +97,8 @@ export function resolveTarget(serves: HubServe[], grant: Grant, place?: Place): 
 		const exact = serves.filter((s) => s.universeId === place.universeId && s.placeId === place.placeId);
 		const same = serves.filter((s) => s.universeId === place.universeId);
 		const serve = exact.length === 1 ? exact[0] : exact.length === 0 && same.length === 1 ? same[0] : undefined;
-		if (serve) return grantAllows(grant, serve) ? { serve } : refused(place);
-		// nothing to pick: a device only learns that for a place it's granted (or "all")
+		if (serve && grantAllows(grant, serve)) return { serve };
+		// nothing it may use: a device only learns that nothing runs for a place it's granted (or "all")
 		if (!grantAllows(grant, place)) return refused(place);
 		if (exact.length > 1) return { status: 409, error: `${exact.length} serves run for experience ${place.universeId} place ${place.placeId}` };
 		return { status: 404, error: `no serve running for experience ${place.universeId} place ${place.placeId}: start \`typetorch serve --remote\` in that game's repo on the owner's PC` };

@@ -12,7 +12,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { childEnv } from "../env.ts";
+import { childEnv, registerSecret } from "../env.ts";
 import { sleep } from "../runtime.ts";
 import { pidAlive } from "./client.ts";
 import type { Grant, ProjectRef } from "./devices.ts";
@@ -179,7 +179,9 @@ export class HubLink {
 	private stopped = false;
 	private beating?: Promise<void>;
 
-	constructor(private readonly options: HubLinkOptions) {}
+	constructor(private readonly options: HubLinkOptions) {
+		registerSecret(this.forwardSecret);
+	}
 
 	/** Registers (starting the hub when needed); throws when the hub refuses (another serve for this place). */
 	async start(): Promise<HubFile> {
