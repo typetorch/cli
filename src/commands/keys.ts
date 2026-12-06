@@ -15,7 +15,7 @@
  *                           main key(s), the key file is replaced, typetorch.json updated, the rekey hint
  *                           (TypeTorch/rekey) is published, and every prod-channel branch's CURRENT head is re-signed
  *                           (`keys resign`). For a lost or leaked main key; no restart.
- *   keys create|list|revoke|groups  named API keys in groups on the backend (= typetorch apikeys): commands/apikeys.ts
+ *   keys create|list|edit|revoke  named API keys with roles on the backend (= typetorch apikeys): commands/apikeys.ts
  *   keys resign             republishes each prod-channel branch's current head as a fresh signed deploy message:
  *                           same artifact and asset, a NEW seq, r = "resign" (kernels update the head, no swap). Under
  *                           the strict rule a head signed by a revoked main key is no longer valid, so this keeps new
@@ -48,7 +48,7 @@ export const keysFlags = {
 	propose: "boolean",
 	"proposed-by": "string",
 	...KEY_FILE_FLAGS,
-	// API keys on the backend (keys create / list / revoke / groups = typetorch apikeys, commands/apikeys.ts)
+	// API keys on the backend (keys create / list / edit / revoke = typetorch apikeys, commands/apikeys.ts)
 	...apiKeysFlags,
 } as const;
 
@@ -425,7 +425,7 @@ export async function resignCommand(ctx: KeysContext) {
 export async function keysCommand(args: ParsedArgs, deps: KeysDeps & ApiKeysDeps = {}) {
 	const sub = args.positionals[0];
 	if ((API_KEY_SUBCOMMANDS as readonly string[]).includes(sub ?? "")) return apiKeysCommand(sub as ApiKeySubcommand, args, { fetch: deps.fetch });
-	if (sub !== "init" && sub !== "rotate" && sub !== "resign") throw new UsageError(`unknown keys subcommand "${sub ?? ""}" (init, init --fallback, rotate, resign; API keys: create, list, revoke, groups)`);
+	if (sub !== "init" && sub !== "rotate" && sub !== "resign") throw new UsageError(`unknown keys subcommand "${sub ?? ""}" (init, init --fallback, rotate, resign; API keys: create, list, edit, revoke)`);
 	for (const flag of Object.keys(apiKeysFlags)) if (args.flags[flag] !== undefined) throw new UsageError(`--${flag} belongs to \`typetorch apikeys\``);
 	const proj = project(args);
 	const ctx: KeysContext = {

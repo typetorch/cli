@@ -41,7 +41,8 @@ import { backupCommand, backupFlags } from "./commands/backup.ts";
 import { MIGRATE_USAGE, migrateCommand, migrateFlags } from "./commands/migrate.ts";
 import { keysCommand, keysFlags } from "./commands/keys.ts";
 import { API_KEYS_USAGE, apiKeysEntry, apiKeysFlags } from "./commands/apikeys.ts";
-import { GROUPS_USAGE, groupsCommand, groupsFlags, MEMBERS_USAGE, membersCommand, membersFlags } from "./commands/groups.ts";
+import { ROLES_USAGE, rolesCommand, rolesFlags } from "./commands/roles.ts";
+import { USERS_USAGE, usersCommand, usersFlags } from "./commands/users.ts";
 import { pinCommand, pinFlags } from "./commands/pin.ts";
 import { promoteCommand, promoteFlags } from "./commands/promote.ts";
 import { REMOTE_CLAUDE_USAGE, remoteClaudeCommand } from "./commands/remote-claude.ts";
@@ -214,20 +215,20 @@ typetorch branch rm <branch> [--dry-run] [--yes] [--force] [--json]
 	apikeys: {
 		flags: apiKeysFlags,
 		run: (args) => apiKeysEntry(args),
-		summary: "the backend's API keys in groups (create, list, groups, revoke)",
+		summary: "the backend's API keys and their roles (create, list, edit, revoke)",
 		usage: API_KEYS_USAGE,
 	},
-	groups: {
-		flags: groupsFlags,
-		run: (args) => groupsCommand(args),
-		summary: "the backend's permission groups (list, create, edit, delete)",
-		usage: GROUPS_USAGE,
+	roles: {
+		flags: rolesFlags,
+		run: (args) => rolesCommand(args),
+		summary: "the backend's roles: sets of permissions (list, create, edit, delete)",
+		usage: ROLES_USAGE,
 	},
-	members: {
-		flags: membersFlags,
-		run: (args) => membersCommand(args),
-		summary: "Roblox users in the backend's groups (list, add, edit, remove)",
-		usage: MEMBERS_USAGE,
+	users: {
+		flags: usersFlags,
+		run: (args) => usersCommand(args),
+		summary: "Roblox users who may sign in to the backend, and their roles (list, add, edit, remove)",
+		usage: USERS_USAGE,
 	},
 	access: {
 		flags: accessFlags,
@@ -381,7 +382,7 @@ typetorch pin --unpin --branch <b> (--servers <jobId,...> | --all) [<artifact>] 
 	keys: {
 		flags: keysFlags,
 		run: (args) => keysCommand(args),
-		summary: "prod signing keys (init, rotate, resign); create, list, groups, revoke = typetorch apikeys",
+		summary: "prod signing keys (init, rotate, resign); create, list, edit, revoke = typetorch apikeys",
 		usage: `typetorch keys init [--key-file <path>]
 typetorch keys init --fallback [--force] [--yes] [--fallback-key-file <path>]
 typetorch keys rotate [--yes] [--key-file <path>] [--fallback-key-file <path>]
