@@ -51,6 +51,16 @@ export function kernelBackupSlotsFile(kernel: string, artifactId: string): strin
 	return out;
 }
 
+/** A kernel fixture's slots plus ServerStorage.TypeTorchKernelSecrets (PrivateRecordKey = keyHex; audit S2.1). */
+export function kernelSecretsSlotsFile(kernel: string, keyHex: string): string {
+	const out = join(dir, `${kernel}-secrets-${keyHex.slice(0, 8)}.slots.rbxm`);
+	if (!existsSync(out)) {
+		const r = Bun.spawnSync([lune, "run", join(fixtures, "kernel-luau", "make-slots.luau"), join(dir, `${kernel}.rbxl`), out, "secrets", keyHex], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+		if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+	}
+	return out;
+}
+
 let runs = 0;
 export const nextRun = () => ++runs;
 

@@ -120,6 +120,8 @@ export interface DeployInput {
 	/** The JSON report of the check (and the deploy) goes here. */
 	reportPath: string;
 	reportDisplay: string;
+	/** Called right before the save task, after every check and the y/N. */
+	beforeSave?: () => void;
 	/** Added to every kernel-deploys.jsonl record. */
 	logFields: Record<string, unknown>;
 	/** The hot-asset lockfile's placeVersion (the project has one) and the branch its fix command names. */
@@ -324,6 +326,7 @@ export async function luauDeploy(input: DeployInput, deps: LuauDeps): Promise<vo
 	// 6. The save task: the same patch, the same outside manifest, then SavePlaceAsync.
 	if ((deps.now ?? Date.now)() - sent.at > INPUT_REUSE_MS) sent = await watch.stage("input", () => sendInput(deps, universeId, input.slotsBytes));
 	const record = { universeId, placeId, mode: "patch", engine: "luau", base, placeVersionBefore: base.version, newestBefore: base.newest, firstInstall: check.firstInstall, oldKernel: check.oldKernel, kernelVersion: input.kernel.version, kernelHash: input.kernel.hash, kernelCommit: input.kernel.commit, kernelApi: input.kernel.api, outside: check.outside.rootD, ...input.logFields };
+	input.beforeSave?.();
 	deps.record({ event: "kernel-publishing", ...record });
 	let save: KernelTaskResult;
 	let saveRun: LuauTaskResult;
