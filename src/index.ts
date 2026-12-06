@@ -215,7 +215,7 @@ typetorch branch rm <branch> [--dry-run] [--yes] [--force] [--json]
 	apikeys: {
 		flags: apiKeysFlags,
 		run: (args) => apiKeysEntry(args),
-		summary: "the backend's API keys and their roles (create, list, edit, revoke)",
+		summary: "the backend's API keys and their roles (create, list, edit, regenerate, revoke)",
 		usage: API_KEYS_USAGE,
 	},
 	roles: {

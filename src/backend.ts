@@ -402,6 +402,10 @@ export interface ApiKeyInfo {
 	lastUsedAt: string | number | null;
 	revokedAt: string | number | null;
 	builtIn: boolean;
+	/** The server variable this key was saved from (env:admin, env:fleet, ...). */
+	origin?: string;
+	/** A regenerated key's old value: the id of the key that replaced it (this one works until expiresAt). */
+	replacedBy?: string;
 	/** A built-in key in plain words (the backend's own line). */
 	about?: string;
 }
@@ -482,6 +486,8 @@ export async function listApiKeys(options: BackendRequestOptions, all = false): 
 				lastUsedAt: stamp(k.lastUsedAt),
 				revokedAt: stamp(k.revokedAt),
 				builtIn: k.builtIn === true,
+				...(typeof k.origin === "string" ? { origin: safeText(k.origin).slice(0, 40) } : {}),
+				...(typeof k.replacedBy === "string" ? { replacedBy: safeText(k.replacedBy).slice(0, 40) } : {}),
 				...(typeof k.about === "string" ? { about: safeText(k.about).slice(0, 300) } : {}),
 			};
 		});
@@ -503,4 +509,69 @@ export async function updateApiKeyRoles(options: BackendRequestOptions, id: stri
 export async function revokeApiKey(options: BackendRequestOptions, id: string): Promise<{ id: string; revokedAt: string | number | null }> {
 	const json = await adminJson(options, "DELETE", `/v1/admin/keys/${encodeURIComponent(id)}`);
 	return { id: typeof json.id === "string" ? json.id : id, revokedAt: stamp(json.revokedAt) };
+}
+
+export interface RegeneratedApiKey extends CreatedApiKey {
+	/** The old key and when its value stops (or stopped). */
+	replaced: { id: string; name: string; stopsAt: string | number | null; origin?: string; env?: string };
+	/** The backend's own line (the old key came from its environment). */
+	note?: string;
+}
+
+/**
+ * POST /v1/admin/keys/{id}/regenerate { keepOldHours? } (access:manage) -> 201 with a new key of the same name, roles and
+ * expiry, once; the old value stops now, or keepOldHours from now. Sent once, never again: after a timeout, a 5xx or a
+ * reply without a key one may exist, and the error says to look. The key is registered with the scrubber first, and no
+ * error quotes a reply that has one.
+ */
+export async function regenerateApiKey(options: BackendRequestOptions, id: string, keepOldHours?: number): Promise<RegeneratedApiKey> {
+	const path = `/v1/admin/keys/${encodeURIComponent(id)}/regenerate`;
+	const check = "It may have been regenerated anyway: check `typetorch apikeys list` (a new id with the same name), and regenerate that one if its key was lost";
+	let reply: Awaited<ReturnType<typeof adminRequest>>;
+	try {
+		reply = await adminRequest(options, "POST", path, keepOldHours === undefined ? {} : { keepOldHours }, 200_000);
+	} catch (error) {
+		if (error instanceof BackendError && error.status === 0) throw new BackendError(`${error.message}. ${check}`);
+		throw error;
+	}
+	const json = reply.json ?? {};
+	const key = typeof json.key === "string" ? json.key : undefined;
+	if (key) registerSecret(key);
+	if (reply.status === 200 || reply.status === 201) {
+		if (!key || typeof json.id !== "string") throw new BackendError(`POST ${path} answered ${reply.status} without an id and a key. ${check}`, reply.status);
+		const old = typeof json.replaced === "object" && json.replaced !== null ? (json.replaced as Record<string, unknown>) : {};
+		const text = (value: unknown, max: number) => (typeof value === "string" ? safeText(value).slice(0, max) : undefined);
+		const origin = text(old.origin, 40);
+		const env = text(old.env, 80);
+		const note = text(json.note, 600);
+		return {
+			id: safeText(json.id).slice(0, 40),
+			key,
+			name: text(json.name, 80) ?? "",
+			roles: rolesOf(json).roles,
+			permissions: permissionsOf(json),
+			role: text(json.role, 40) ?? "",
+			scopes: Array.isArray(json.scopes) ? strings(json.scopes) : permissionsOf(json),
+			createdAt: stamp(json.createdAt),
+			expiresAt: stamp(json.expiresAt),
+			replaced: { id: text(old.id, 40) ?? id, name: text(old.name, 80) ?? "", stopsAt: stamp(old.stopsAt), ...(origin ? { origin } : {}), ...(env ? { env } : {}) },
+			...(note ? { note } : {}),
+		};
+	}
+	// A backend before this route answers 405 (PATCH / DELETE only) or a plain 404.
+	if (reply.status === 405 || (reply.status === 404 && json.error !== "no such key")) {
+		throw new BackendError("this backend can't regenerate keys yet: update it, or create another key with the same roles (typetorch apikeys create) and revoke this one. Nothing changed", reply.status);
+	}
+	throw new BackendError(`POST ${path} answered ${reply.status}: ${key ? "(reply hidden)" : replyError(reply)}${reply.status >= 500 ? `. ${check}` : ""}`, reply.status);
+}
+
+/** The id of the API key the CLI itself calls with (GET /v1/auth/check), or undefined (an older backend, no answer). */
+export async function ownApiKeyId(options: BackendRequestOptions): Promise<string | undefined> {
+	try {
+		const { json } = await adminRequest(options, "GET", "/v1/auth/check");
+		const id = (json?.key as { id?: unknown } | undefined)?.id;
+		return typeof id === "string" ? id : undefined;
+	} catch {
+		return undefined;
+	}
 }

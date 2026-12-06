@@ -425,6 +425,7 @@ export async function resignCommand(ctx: KeysContext) {
 export async function keysCommand(args: ParsedArgs, deps: KeysDeps & ApiKeysDeps = {}) {
 	const sub = args.positionals[0];
 	if ((API_KEY_SUBCOMMANDS as readonly string[]).includes(sub ?? "")) return apiKeysCommand(sub as ApiKeySubcommand, args, { fetch: deps.fetch });
+	if (sub === "regenerate") throw new UsageError("an API key is regenerated with `typetorch apikeys regenerate <id|name>`; the prod signing key is replaced with `typetorch keys rotate`");
 	if (sub !== "init" && sub !== "rotate" && sub !== "resign") throw new UsageError(`unknown keys subcommand "${sub ?? ""}" (init, init --fallback, rotate, resign; API keys: create, list, edit, revoke)`);
 	for (const flag of Object.keys(apiKeysFlags)) if (args.flags[flag] !== undefined) throw new UsageError(`--${flag} belongs to \`typetorch apikeys\``);
 	const proj = project(args);

@@ -1,6 +1,6 @@
 /**
- * `typetorch apikeys create | list | edit | revoke` (also `typetorch keys create | list | edit | revoke`): named API keys
- * on the TypeTorch backend, each in one or more roles (a role = a set of permissions: `typetorch roles`), next to the
+ * `typetorch apikeys create | list | edit | regenerate | revoke` (all but regenerate also as
+ * `typetorch keys create | list | edit | revoke`): named API keys on the TypeTorch backend, each in one or more roles (a role = a set of permissions: `typetorch roles`), next to the
  * prod signing keys that `keys init | rotate | resign` manage (commands/keys.ts). Every call goes to typetorch.json
  * backend.url with TYPETORCH_ADMIN_TOKEN (the routes need access:manage):
  *
@@ -11,13 +11,18 @@
  *   list     GET /v1/admin/keys [?all=1]: id, name, roles, expiry, last use, built-in / revoked (never a secret); the
  *            built-in env keys with the backend's plain-words line
  *   edit     PATCH /v1/admin/keys/{id} { roles }: a key's new roles (the key itself stays)
+ *   regenerate  POST /v1/admin/keys/{id}/regenerate { keepOldHours? }: a new key with the same name, roles and expiry,
+ *            printed once like create's; the old value stops at once or after --keep-old hours. A key known to be in use
+ *            (the CLI's own, the games' fleet key) needs --keep-old said. `keys regenerate` is refused, naming this one:
+ *            it would read like `keys rotate` (the signing keys).
  *   revoke   DELETE /v1/admin/keys/{id}; built-in ids (env:*, the env tokens) are refused here: rotate the env instead
  *
  * `keys create --name <name> --role game --expires 90d` (CLI 0.19) keeps working: --name next to the positional name,
  * --expires next to --expires-days, and the older role `game` is the fleet role.
  */
 import { flagBool, flagList, flagString, UsageError, type ParsedArgs } from "../args.ts";
-import { backendCredentialsWarned, createApiKey, LEGACY_ROLE, listApiKeys, revokeApiKey, updateApiKeyRoles, type ApiKeyInfo, type BackendRequestOptions } from "../backend.ts";
+import { backendCredentialsWarned, createApiKey, LEGACY_ROLE, listApiKeys, ownApiKeyId, regenerateApiKey, revokeApiKey, updateApiKeyRoles, type ApiKeyInfo, type BackendRequestOptions } from "../backend.ts";
+import { keyIdOf } from "../backendsetup.ts";
 import type { Project } from "../config.ts";
 import { ADMIN_TOKEN_VAR, BACKEND_KEY_VAR, registerSecret } from "../env.ts";
 import { ROLE_NAME, ROLES_PER_ENTRY } from "../roles.ts";
@@ -25,10 +30,13 @@ import { bold, dim, emitJson, info, isJson, table, yellow } from "../log.ts";
 import { project } from "./common.ts";
 
 export const API_KEY_SUBCOMMANDS = ["create", "list", "edit", "revoke"] as const;
-export type ApiKeySubcommand = (typeof API_KEY_SUBCOMMANDS)[number];
+/** Only under `typetorch apikeys` (`typetorch keys` also holds the signing keys, where `rotate` is something else). */
+export const API_KEYS_ONLY = ["regenerate"] as const;
+export type ApiKeySubcommand = (typeof API_KEY_SUBCOMMANDS)[number] | (typeof API_KEYS_ONLY)[number];
 export const API_KEY_NAME = /^[a-z0-9._-]{1,48}$/;
 export const API_KEY_ID = /^[0-9a-z]{10}$/;
 export const EXPIRES_MAX_DAYS = 3650;
+export const KEEP_OLD_MAX_HOURS = 168;
 
 export const apiKeysFlags = {
 	name: "string",
@@ -36,11 +44,13 @@ export const apiKeysFlags = {
 	"expires-days": "string",
 	expires: "string",
 	all: "boolean",
+	"keep-old": "string",
 } as const;
 
 export const API_KEYS_USAGE = `typetorch apikeys create <name> --role <role>[,<role>...] [--expires-days <1-3650>]
 typetorch apikeys list [--all]
 typetorch apikeys edit <id> --role <role>[,<role>...]
+typetorch apikeys regenerate <id|name> [--keep-old <hours>]
 typetorch apikeys revoke <id>
   (also: typetorch keys create | list | edit | revoke)
 
@@ -61,6 +71,10 @@ typetorch apikeys revoke <id>
            its environment (${ADMIN_TOKEN_VAR}: the first-start / recovery admin key; an older server's
            ${BACKEND_KEY_VAR} and TYPETORCH_LOOKUP_TOKEN) are listed too; an older backend shows them as built-in env:* keys
   edit     sets a key's roles (replaces them; the key string stays the same). Not for built-in env:* keys
+  regenerate  a new key with the same name, roles and expiry (lost it, or it leaked): printed ONCE like create's, with a
+           new id. The old value stops at once, or --keep-old <hours> later (0-${KEEP_OLD_MAX_HOURS}) so whatever uses it can switch.
+           The key in your own ${ADMIN_TOKEN_VAR} needs --keep-old 1 or more: put the new one there yourself.
+           The game servers' fleet key: use \`typetorch backend setup --new-key\`, which also gives it to the servers
   revoke   ends a key at once (it answers 401 from then on). An older backend's built-in env:* keys can't be revoked:
            change the variable on the server instead. The game servers' fleet key: \`typetorch backend setup --new-key\``;
 
@@ -120,6 +134,35 @@ export function parseKeyName(value: string | undefined): string {
 	return value;
 }
 
+/** `--keep-old N`: whole hours, 0-168. */
+export function parseKeepOld(value: string | undefined): number | undefined {
+	if (value === undefined) return undefined;
+	const hours = /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN;
+	if (!Number.isSafeInteger(hours) || hours > KEEP_OLD_MAX_HOURS) throw new UsageError(`--keep-old must be a whole number of hours, 0-${KEEP_OLD_MAX_HOURS}, got "${value}"`);
+	return hours;
+}
+
+/** regenerate's target as typed: an id or a name, never a whole key (scrubbed and refused) or a built-in env:* id. */
+export function parseKeyTarget(value: string | undefined): string {
+	if (!value) throw new UsageError("typetorch apikeys regenerate <id|name> (from `typetorch apikeys list`)");
+	if (value.startsWith("ttk_")) {
+		registerSecret(value);
+		throw new UsageError("that is a whole key, not its id or name: pass its id (`typetorch apikeys list`), and treat the key you pasted as exposed");
+	}
+	if (value.startsWith("env:")) throw new UsageError(`${value} is a built-in key (an env token on an older backend): update the backend, or change the variable in its environment and restart it`);
+	return value;
+}
+
+/** The one key an id or name means: an id first, else the name among keys that aren't revoked or already regenerated. */
+export function findKey(keys: ApiKeyInfo[], target: string): ApiKeyInfo {
+	const byId = keys.find((k) => k.id === target);
+	if (byId) return byId;
+	const named = keys.filter((k) => k.name === target && k.revokedAt === null && k.replacedBy === undefined && !k.builtIn);
+	if (named.length > 1) throw new Error(`${named.length} keys are named "${target}" (${named.map((k) => k.id).join(", ")}): pass the id`);
+	if (!named[0]) throw new Error(`no active API key with the id or name "${target}" (typetorch apikeys list)`);
+	return named[0];
+}
+
 /** A revoke / edit target: a key id, never a whole key (that one is scrubbed and refused) or a built-in env:* id. */
 export function parseKeyId(value: string | undefined, sub: "revoke" | "edit" = "revoke"): string {
 	if (value === undefined) throw new UsageError(`typetorch apikeys ${sub} <id> (the id from \`typetorch apikeys list\`)`);
@@ -157,8 +200,11 @@ export function when(value: string | number | null, fallback: string): string {
 	return Number.isNaN(date.getTime()) ? String(value) : date.toISOString().slice(0, 16).replace("T", " ");
 }
 
-export function keyState(key: Pick<ApiKeyInfo, "builtIn" | "revokedAt">): string {
-	return key.builtIn ? "built-in" : key.revokedAt !== null ? `revoked ${when(key.revokedAt, "")}` : "active";
+export function keyState(key: Pick<ApiKeyInfo, "builtIn" | "revokedAt"> & Partial<Pick<ApiKeyInfo, "replacedBy" | "expiresAt">>): string {
+	if (key.builtIn) return "built-in";
+	const by = key.replacedBy !== undefined ? `, replaced by ${key.replacedBy}` : "";
+	if (key.revokedAt !== null) return `revoked ${when(key.revokedAt, "")}${by}`;
+	return key.replacedBy !== undefined ? `replaced by ${key.replacedBy}, stops ${when(key.expiresAt ?? null, "?")}` : "active";
 }
 
 export interface ApiKeysDeps {
@@ -169,12 +215,12 @@ export async function apiKeysCommand(sub: ApiKeySubcommand, args: ParsedArgs, de
 	const extra = args.positionals.slice(2);
 	if (sub === "list" && args.positionals.length > 1) throw new UsageError(`unexpected argument "${args.positionals[1]}"`);
 	if (extra.length) throw new UsageError(`unexpected argument "${extra[0]}"`);
-	const belongs: Record<string, string> = { name: "create", "expires-days": "create", expires: "create", all: "list", role: "create` / `apikeys edit" };
+	const belongs: Record<string, string> = { name: "create", "expires-days": "create", expires: "create", all: "list", "keep-old": "regenerate", role: "create` / `apikeys edit" };
 	const misplaced = (flags: string[]) => {
 		for (const flag of flags) if (args.flags[flag] !== undefined) throw new UsageError(`--${flag} belongs to \`typetorch apikeys ${belongs[flag]}\``);
 	};
 	if (sub === "create") {
-		misplaced(["all"]);
+		misplaced(["all", "keep-old"]);
 		const name = nameForCreate(args);
 		if (!flagList(args, "role").length) throw new UsageError("--role is required: fleet, viewer, analyst, support, lookup, admin, or a custom role (typetorch roles list)");
 		const roles = parseRoles(flagList(args, "role"), { legacyGame: true });
@@ -186,11 +232,11 @@ export async function apiKeysCommand(sub: ApiKeySubcommand, args: ParsedArgs, de
 		info("");
 		info(`  ${created.key}`);
 		info("");
-		info(yellow("Store it now: it is not shown again (the backend keeps only its hash). Lost it? Revoke it and create another."));
+		info(yellow(`Store it now: it is not shown again (the backend keeps only its hash). Lost it? typetorch apikeys regenerate ${created.id}`));
 		return;
 	}
 	if (sub === "list") {
-		misplaced(["name", "role", "expires-days", "expires"]);
+		misplaced(["name", "role", "expires-days", "expires", "keep-old"]);
 		const proj = project(args);
 		const keys = await listApiKeys(backendOptions(proj, deps.fetch), flagBool(args, "all"));
 		if (isJson()) return emitJson({ keys });
@@ -205,7 +251,7 @@ export async function apiKeysCommand(sub: ApiKeySubcommand, args: ParsedArgs, de
 		return;
 	}
 	if (sub === "edit") {
-		misplaced(["name", "expires-days", "expires", "all"]);
+		misplaced(["name", "expires-days", "expires", "all", "keep-old"]);
 		const id = parseKeyId(args.positionals[1], "edit");
 		if (!flagList(args, "role").length) throw new UsageError("typetorch apikeys edit <id> --role <role>[,<role>...] (the key's new roles; they replace the old ones)");
 		const roles = parseRoles(flagList(args, "role"));
@@ -215,7 +261,13 @@ export async function apiKeysCommand(sub: ApiKeySubcommand, args: ParsedArgs, de
 		info(bold(`API key ${changed.id} now has the roles ${changed.roles.join(", ") || roles.join(", ")}${changed.permissions.length ? ` (${changed.permissions.join(", ")})` : ""}`));
 		return;
 	}
-	misplaced(["name", "role", "expires-days", "expires", "all"]);
+	if (sub === "regenerate") {
+		misplaced(["name", "role", "expires-days", "expires", "all"]);
+		const target = parseKeyTarget(args.positionals[1]);
+		const keepOld = parseKeepOld(flagString(args, "keep-old"));
+		return regenerate(backendOptions(project(args), deps.fetch), target, keepOld);
+	}
+	misplaced(["name", "role", "expires-days", "expires", "all", "keep-old"]);
 	const id = parseKeyId(args.positionals[1], "revoke");
 	const proj = project(args);
 	const revoked = await revokeApiKey(backendOptions(proj, deps.fetch), id);
@@ -223,9 +275,40 @@ export async function apiKeysCommand(sub: ApiKeySubcommand, args: ParsedArgs, de
 	info(bold(`API key ${revoked.id} revoked${revoked.revokedAt !== null ? ` at ${when(revoked.revokedAt, "")}` : ""}: it answers 401 from now on`));
 }
 
-/** `typetorch apikeys <sub>`: the standalone command (the same as `typetorch keys <sub>` for these). */
+async function regenerate(options: BackendRequestOptions, target: string, keepOld: number | undefined) {
+	const key = findKey(await listApiKeys(options), target);
+	const own = (await ownApiKeyId(options)) ?? keyIdOf(options.adminToken);
+	const fleet = backendCredentialsWarned().key;
+	const isOwn = key.id === own;
+	// The key the game servers hold: the one in .env, one backend setup made, or the server's own from its environment.
+	const isFleet = (fleet !== undefined && keyIdOf(fleet.value) === key.id) || key.origin?.startsWith("env:fleet") === true || (/^fleet\.u\d+\./.test(key.name) && key.roles.includes("fleet"));
+	const label = `${key.id} "${key.name}"`;
+	if (isOwn && !keepOld) {
+		throw new UsageError(`${label} is the key this CLI calls the backend with (${ADMIN_TOKEN_VAR}): add --keep-old <1-${KEEP_OLD_MAX_HOURS}> hours, so it keeps working while you put the new one in its place`);
+	}
+	if (isFleet && keepOld === undefined) {
+		throw new UsageError(`${label} looks like the fleet key your game servers send data with, and they can't be given the new one here: use \`typetorch backend setup --new-key\`, which makes a key and hands it to them. To regenerate this one anyway, add --keep-old <0-${KEEP_OLD_MAX_HOURS}> hours (0: the old value stops now, and servers using it stop reporting)`);
+	}
+	const made = await regenerateApiKey(options, key.id, keepOld);
+	const stops = when(made.replaced.stopsAt, "now");
+	const next: string[] = [];
+	if (isOwn) next.push(`This is the key the CLI itself uses: put the new one in ${ADMIN_TOKEN_VAR} (your .env, and anywhere else it is set) before ${stops} UTC`);
+	if (isFleet || made.roles.includes("fleet")) next.push(`Game servers using the old key stop reporting at ${stops} UTC unless they get another: \`typetorch backend setup --new-key\` makes one and hands it to them (then revoke ${made.id}, which nothing uses)`);
+	if (made.note) next.push(made.note);
+	if (isJson()) return emitJson({ ...made, next });
+	info(bold(`API key ${made.replaced.id} regenerated: ${made.id} "${made.name}", roles ${made.roles.join(", ") || "?"}${made.permissions.length ? ` (${made.permissions.join(", ")})` : ""}, expires ${when(made.expiresAt, "never")}`));
+	info("");
+	info(`  ${made.key}`);
+	info("");
+	info(yellow("Store it now: it is not shown again (the backend keeps only its hash)."));
+	info(keepOld ? `The old key ${made.replaced.id} keeps working until ${stops} UTC (sooner: typetorch apikeys revoke ${made.replaced.id})` : `The old key ${made.replaced.id} no longer works`);
+	for (const line of next) info(yellow(line));
+}
+
+/** `typetorch apikeys <sub>`: the standalone command (the same as `typetorch keys <sub>`, but for regenerate). */
 export async function apiKeysEntry(args: ParsedArgs, deps: ApiKeysDeps = {}) {
 	const sub = args.positionals[0];
-	if (!(API_KEY_SUBCOMMANDS as readonly string[]).includes(sub ?? "")) throw new UsageError(`unknown apikeys subcommand "${sub ?? ""}" (${API_KEY_SUBCOMMANDS.join(", ")})`);
+	const known: readonly string[] = [...API_KEY_SUBCOMMANDS, ...API_KEYS_ONLY];
+	if (!known.includes(sub ?? "")) throw new UsageError(`unknown apikeys subcommand "${sub ?? ""}" (${known.join(", ")})`);
 	return apiKeysCommand(sub as ApiKeySubcommand, args, deps);
 }
