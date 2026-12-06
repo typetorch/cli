@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { approveProposal, finishRelease, propose, releaseMode, resolveProposer, type ReleaseRequest } from "../src/commands/approve";
+import { approvalChannel, approveProposal, finishRelease, propose, releaseMode, resolveProposer, type ReleaseRequest } from "../src/commands/approve";
 import { withLocal } from "../src/commands/common";
 import { approvalRequired, validateConfig, type Project } from "../src/config";
 import { readLocalLog } from "../src/deployments";
@@ -161,5 +161,15 @@ describe("finishRelease", () => {
 		expect(out.kind).toBe("published");
 		expect(JSON.parse(published[0]).sig).toBeUndefined();
 		expect(readLocalLog(dir(proj))[0]).toMatchObject({ proposedBy: "agent" });
+	});
+});
+
+describe("approvalChannel (audit C3)", () => {
+	test("a branch moved to prod after the proposal is approved, waited on and rolled back as prod; never the other way", () => {
+		const config = (channels: Record<string, "prod" | "dev">) => ({ config: { channels, defaultBranch: "main" } }) as never;
+		expect(approvalChannel(config({ staging: "prod" }), { branch: "staging", branchChannel: "dev" })).toBe("prod");
+		expect(approvalChannel(config({ staging: "dev" }), { branch: "staging", branchChannel: "prod" })).toBe("prod");
+		expect(approvalChannel(config({}), { branch: "staging", branchChannel: "dev" })).toBe("dev");
+		expect(approvalChannel(config({}), { branch: "main", branchChannel: "dev" })).toBe("prod");
 	});
 });
