@@ -274,12 +274,14 @@ export async function approveProposal(
 				...(p.changes ? { changes: p.changes } : {}),
 				proposalId: p.id,
 				proposedBy: p.proposedBy,
+				...(p.data ?? {}),
 				...(test ? { test } : {}),
 			},
 			rollout,
 			expected,
 			oneWay: p.oneWay,
 			forceData: p.forceData,
+			baselineFloor: p.baselineFloor,
 		});
 	} catch (error) {
 		appendProposalEvent(dir, { event: "failed", id: p.id, by: approver, error: (error as Error).message.slice(0, 300) });
@@ -309,6 +311,10 @@ export interface ReleaseRequest {
 	oneWay?: { why: string; dataVersion?: number };
 	/** --force-data (rollback / promote below the data floor). */
 	forceData?: boolean;
+	/** A baseline data floor for a branch without one (floor.ts). */
+	baselineFloor?: { dataVersion: number };
+	/** The build's DataVersion / HealthRollback, recorded on the deployment line. */
+	data?: { dataVersion?: number; healthRollback?: boolean };
 }
 
 /** Writes a proposal for a request (nothing is published). */
@@ -329,6 +335,8 @@ export function propose(proj: Project, request: ReleaseRequest, proposer: Propos
 		...(request.expected !== undefined ? { expected: request.expected } : {}),
 		...(request.oneWay ? { oneWay: request.oneWay } : {}),
 		...(request.forceData ? { forceData: true } : {}),
+		...(request.baselineFloor ? { baselineFloor: request.baselineFloor } : {}),
+		...(request.data ? { data: request.data } : {}),
 		universeId: proj.config.universeId,
 		project: proj.config.project,
 	});
@@ -400,7 +408,8 @@ export async function finishRelease(input: {
 		expected: request.expected,
 		oneWay: request.oneWay,
 		forceData: request.forceData,
-		extra: { ...(request.changes ? { changes: request.changes } : {}), proposedBy: input.proposer.name, ...(request.test ? { test: request.test } : {}), ...(request.oneWay ? { oneWay: request.oneWay } : {}), ...input.extra },
+		baselineFloor: request.baselineFloor,
+		extra: { ...(request.changes ? { changes: request.changes } : {}), proposedBy: input.proposer.name, ...(request.test ? { test: request.test } : {}), ...(request.oneWay ? { oneWay: request.oneWay } : {}), ...(request.data ?? {}), ...input.extra },
 	});
 	return { kind: "published", result };
 }

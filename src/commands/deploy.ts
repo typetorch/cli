@@ -41,7 +41,7 @@ import {
 } from "./common.ts";
 import { makeEntry, messageFor, MissingScopesError, scopeRefusal } from "./release.ts";
 import { oneWayPlan, readFloors, type FloorsRead, type OneWayPlan } from "../floor.ts";
-import { describeHead, expectedHead, type ExpectedHead } from "../livehead.ts";
+import { describeHead, expectedHead, liveHistory, type ExpectedHead } from "../livehead.ts";
 import { applyStaleVerdict, gitAncestry, staleVerdict } from "../staleguard.ts";
 import { autoRefreshBackup } from "./backup.ts";
 import { defaultBranchHead, defaultBranchWarning, deployDefaultHint, readPlaceGame, SERVER_SLOT } from "../livecheck.ts";
@@ -223,16 +223,27 @@ export async function deployCommand(args: ParsedArgs) {
 	const floorsRead: Promise<FloorsRead | undefined> =
 		deployer && typeof deployer.request === "function" && (oneWayFlag || proj.config.dataVersion !== undefined) ? readFloors(deployer, proj.config.universeId) : Promise.resolve(undefined);
 	const plans = new Map<string, Promise<OneWayPlan>>();
-	const planFor = (branch: string) => {
-		if (!plans.has(branch)) {
+	const planFor = (branch: string, dataVersion = proj.config.dataVersion) => {
+		const key = `${branch}@${dataVersion ?? ""}`;
+		if (!plans.has(key)) {
 			plans.set(
-				branch,
-				floorsRead.then((read) =>
-					oneWayPlan({ flag: oneWayFlag, why: note, dataVersion: proj.config.dataVersion, read, branch, prod: branchChannel(proj.config, branch) === "prod", forceData }),
-				),
+				key,
+				floorsRead.then((read) => oneWayPlan({ flag: oneWayFlag, why: note, dataVersion, read, branch, prod: branchChannel(proj.config, branch) === "prod", forceData })),
 			);
 		}
-		return plans.get(branch)!;
+		return plans.get(key)!;
+	};
+	// The live history (livehead.ts): the build notes' previous head and the backup refresh's build are what the branch
+	// runs per the DataStore, else this machine's log (with a warning).
+	const liveRead = liveHistory(proj, deployer);
+	let liveWarned = false;
+	const liveHeads = async () => {
+		const read = await liveRead;
+		if (!read.live && !liveWarned) {
+			liveWarned = true;
+			warn(`the live history couldn't be read (${read.error ?? "unknown"}): the build notes and the backup use this machine's log`);
+		}
+		return read.history.heads;
 	};
 
 	let meta: PayloadMeta;
@@ -246,7 +257,7 @@ export async function deployCommand(args: ParsedArgs) {
 		by = gitInfo(proj.root).userName;
 		info(`using ${describeBuild(meta)}`);
 	} else {
-		const notes = async (branch: string) => ({ message: note, previous: withLocal(proj).heads.get(branch) });
+		const notes = async (branch: string) => ({ message: note, previous: (await liveHeads()).get(branch) });
 		const oneWay = async (branch: string) => (await planFor(branch)).oneWay !== undefined;
 		const built = await watch.stage("build", () => buildPayload(proj, { branch: branchFlag, channel: channelOverride, clean: true, notes, oneWay, minify: !flagBool(args, "no-minify") }));
 		meta = built.meta;
@@ -260,7 +271,7 @@ export async function deployCommand(args: ParsedArgs) {
 	// The health window this build carries (typetorch.json "health"; kernel 0.3.7+ reads it on each server).
 	if (meta.health) info(dim(`  health      ${describeHealth(meta.health)}`));
 	const branch = branchFlag ?? meta.branch;
-	const decision = await planFor(branch);
+	const decision = await planFor(branch, builtBefore ? meta.dataVersion : proj.config.dataVersion);
 	for (const line of decision.notes) warn(line);
 	if (decision.oneWay) {
 		if (meta.health?.rollback !== false) {
@@ -426,7 +437,7 @@ export async function deployCommand(args: ParsedArgs) {
 	if (!test) delete watch.timings.test;
 
 	// The build this deploy replaces: once proven healthy it becomes the place's backup (commands/backup.ts).
-	const previousHead = history.heads.get(branch);
+	const previousHead = (await liveHeads()).get(branch);
 	const outcome = await finishRelease({
 		proj,
 		mode: decided.mode,
@@ -445,6 +456,8 @@ export async function deployCommand(args: ParsedArgs) {
 			...(rollout !== undefined ? { rollout } : {}),
 			...(live !== undefined ? { expected: live } : {}),
 			...(decision.oneWay ? { oneWay: decision.oneWay } : {}),
+			...(decision.baseline ? { baselineFloor: decision.baseline } : {}),
+			data: { ...(meta.dataVersion !== undefined ? { dataVersion: meta.dataVersion } : {}), ...(meta.health ? { healthRollback: meta.health.rollback } : {}) },
 		},
 		oc: deployer!,
 		history,

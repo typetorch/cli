@@ -11,6 +11,11 @@
  *     the floor's seq, or an upload made before it; unknown counts as older) unless `--force-data` (never the automatic
  *     rollback). On a prod-channel branch an unreadable floor counts as a refusal too.
  *
+ *   - A branch with no floor yet and a typetorch.json "dataVersion": its first deploy writes a BASELINE floor (`baseline:
+ *     true`) that only records the data version. It blocks nothing and the deploy stays two-way (HealthRollback and the
+ *     automatic rollback on); a later raise above it is one-way. `promote` and `deploy --reupload` take the build's own
+ *     dataVersion (the payload's DataVersion attribute, or what uploads.jsonl / deployments.jsonl recorded).
+ *
  * A GUARD AGAINST OPERATOR MISTAKES ONLY. The kernel never reads the floor: its own fallbacks (the BootstrapHeads build,
  * the baked backup build, a server's last-known-good build, `/tt rollback` from the head's `prev` list) can still run
  * older code. The game's own record versioning (refuse to load a record newer than the code) is the real protection.
@@ -20,6 +25,8 @@ import { warn } from "./log.ts";
 import type { OpenCloud } from "./opencloud.ts";
 import { SEQ_DATASTORE } from "./seqstore.ts";
 import { updateEntry, type KeyWrite } from "./durablehead.ts";
+import { readKeptPayload } from "./payloads.ts";
+import { readRbxm } from "./rbxm.ts";
 
 export const FLOORS_KEY = "floors";
 
@@ -34,6 +41,8 @@ export interface DataFloor {
 	at: string;
 	by: string;
 	why: string;
+	/** Only records the branch's data version (the first deploy with one): blocks nothing. */
+	baseline?: true;
 }
 
 export class DataFloorError extends Error {
@@ -86,12 +95,12 @@ export async function readFloors(oc: Requester, universeId: number): Promise<Flo
 	}
 }
 
-/** Raises `branch`'s floor to `floor` (never lowers it). Never throws. */
+/** Raises `branch`'s floor to `floor` (never lowers it; a baseline only where the branch has none). Never throws. */
 export async function writeFloor(oc: Requester, universeId: number, branch: string, floor: DataFloor): Promise<KeyWrite> {
 	return updateEntry(oc, universeId, FLOORS_KEY, (value) => {
 		const floors = typeof value === "object" && value !== null && !Array.isArray(value) ? { ...(value as Record<string, unknown>) } : {};
 		const current = floors[branch];
-		if (isFloor(current) && current.seq >= floor.seq) return undefined;
+		if (isFloor(current) && (current.seq >= floor.seq || floor.baseline)) return undefined;
 		floors[branch] = floor;
 		return floors;
 	});
@@ -113,7 +122,7 @@ export async function restoreFloor(oc: Requester, universeId: number, branch: st
 }
 
 export function describeFloor(floor: DataFloor): string {
-	return `#${floor.seq} ${floor.artifactId}${floor.dataVersion !== undefined ? ` (dataVersion ${floor.dataVersion})` : ""}: "${floor.why}"`;
+	return `#${floor.seq} ${floor.artifactId}${floor.dataVersion !== undefined ? ` (dataVersion ${floor.dataVersion})` : ""}${floor.baseline ? " baseline" : ""}: "${floor.why}"`;
 }
 
 /**
@@ -129,7 +138,7 @@ export function floorProblem(input: {
 	uploads?: readonly { assetId: number; at?: string }[];
 }): string | undefined {
 	const { floor, target } = input;
-	if (!floor || target.assetId === floor.assetId) return undefined;
+	if (!floor || floor.baseline || target.assetId === floor.assetId) return undefined;
 	const seqs = input.rows.filter((row) => row.assetId === target.assetId).map((row) => row.seq);
 	const first = seqs.length ? Math.min(...seqs) : undefined;
 	if (first !== undefined && first >= floor.seq) return undefined;
@@ -169,13 +178,15 @@ export function checkFloor(input: {
 export interface OneWayPlan {
 	/** Set: this deploy is one-way (writes the floor first). */
 	oneWay?: { why: string; dataVersion?: number };
+	/** Set: the branch has no floor yet; the deploy writes a baseline floor at this dataVersion (still two-way). */
+	baseline?: { dataVersion: number };
 	/** Lines to warn with. */
 	notes: string[];
 }
 
 /**
- * Whether a deploy is one-way: `--one-way`, or typetorch.json "dataVersion" above the branch floor's (a floor
- * without one, or no floor, counts as 0). A dataVersion BELOW the floor's is code older than the data: refused
+ * Whether a deploy is one-way: `--one-way`, or the build's dataVersion above the branch floor's (a floor without
+ * one counts as 0). No floor at all: not one-way; the deploy writes a baseline floor at its dataVersion. A dataVersion BELOW the floor's is code older than the data: refused
  * without --force-data. Floors unreadable with a dataVersion set: on a prod-channel branch the deploy counts as
  * one-way (its floor write then fails closed if the DataStore really is out); on dev, a warning.
  */
@@ -200,13 +211,53 @@ export function oneWayPlan(input: {
 		return { notes: [problem] };
 	}
 	const floor = input.read.floors[branch];
-	const current = floor?.dataVersion ?? 0;
+	if (!floor) return { ...flagged, ...(input.flag ? {} : { baseline: { dataVersion } }), notes };
+	const current = floor.dataVersion ?? 0;
 	if (dataVersion < current) {
-		const problem = `typetorch.json dataVersion ${dataVersion} is below ${branch}'s data floor ${describeFloor(floor!)}: this code is older than the data the live build migrated`;
+		const problem = `the build's dataVersion ${dataVersion} is below ${branch}'s data floor ${describeFloor(floor)}: this code is older than the data the live build migrated`;
 		if (!input.forceData) throw new DataFloorError(`refusing to deploy: ${problem}. Pass --force-data only if this build handles the current data`);
 		notes.push(`${problem} (--force-data)`);
 		return { ...flagged, notes };
 	}
 	if (dataVersion > current) return { oneWay: { why: `dataVersion ${current} -> ${dataVersion}${input.why ? `: ${input.why}` : ""}`, ...versioned }, notes };
 	return { ...flagged, notes };
+}
+
+/** A build's data facts: the payload's DataVersion / HealthRollback attributes, else what the logs recorded. */
+export interface BuildDataFacts {
+	dataVersion?: number;
+	/** false: stamped HealthRollback = false (no server rolls it back by itself). Undefined: unknown. */
+	healthRollback?: boolean;
+}
+
+export const DATA_VERSION_ATTRIBUTE = "DataVersion";
+
+/**
+ * `promote` / `deploy --reupload` of a one-way build: the payload's HealthRollback is fixed at build time (the kernel
+ * reads only the payload's attribute), so a build stamped with it on can't become one-way without a rebuild.
+ */
+export function checkOneWayBuild(plan: OneWayPlan, facts: BuildDataFacts, what: string, artifactId: string): void {
+	if (!plan.oneWay || facts.healthRollback === false) return;
+	throw new DataFloorError(
+		`refusing the ${what}: it would be one-way (${plan.oneWay.why}), but ${artifactId} was built with HealthRollback ${facts.healthRollback === undefined ? "unknown (no kept payload or record)" : "on"}, and an uploaded build can't change it: servers could roll it back to older code on their own. Rebuild it as one-way (typetorch upload --one-way --branch <b>, or typetorch deploy --one-way)`,
+	);
+}
+
+/** A build's facts: from its kept payload (<state dir>/payloads) when this machine has it, else `recorded`. */
+export function buildDataFacts(stateDir: string, artifactId: string, recorded: BuildDataFacts = {}): BuildDataFacts {
+	const known: BuildDataFacts = { ...(recorded.dataVersion !== undefined ? { dataVersion: recorded.dataVersion } : {}), ...(recorded.healthRollback !== undefined ? { healthRollback: recorded.healthRollback } : {}) };
+	try {
+		const bytes = readKeptPayload(stateDir, artifactId);
+		const root = bytes ? readRbxm(bytes)[0] : undefined;
+		if (root?.attributes) {
+			const version = root.attributes[DATA_VERSION_ATTRIBUTE];
+			const rollback = root.attributes.HealthRollback;
+			return {
+				...known,
+				...(typeof version === "number" ? { dataVersion: version } : {}),
+				...(typeof rollback === "boolean" ? { healthRollback: rollback } : {}),
+			};
+		}
+	} catch {}
+	return known;
 }

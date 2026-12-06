@@ -77,6 +77,10 @@ export interface Proposal {
 	oneWay?: { why: string; dataVersion?: number };
 	/** --force-data was passed when proposing (a rollback / promote below the data floor). */
 	forceData?: boolean;
+	/** A baseline data floor for a branch without one (floor.ts). */
+	baselineFloor?: { dataVersion: number };
+	/** The build's DataVersion / HealthRollback (floor.ts). */
+	data?: { dataVersion?: number; healthRollback?: boolean };
 	universeId?: number;
 	project?: string;
 }

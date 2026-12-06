@@ -83,6 +83,11 @@ export interface ReleaseInput {
 	expected?: ExpectedHead | null;
 	/** A one-way deploy (floor.ts): the data floor is written before anything goes live. */
 	oneWay?: { why: string; dataVersion?: number };
+	/**
+	 * The branch has no data floor yet: once this release is live, a baseline floor at this dataVersion (floor.ts). It
+	 * blocks nothing; the release stays two-way. A failed write is a warning.
+	 */
+	baselineFloor?: { dataVersion: number };
 	/** --force-data: a rollback / promote below the data floor. */
 	forceData?: boolean;
 	/** The automatic rollback: allowed without a durable head (the deploy it undoes already was). */
@@ -300,6 +305,22 @@ export async function release(input: ReleaseInput): Promise<ReleaseResult> {
 			info(`  publish     ${formatSeconds(watch.timings.publish)}  ${DEPLOY_TOPIC} ${describeMessage(message)}`);
 			logged = { ...localEntry, timings: watch.total() };
 			appendLocalLog(history.stateDir, logged);
+		}
+		if (input.baselineFloor && live && canRead) {
+			const baseline: DataFloor = {
+				seq: entry.seq,
+				assetId: entry.assetId,
+				artifactId: entry.artifactId,
+				commit: entry.commit,
+				dataVersion: input.baselineFloor.dataVersion,
+				at: new Date().toISOString(),
+				by: input.by,
+				why: `baseline: dataVersion ${input.baselineFloor.dataVersion}`,
+				baseline: true,
+			};
+			const wrote = await writeFloor(oc, proj.config.universeId, input.branch, baseline);
+			if (wrote.outcome === "written") info(dim(`  floor       DataStore floors.${input.branch} = ${describeFloor(baseline)} (blocks nothing; a later dataVersion raise is one-way)`));
+			else if (wrote.error) warn(`the baseline data floor (dataVersion ${input.baselineFloor.dataVersion}) couldn't be written (${wrote.error}); the next deploy writes it`);
 		}
 		return { entry: logged, message, registry, durable };
 		} catch (error) {
