@@ -52,7 +52,7 @@ typetorch settings push                            (defaultBranch, channels and 
 
 /** CLI 0.9: what `settings set analytics` and `fleet setup` say (one release; then they are unknown). */
 export const MOVED_TO_BACKEND_SETUP = (what: string) =>
-	`\`typetorch ${what}\` moved to \`typetorch backend setup [--url <https url>]\` in CLI 0.9: it writes the record's backend section (one URL and the backend's game key, TYPETORCH_API_KEY, from the game repo's .env) and, for kernels before 0.4, the fleet and analytics sections from it`;
+	`\`typetorch ${what}\` moved to \`typetorch backend setup [--url <https url>]\` in CLI 0.9: it writes the record's backend section (one URL and the backend's fleet API key, TYPETORCH_API_KEY, from the game repo's .env) and, for kernels before 0.4, the fleet and analytics sections from it`;
 
 /** Loads both keys, or explains that the settings need them. */
 export function settingsSigner(proj: Project, args: ParsedArgs): DualSigner {

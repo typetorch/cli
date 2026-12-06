@@ -141,7 +141,7 @@ export function parseKeyId(value: string | undefined, sub: "revoke" | "edit" = "
 /** Kept for callers of the CLI 0.19 name. */
 export const parseRevokeId = (value: string | undefined): string => parseKeyId(value, "revoke");
 
-/** The backend address and the admin token, for every access:manage call (apikeys, roles, users). */
+/** The backend address and the admin API key, for every access:manage call (apikeys, roles, users). */
 export function backendOptions(proj: Project, fetcher?: typeof fetch, what = "API keys"): BackendRequestOptions {
 	const url = proj.config.backend?.url;
 	if (!url) throw new Error(`typetorch.json has no backend.url: ${what} live on the TypeTorch backend (typetorch backend setup)`);

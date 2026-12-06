@@ -6,8 +6,8 @@
  *   typetorch report <seq|artifact|latest> [--branch <b>] [--json]
  *   typetorch alerts [--follow] [--level info|warning|critical] [--since <minutes>] [--json]
  *
- * Configured by typetorch.json `backend.url`, the admin token in TYPETORCH_ADMIN_TOKEN (reads) and the write-only game
- * key in TYPETORCH_API_KEY (alerts the CLI posts: the backend refuses the admin token on game routes), from the
+ * Configured by typetorch.json `backend.url`, the admin API key in TYPETORCH_ADMIN_TOKEN (reads) and the write-only game
+ * key in TYPETORCH_API_KEY (alerts the CLI posts: the backend refuses the admin API key on game routes), from the
  * environment or the game repo's .env (backend.ts). Without them the commands say so in one line and `--wait` is
  * skipped with a note. `typetorch fleet setup` moved to `typetorch backend setup` (CLI 0.9; a stub says so).
  *
@@ -75,7 +75,7 @@ export function fleetFor(proj: Project, deps: FleetDeps = {}): FleetSetup {
 	if (deps.fleet) return { client: deps.fleet, url: url ?? "(test)", ingest: true };
 	if (!url) return { missing: `the backend isn't configured: set typetorch.json "backend": { "url": ... } (typetorch backend setup --url <url>)` };
 	const creds = backendCredentialsWarned();
-	if (!creds.admin) return { missing: `the backend's admin token isn't set: put ${ADMIN_TOKEN_VAR} in the game repo's .env (or the environment)` };
+	if (!creds.admin) return { missing: `the backend's admin API key isn't set: put ${ADMIN_TOKEN_VAR} in the game repo's .env (or the environment)` };
 	return { client: httpFleetClient({ url, adminToken: creds.admin.value, apiKey: creds.key?.value }), url, ingest: Boolean(creds.key) };
 }
 

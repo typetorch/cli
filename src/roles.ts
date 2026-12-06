@@ -46,7 +46,7 @@ export interface PermissionInfo {
 export interface UserInfo {
 	userId: number;
 	roles: string[];
-	/** explorer (added in the explorer or with `typetorch users add`), cli (the owner sync after a settings write), migrated. */
+	/** explorer (added in the explorer or with `typetorch users add`), cli (an older CLI's owner sync), migrated. */
 	source: string;
 	note: string;
 	addedAt: string | null;

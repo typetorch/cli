@@ -28,9 +28,9 @@ typetorch users remove <UserId|username>
   roles (typetorch roles list). Through typetorch.json backend.url with ${ADMIN_TOKEN_VAR} (access:manage).
   A username is looked up on the backend (GET /v1/identity?name=), which only knows players who have joined the game:
   pass the UserId for anyone else.
-  list     every user: UserId, roles, source, note. Source "explorer" = added here or in the explorer; "cli" = an owner
-           of the signed settings record (typetorch.json members), given the admin role when the CLI wrote the settings;
-           "migrated" = carried over once from the backend's older access lists
+  list     every user: UserId, roles, source, note. Source "explorer" = added here, in the explorer or by
+           \`typetorch backend setup\` (typetorch.json's owners, once, with the admin role); "cli" = given the admin role
+           by an older CLI's owner sync; "migrated" = carried over once from the backend's older access lists
   add      a user with the roles (e.g. viewer, analyst, admin); you can only give permissions you hold
   edit     their roles (replaced; at least one: to take all access away, remove them) and / or note
   remove   takes them out: their explorer sessions and app logins end at once`;
@@ -64,7 +64,7 @@ export async function usersCommand(args: ParsedArgs, deps: AccessDeps = {}) {
 		const users = await listUsers(backendOptions(project(args), deps.fetch, "users"));
 		if (isJson()) return emitJson({ users });
 		if (users.length === 0) {
-			info("no users yet (typetorch users add <UserId> --role viewer; the signed record's owners get the admin role on the next settings write)");
+			info("no users yet (typetorch users add <UserId> --role viewer; typetorch backend setup adds typetorch.json's owners with the admin role)");
 			return;
 		}
 		info(table(["UserId", "roles", "source", "note"], users.map((u) => [String(u.userId), u.roles.join(",") || "-", u.source, u.note || "-"])));

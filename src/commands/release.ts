@@ -57,7 +57,7 @@ export interface ReleaseInput {
 	sharedSeq?: SharedSeq;
 	/** Extra fields for the local log line. */
 	extra?: Partial<LocalDeployment>;
-	/** Where the chart mark goes (tests); default: the project's backend with the game key, if configured. null: none. */
+	/** Where the chart mark goes (tests); default: the project's backend with the fleet API key, if configured. null: none. */
 	marks?: MarkPoster | null;
 }
 

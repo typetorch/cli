@@ -136,7 +136,7 @@ export interface BackendRequestOptions {
 	signal?: AbortSignal;
 }
 
-/** One admin call (the admin token as a bearer, no redirects, the timeout). 401/403 and 3xx throw; other statuses return. */
+/** One admin call (the admin API key as a bearer, no redirects, the timeout). 401/403 and 3xx throw; other statuses return. */
 export async function adminRequest(options: BackendRequestOptions, method: "GET" | "PUT" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown, maxText = 4000): Promise<{ status: number; json?: Record<string, unknown>; text: string }> {
 	const base = options.url.replace(/\/+$/, "");
 	const host = new URL(base).host;
@@ -146,7 +146,7 @@ export async function adminRequest(options: BackendRequestOptions, method: "GET"
 			method,
 			headers: { accept: "application/json", authorization: `Bearer ${options.adminToken}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
 			...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-			// A redirect would carry the admin token to wherever it points.
+			// A redirect would carry the admin API key to wherever it points.
 			redirect: "manual",
 			signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs ?? 10_000)]) : AbortSignal.timeout(options.timeoutMs ?? 10_000),
 		});
@@ -168,7 +168,7 @@ export async function adminRequest(options: BackendRequestOptions, method: "GET"
 		const need = needed !== undefined ? ` (needs ${safeText(needed).slice(0, 40)}: ${ADMIN_TOKEN_VAR} isn't the admin key, or its roles don't give that)` : "";
 		throw new BackendError(`the backend refused this (403): ${safeText(json.error).slice(0, 300)}${need}`, 403, json);
 	}
-	if (response.status === 401 || response.status === 403) throw new BackendError(`the backend refused the admin token (${response.status}): ${ADMIN_TOKEN_VAR} must be the backend's admin token`, response.status, json);
+	if (response.status === 401 || response.status === 403) throw new BackendError(`the backend refused the admin API key (${response.status}): ${ADMIN_TOKEN_VAR} must be the backend's admin API key`, response.status, json);
 	return { status: response.status, json, text };
 }
 

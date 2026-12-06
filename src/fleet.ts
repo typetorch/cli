@@ -6,9 +6,9 @@
  *   GET  /v1/fleet/servers?branch=<b>                 { servers: [...] }   latest heartbeat per live server
  *   GET  /v1/fleet/reports?seq=<n>|artifact=<id>|latest[&branch=<b>]  { reports: [...] }
  *   GET  /v1/fleet/alerts?since=<unix ms>&level=<l>   { alerts: [...] }
- *   POST /v1/fleet/alert                              { level, code, message, branch?, seq?, artifact? } (the game key)
+ *   POST /v1/fleet/alert                              { level, code, message, branch?, seq?, artifact? } (the fleet API key)
  *   GET  /v1/fleet/stream                             (SSE; not used: the CLI polls)
- * Reads send the admin token (`TYPETORCH_ADMIN_TOKEN`, Authorization: Bearer), posts the write-only game key
+ * Reads send the admin API key (`TYPETORCH_ADMIN_TOKEN`, Authorization: Bearer), posts the write-only fleet API key
  * (`TYPETORCH_API_KEY`). Both come from the environment or the game repo's .env (backend.ts) and are never printed. The
  * URL is typetorch.json `backend.url`.
  *
@@ -65,7 +65,7 @@ export interface FleetClient {
 	servers(query?: { branch?: string }): Promise<ServerRow[]>;
 	reports(query: { seq?: number; artifact?: string; latest?: boolean; branch?: string }): Promise<ReportRow[]>;
 	alerts(query?: { since?: number; level?: string }): Promise<AlertRow[]>;
-	/** With the game key (TYPETORCH_API_KEY); false when there is none (nothing sent). */
+	/** With the fleet API key (TYPETORCH_API_KEY); false when there is none (nothing sent). */
 	postAlert(alert: NewAlert): Promise<boolean>;
 }
 
@@ -110,8 +110,8 @@ export function alertBody(alert: NewAlert): Record<string, unknown> {
 }
 
 /**
- * One configured fleet API over fetch (tests pass `fetch`): reads with the admin token, alerts with the game key (the
- * backend refuses the admin token on its game routes).
+ * One configured fleet API over fetch (tests pass `fetch`): reads with the admin API key, alerts with the fleet API key (the
+ * backend refuses the admin API key on its game routes).
  */
 export function httpFleetClient(options: { url: string; adminToken?: string; apiKey?: string; fetch?: typeof fetch; timeoutMs?: number }): FleetClient {
 	const base = options.url.replace(/\/+$/, "");
@@ -131,7 +131,7 @@ export function httpFleetClient(options: { url: string; adminToken?: string; api
 			}
 			const text = await response.text();
 			if (response.status === 401 || response.status === 403) {
-				throw new FleetError(`the backend refused the ${method === "GET" ? "admin token" : "game key"} (${response.status}): check ${method === "GET" ? ADMIN_TOKEN_VAR : BACKEND_KEY_VAR} in the game repo's .env`, response.status);
+				throw new FleetError(`the backend refused the ${method === "GET" ? "admin API key" : "fleet API key"} (${response.status}): check ${method === "GET" ? ADMIN_TOKEN_VAR : BACKEND_KEY_VAR} in the game repo's .env`, response.status);
 			}
 			if (!response.ok) {
 				// A known cause gets its fix; anything else shows the response, shortened (HTML pages reduced to their title).

@@ -9,16 +9,16 @@ export const LOCAL_BACKEND_HINT =
 	"a local test backend: start it again on the dev PC (in the backend repo: bun run local -- --game <game repo>; a new tunnel URL, it runs typetorch backend setup for you)";
 
 /**
- * How to get the right key for the backend. It has two secrets: the API key (TYPETORCH_API_KEY; write-only: what game
- * servers hold in the settings record) and the admin token (TYPETORCH_ADMIN_TOKEN; reads: it stays on the dev's PC).
- * Both sit in the game repo's .env with the same names as on the backend.
+ * How to get the right key for the backend. The CLI holds two of its API keys: the fleet API key (TYPETORCH_API_KEY,
+ * role fleet, write-only: what game servers hold in the settings record) and the admin API key (TYPETORCH_ADMIN_TOKEN,
+ * role admin: it stays on the dev's PC). `backend setup` creates the fleet key with the admin key and saves it.
  */
 export function GAME_KEY_HINT(target: "backend" | "fleet" | "analytics"): string {
 	const where =
 		target === "backend"
 			? "TYPETORCH_API_KEY in the game repo's .env"
-			: `the record's ${target === "fleet" ? "fleet token" : 'analytics "token"'} (run typetorch backend setup: it writes the backend's key there)`;
-	return `${where} must be the backend's API key (its TYPETORCH_API_KEY); the admin token is the read token and never goes to game servers`;
+			: `the record's ${target === "fleet" ? "fleet section" : 'analytics "token"'} (run typetorch backend setup: it writes the fleet API key there)`;
+	return `${where} must be a fleet API key of this backend (role fleet; typetorch backend setup creates one when TYPETORCH_API_KEY is unset); the admin API key never goes to game servers`;
 }
 
 /**

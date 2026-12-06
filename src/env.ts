@@ -86,7 +86,7 @@ export const REMOVED_VARS: Readonly<Record<string, string>> = {
 
 /**
  * Moving analytics and history (plans/35, CLI 0.19). Secrets: the Basin stream send token (`backend setup --analytics
- * basin`, `backend migrate --to-basin`), Basin's R2 SQL token and the OLD server's admin token (`backend migrate
+ * basin`, `backend migrate --to-basin`), Basin's R2 SQL token and the OLD server's admin API key (`backend migrate
  * --from-basin` / `--from`). Not secrets: the Cloudflare account, the R2 bucket and the Iceberg namespace.
  */
 export const BASIN_SEND_TOKEN_VAR = "BASIN_SEND_TOKEN";
@@ -351,7 +351,7 @@ export class Settings {
 		const renamed = removed
 			? `. ${removed.name} is set, but it is no longer read: rename it to ${removed.use}`
 			: this.get(BACKEND_KEY_VAR)
-			? `. ${BACKEND_KEY_VAR} is set, but since CLI 0.9 it is the TypeTorch backend's game key, never a Roblox key: if it holds your Open Cloud key, rename it to OPENCLOUD_API_KEY`
+			? `. ${BACKEND_KEY_VAR} is set, but since CLI 0.9 it is the TypeTorch backend's fleet API key, never a Roblox key: if it holds your Open Cloud key, rename it to OPENCLOUD_API_KEY`
 			: "";
 		throw new Error(`no Open Cloud API key for ${job}: set ${JOB_KEY_VARS[job]} (scopes ${JOB_SCOPES[job]}) or ${API_KEY_VARS.join(" / ")} in ${this.describeSources()}${renamed}`);
 	}

@@ -13,7 +13,7 @@
  * The sink: `--analytics basin --events <url> --recordings <url>` writes a Basin sink (the key check then accepts a
  * fleet-only backend), `--analytics duckdb` moves analytics back to the backend, and without `--analytics` the record's
  * sink is kept (CLI 0.18 replaced a Basin sink). `--ingest <url>` / `--ingest none` sets / removes `backend.ingest`
- * (separate ingest servers, plans/35 C; checked: /healthz and the game key there); without it, it is kept.
+ * (separate ingest servers, plans/35 C; checked: /healthz and the fleet API key there); without it, it is kept.
  * `backend migrate` (commands/migrate-backend.ts) moves history between servers and Basin.
  * with both prod keys, pings servers, adds typetorch.json's owners as backend users once and sets typetorch.json
  * `backend.url` (dropping CLI 0.8's `fleet`). The fleet API key: TYPETORCH_API_KEY, else the record's while it works,

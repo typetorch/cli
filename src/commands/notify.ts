@@ -3,7 +3,7 @@
  * hear from it (intents, framework); the backend decides WHEN and WHAT and sends; this command is the owner's side:
  *
  *   push          typetorch.json `notifications` (validated here with the contract's rules, config.ts) to the backend,
- *                 PUT /v1/notify/config with the admin token; the backend validates again (authoritative) and audits
+ *                 PUT /v1/notify/config with the admin API key; the backend validates again (authoritative) and audits
  *   templates     the kinds' template texts for the manual Creator Dashboard step (no API creates templates);
  *                 `templates set <kind> <message_id>` writes the id into typetorch.json
  *   status        GET /v1/notify/status (+ GET /v1/notify/config compared with typetorch.json); halted kinds stand out

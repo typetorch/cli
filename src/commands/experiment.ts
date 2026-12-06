@@ -242,7 +242,7 @@ async function experimentList(args: ParsedArgs, deps: Deps) {
 	const body = read.body ?? {};
 	const overrides = experimentsOf(body);
 
-	// The variants the game actually uses, from the backend's experiment rows (admin token), when it can answer.
+	// The variants the game actually uses, from the backend's experiment rows (admin API key), when it can answer.
 	let seen: Map<string, SeenVariant[]> | undefined;
 	let seenNote: string | undefined;
 	const url = proj.config.backend?.url ?? body.backend?.url;

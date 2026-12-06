@@ -203,7 +203,7 @@ describe("backend setup: the analytics sink (plans/35 B)", () => {
 			return signSettings(signer, value.seq + 1, "2026-11-15T00:00:00.000Z", body);
 		});
 		const raced = await setup(["--record-share", "0.5"], { proj, cloud, signer, fetch: net.fetch });
-		expect(raced.error?.message).toContain("analytics sink or ingest address changed while the checks ran");
+		expect(raced.error?.message).toContain("analytics sink, ingest address or fleet key changed while the checks ran");
 		expect(bodyOf(cloud).analytics?.backend).toBe("basin");
 		// An ingest address that appears meanwhile isn't written unchecked either.
 		const proj2 = project();
@@ -336,7 +336,7 @@ describe("backend migrate (plans/35 A/B)", () => {
 		const proj = project({ backend: { url: NEW } }, { ...KEYS, TYPETORCH_OLD_ADMIN_TOKEN: OLD });
 		const refused = await migrate(proj, ["--from", OLD_URL], { fetch: net.fetch, oc: fakeDataStoreCloud().oc });
 		expect(refused.error?.message).toContain("the old server's checks failed, nothing was started");
-		expect(refused.error?.message).toContain("TYPETORCH_OLD_ADMIN_TOKEN is the backend's GAME key");
+		expect(refused.error?.message).toContain("TYPETORCH_OLD_ADMIN_TOKEN is the backend's fleet API key");
 		expect(net.posts).toEqual([]);
 		const forced = await migrate(proj, ["--from", OLD_URL, "--force"], { fetch: net.fetch, oc: fakeDataStoreCloud().oc });
 		expect(forced.error).toBeUndefined();
@@ -580,7 +580,7 @@ describe("backend migrate status: the view", () => {
 		expect(retried.out).toContain("migration running");
 		const badToken = project({ backend: { url: NEW } }, { ...KEYS, TYPETORCH_ADMIN_TOKEN: "wrong-admin-token-0123456789abcdef" });
 		const refused = await migrate(badToken, ["status", "--watch"], { fetch: flaky.fetch, sleep: async () => {}, signal: new AbortController().signal });
-		expect(refused.error?.message).toContain("refused the admin token");
+		expect(refused.error?.message).toContain("refused the admin API key");
 		expect((await migrate(proj, ["status", "--watch", "--json"], { fetch: net.fetch })).error).toBeDefined();
 	});
 });

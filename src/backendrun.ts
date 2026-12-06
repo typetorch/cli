@@ -225,7 +225,7 @@ export async function runLocalBackend(o: RunOptions, deps: RunDeps): Promise<voi
 			try {
 				await deps.setup(url);
 				status({ state: "pointed", url });
-				deps.log(`ready: game servers use ${url}; the explorer is http://localhost:${o.port} (sign in with the admin token)`);
+				deps.log(`ready: game servers use ${url}; the explorer is http://localhost:${o.port} (sign in with the admin API key)`);
 			} catch (error) {
 				const reason = (error as Error).message;
 				status({ state: "refused", url, error: reason.split("\n")[0] });

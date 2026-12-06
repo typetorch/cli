@@ -25,7 +25,7 @@
  *   place publish POST an EMPTY body                         400 = scope ok (body rejected), 403 = info (only the splice
  *                                                             engine, `kernel restore <file>` and --replace-place publish
  *                                                             files)
- *   fleet API     GET /v1/fleet/servers with the admin token   ok, or a warning (servers, report, alerts, --wait)
+ *   fleet API     GET /v1/fleet/servers with the admin API key   ok, or a warning (servers, report, alerts, --wait)
  *   luau exec     GET a task that doesn't exist               404 = :read ok, 401/403 = missing (test --cloud; :write
  *                                                             is checked by the first task); probed with the assets key
  *                                                             and again with the place key ("scope luau (place)": kernel
@@ -513,7 +513,7 @@ export async function doctorCommand(args: ParsedArgs, deps: DoctorDeps = {}) {
 				: {
 						name: `key ${job}`,
 						status: job === "place" ? "warn" : "fail",
-						detail: `none: set ${JOB_KEY_VARS[job]} (${JOB_SCOPES[job]}) or the shared ${API_KEY_VARS[0]} in ${config.dotEnv}${config.get(BACKEND_KEY_VAR) && !config.apiKey() ? ` (${BACKEND_KEY_VAR} is the backend's game key since CLI 0.9, not a Roblox key: rename it if it holds your Open Cloud key)` : ""}`,
+						detail: `none: set ${JOB_KEY_VARS[job]} (${JOB_SCOPES[job]}) or the shared ${API_KEY_VARS[0]} in ${config.dotEnv}${config.get(BACKEND_KEY_VAR) && !config.apiKey() ? ` (${BACKEND_KEY_VAR} is the backend's fleet API key since CLI 0.9, not a Roblox key: rename it if it holds your Open Cloud key)` : ""}`,
 					},
 		);
 	}

@@ -67,10 +67,10 @@ export interface BackendAnalytics {
 	extended?: ExtendedDials;
 }
 
-/** The backend section (CLI 0.9): one URL and the game key for heartbeats, reports, alerts, events and errors. */
+/** The backend section (CLI 0.9): one URL and the fleet API key for heartbeats, reports, alerts, events and errors. */
 export interface BackendSection {
 	url: string;
-	/** The backend's write-only game key (TYPETORCH_API_KEY). Never the admin token. */
+	/** The backend's write-only fleet API key (TYPETORCH_API_KEY). Never the admin API key. */
 	key: string;
 	analytics?: BackendAnalytics;
 	/**
