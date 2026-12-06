@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { LuauCloud, LuauDeps } from "../../../src/kernel-luau";
-import { captureJson, setOutputMode } from "../../../src/log";
+import { captureJson, isJson, isVerbose, setOutputMode } from "../../../src/log";
 import type { PlaceVersion } from "../../../src/opencloud";
 
 export const dir = mkdtempSync(join(tmpdir(), "tt-kluau-"));
@@ -188,15 +188,21 @@ export function makeDeps(oc: LuauCloud, patch: Partial<LuauDeps> = {}): LuauDeps
 
 /** Runs fn in --json mode; returns its value or error and the one JSON document it emitted. */
 export async function quiet<T>(fn: () => Promise<T>): Promise<{ value?: T; json: any; error?: Error }> {
+	// The output mode is process-wide: restored after, or later test files (init-backend's bless test) ran in --json.
+	const before = { json: isJson(), verbose: isVerbose() };
 	setOutputMode({ json: true, verbose: false });
 	let value: T | undefined;
 	let error: Error | undefined;
-	const json = await captureJson(async () => {
-		try {
-			value = await fn();
-		} catch (e) {
-			error = e as Error;
-		}
-	});
-	return { value, json, error };
+	try {
+		const json = await captureJson(async () => {
+			try {
+				value = await fn();
+			} catch (e) {
+				error = e as Error;
+			}
+		});
+		return { value, json, error };
+	} finally {
+		setOutputMode(before);
+	}
 }

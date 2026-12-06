@@ -129,6 +129,10 @@ describe("serve --claude", () => {
 		const res = await remote("/tt/claude/prompt", { method: "POST", body: JSON.stringify({ user: 7, prompt: "add a lamp" }) }, token);
 		expect(res.status).toBe(200);
 		expect(fake.state.prompts.at(-1)).toEqual({ user: 8, body: { prompt: "add a lamp", mode: "code" } });
+		// Apply / Deploy reach the dev-server with the prompt's own id (not remote/<device>/<id>, audit C2).
+		const { id } = (await res.json()) as { id: string };
+		const deployed = await remote("/tt/claude/deploy", { method: "POST", body: JSON.stringify({ id, decision: "deploy" }) }, token);
+		expect(deployed.status).toBe(200);
 		expect(((await (await remote("/tt/claude", {}, token)).json()) as { available: boolean }).available).toBe(true);
 		// paired before the Claude tab existed (no user id): asked to pair again
 		const old = await call<{ code: string }>(controlPort, "POST", "/tt/remote/code");

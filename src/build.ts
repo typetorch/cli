@@ -598,7 +598,7 @@ export async function buildPayload(project: Project, options: BuildOptions = {})
 	};
 	// The production stages (pack.ts): rojo packs a transformed copy, so the id and the signature cover the final bytes.
 	let packed: PackResult | undefined;
-	if (options.minify !== false && (project.config as { minify?: boolean }).minify !== false) {
+	if (options.minify !== false && project.config.minify !== false) {
 		const version = darkluaVersion();
 		if (!version) {
 			warn(`darklua not found: this payload isn't minified. Add it with \`rokit add seaofvoices/darklua\`, or set "minify": false in typetorch.json to silence this`);

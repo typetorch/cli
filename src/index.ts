@@ -373,7 +373,9 @@ typetorch pin --unpin --branch <b> (--servers <jobId,...> | --all) [<artifact>] 
 		summary: "prod signing keys (init, rotate, resign) and the backend's API keys with roles (create, list, revoke)",
 		usage: `typetorch keys init [--key-file <path>]
 typetorch keys init --fallback [--force] [--yes] [--fallback-key-file <path>]
-typetorch keys rotate [--yes] [--key-file <path>] [--fallback-key-file <path>]
+typetorch keys rotate [--yes] [--propagation-wait <seconds>] [--key-file <path>] [--fallback-key-file <path>]
+typetorch keys rotate --finish [--yes]
+typetorch keys rotate --revoke-now [--yes]
 typetorch keys resign [--key-file <path>] [--fallback-key-file <path>]
 
   Prod-channel deploys are signed with two Ed25519 keys (plans/03): sig (MAIN key) and sigF (FALLBACK key). Seeds
@@ -388,11 +390,19 @@ typetorch keys resign [--key-file <path>] [--fallback-key-file <path>]
                    bakes KeyAssetId and FallbackPublicKey into the place.
     --force        replace the fallback pair (a leaked one): the old public key is added to the key asset's
                    RevokedKeys first, then a new pair is made; then \`typetorch kernel deploy\`
-  rotate           a new main pair (a lost or leaked main key): the key asset gets a new version trusting only the new
-                   key and revoking the old one, the key file is replaced, TypeTorch/rekey tells servers to re-read
-                   the key asset, then every prod-channel branch's live head is re-signed (keys resign). No restart.
-  resign           republish each prod-channel branch's live head as a fresh signed message: same artifact and asset,
-                   a new seq, r = "resign" (servers update the head, no swap). Follows the approval policy.
+  rotate           a new main pair, phase 1 of 2: the key asset trusts the old AND the new key (nothing revoked),
+                   the key file is replaced, TypeTorch/rekey tells servers to re-read it, and after
+                   --propagation-wait seconds (default 60) every prod-channel branch's LIVE head and the settings
+                   record are re-signed with the new key. Heads your keys didn't sign (forged, game-written) are
+                   skipped with a warning. No restart.
+    --finish       phase 2: re-signs whatever isn't yet, checks the live heads and settings, then the key asset
+                   trusts only the new key and revokes the old one. Resumable; refuses while anything live is still
+                   signed with the old key (both keys stay trusted meanwhile).
+    --revoke-now   one step for a LEAKED main key: revoke first, then re-sign (servers refuse the old-signed heads
+                   and settings until the re-signs land)
+  resign           republish each prod-channel branch's LIVE head (DataStore heads) as a fresh signed message: same
+                   artifact and asset, a new seq, r = "resign" (servers update the head, no swap); heads already
+                   signed with the current key are left alone; the settings record too. Follows the approval policy.
   --yes            skip the y/N (rotate, init --fallback --force)
   \`typetorch doctor\` checks both key files against typetorch.json, the key asset and the place.
 
