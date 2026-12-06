@@ -31,6 +31,8 @@ export const promoteFlags = {
 	"proposed-by": "string",
 	/** Go below a one-way deploy's data floor anyway (floor.ts). */
 	"force-data": "boolean",
+	/** The build migrates player data: the data floor is written first (it must be built with HealthRollback off). */
+	"one-way": "boolean",
 	rollout: "string",
 	...GATE_FLAGS,
 	...WAIT_FLAGS,

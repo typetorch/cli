@@ -101,6 +101,8 @@ export interface ReleaseResult {
 	registry: NonNullable<LocalDeployment["registry"]>;
 	/** The head written into the game's DataStore (kernel 0.3.5 boots and follows it with no server running). */
 	durable?: DurableHeadResult;
+	/** The live head this release replaced (its compare-and-set); null: none; undefined: it couldn't be read. */
+	replaced?: ExpectedHead | null;
 }
 
 /** The deployment entry for `branch`, with seq and "from" taken from what is known (registry value + local log). */
@@ -200,7 +202,7 @@ export async function release(input: ReleaseInput): Promise<ReleaseResult> {
 			// An unreadable floor refuses on prod, except for the automatic rollback (to the build the failed deploy
 			// replaced, live a minute ago): there it warns, like the missing durable head.
 			prod: input.branchChannel === "prod" && !input.allowNotDurable,
-			target: input.artifact,
+			target: { ...input.artifact, ...(input.oneWay?.dataVersion !== undefined ? { dataVersion: input.oneWay.dataVersion } : {}) },
 			rows: history.rows,
 			uploads: history.uploads,
 			forceData: input.forceData ?? false,
@@ -322,7 +324,7 @@ export async function release(input: ReleaseInput): Promise<ReleaseResult> {
 			if (wrote.outcome === "written") info(dim(`  floor       DataStore floors.${input.branch} = ${describeFloor(baseline)} (blocks nothing; a later dataVersion raise is one-way)`));
 			else if (wrote.error) warn(`the baseline data floor (dataVersion ${input.baselineFloor.dataVersion}) couldn't be written (${wrote.error}); the next deploy writes it`);
 		}
-		return { entry: logged, message, registry, durable };
+		return { entry: logged, message, registry, durable, ...(input.expected !== undefined ? { replaced: input.expected } : {}) };
 		} catch (error) {
 			// Not live (the head moved, no scopes, the only message failed): the floor goes back to what it was.
 			if (floorWritten && !live) {

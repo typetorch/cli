@@ -133,17 +133,29 @@ export function describeFloor(floor: DataFloor): string {
 export function floorProblem(input: {
 	floor: DataFloor | undefined;
 	branch: string;
-	target: { assetId: number; artifactId: string };
+	target: { assetId: number; artifactId: string; dataVersion?: number };
 	rows: readonly { seq: number; assetId: number }[];
-	uploads?: readonly { assetId: number; at?: string }[];
+	uploads?: readonly { assetId: number; at?: string; reuploadOf?: number }[];
 }): string | undefined {
 	const { floor, target } = input;
-	if (!floor || floor.baseline || target.assetId === floor.assetId) return undefined;
-	const seqs = input.rows.filter((row) => row.assetId === target.assetId).map((row) => row.seq);
+	if (!floor || floor.baseline) return undefined;
+	// `deploy --reupload`: the same bytes under another asset id are as old as the first upload of them.
+	const ids = new Set([target.assetId]);
+	let original = target.assetId;
+	for (;;) {
+		const before = input.uploads?.find((upload) => upload.assetId === original)?.reuploadOf;
+		if (before === undefined || ids.has(before)) break;
+		original = before;
+		ids.add(before);
+	}
+	if (ids.has(floor.assetId)) return undefined;
+	// A build known to be made for newer data than the floor's is not older code (it is about to raise the floor).
+	if (target.dataVersion !== undefined && floor.dataVersion !== undefined && target.dataVersion > floor.dataVersion) return undefined;
+	const seqs = input.rows.filter((row) => ids.has(row.assetId)).map((row) => row.seq);
 	const first = seqs.length ? Math.min(...seqs) : undefined;
 	if (first !== undefined && first >= floor.seq) return undefined;
 	if (first === undefined) {
-		const uploaded = input.uploads?.find((upload) => upload.assetId === target.assetId)?.at;
+		const uploaded = input.uploads?.find((upload) => upload.assetId === original)?.at;
 		if (uploaded && Date.parse(uploaded) >= Date.parse(floor.at)) return undefined;
 	}
 	const when = first !== undefined ? `first deployed as #${first}` : "never deployed after it (unknown counts as older)";
@@ -155,9 +167,9 @@ export function checkFloor(input: {
 	read: FloorsRead | undefined;
 	branch: string;
 	prod: boolean;
-	target: { assetId: number; artifactId: string };
+	target: { assetId: number; artifactId: string; dataVersion?: number };
 	rows: readonly { seq: number; assetId: number }[];
-	uploads?: readonly { assetId: number; at?: string }[];
+	uploads?: readonly { assetId: number; at?: string; reuploadOf?: number }[];
 	forceData: boolean;
 	what: string;
 }): void {
@@ -186,8 +198,8 @@ export interface OneWayPlan {
 
 /**
  * Whether a deploy is one-way: `--one-way`, or the build's dataVersion above the branch floor's (a floor without
- * one counts as 0). No floor at all: not one-way; the deploy writes a baseline floor at its dataVersion. A dataVersion BELOW the floor's is code older than the data: refused
- * without --force-data. Floors unreadable with a dataVersion set: on a prod-channel branch the deploy counts as
+ * one counts as 0). No floor at all: not one-way; the deploy writes a baseline floor at its dataVersion. A dataVersion
+ * BELOW the floor's is code older than the data: refused without --force-data. Floors unreadable with a dataVersion set: on a prod-channel branch the deploy counts as
  * one-way (its floor write then fails closed if the DataStore really is out); on dev, a warning.
  */
 export function oneWayPlan(input: {
@@ -205,6 +217,8 @@ export function oneWayPlan(input: {
 	const flagged = input.flag ? { oneWay: { why: input.why || "deploy --one-way", ...versioned } } : {};
 	if (dataVersion === undefined) return { ...flagged, notes };
 	if (!input.read?.readable) {
+		// An outage and --force-data: the caller takes responsibility, so a hotfix isn't held up by the floor write.
+		if (input.forceData && !input.flag) return { notes: [`the data floor couldn't be read (${input.read?.error ?? "no Open Cloud deploy key"}); dataVersion ${dataVersion} isn't checked (--force-data)`] };
 		const problem = `the data floor couldn't be read (${input.read?.error ?? "no Open Cloud deploy key"}), so dataVersion ${dataVersion} can't be compared with ${branch}'s`;
 		if (input.flag) return { ...flagged, notes };
 		if (input.prod) return { oneWay: { why: `dataVersion ${dataVersion} (floor unreadable)${input.why ? `: ${input.why}` : ""}`, ...versioned }, notes: [`${problem}; counted as a one-way deploy`] };
@@ -236,10 +250,11 @@ export const DATA_VERSION_ATTRIBUTE = "DataVersion";
  * `promote` / `deploy --reupload` of a one-way build: the payload's HealthRollback is fixed at build time (the kernel
  * reads only the payload's attribute), so a build stamped with it on can't become one-way without a rebuild.
  */
-export function checkOneWayBuild(plan: OneWayPlan, facts: BuildDataFacts, what: string, artifactId: string): void {
+export function checkOneWayBuild(plan: OneWayPlan, facts: BuildDataFacts, what: string, artifactId: string, forceData = false): void {
 	if (!plan.oneWay || facts.healthRollback === false) return;
+	if (forceData) return void warn(`${artifactId} goes out one-way, but servers may still roll it back by themselves (HealthRollback ${facts.healthRollback === undefined ? "unknown" : "on"}; --force-data)`);
 	throw new DataFloorError(
-		`refusing the ${what}: it would be one-way (${plan.oneWay.why}), but ${artifactId} was built with HealthRollback ${facts.healthRollback === undefined ? "unknown (no kept payload or record)" : "on"}, and an uploaded build can't change it: servers could roll it back to older code on their own. Rebuild it as one-way (typetorch upload --one-way --branch <b>, or typetorch deploy --one-way)`,
+		`refusing the ${what}: it would be one-way (${plan.oneWay.why}), but ${artifactId} was built with HealthRollback ${facts.healthRollback === undefined ? "unknown (no kept payload or record)" : "on"}, and an uploaded build can't change it: servers could roll it back to older code on their own. Rebuild it as one-way (typetorch upload --one-way --branch <b>, or typetorch deploy --one-way), or pass --force-data to send it as it is`,
 	);
 }
 
@@ -260,4 +275,24 @@ export function buildDataFacts(stateDir: string, artifactId: string, recorded: B
 		}
 	} catch {}
 	return known;
+}
+
+/** `buildDataFacts` with what this machine's logs recorded for the artifact. */
+export function dataFactsFor(history: { stateDir: string; local: readonly (BuildDataFacts & { artifactId: string })[]; uploads: readonly (BuildDataFacts & { artifactId: string })[] }, artifactId: string): BuildDataFacts {
+	const recorded: BuildDataFacts = {};
+	for (const row of [...history.uploads, ...history.local]) {
+		if (row.artifactId !== artifactId) continue;
+		if (row.dataVersion !== undefined) recorded.dataVersion = row.dataVersion;
+		if (row.healthRollback !== undefined) recorded.healthRollback = row.healthRollback;
+	}
+	return buildDataFacts(history.stateDir, artifactId, recorded);
+}
+
+/** The fields of a release that follow from a plan (ReleaseRequest). */
+export function planRequest(plan: OneWayPlan, facts: BuildDataFacts): { oneWay?: OneWayPlan["oneWay"]; baselineFloor?: OneWayPlan["baseline"]; data?: BuildDataFacts } {
+	return {
+		...(plan.oneWay ? { oneWay: plan.oneWay } : {}),
+		...(plan.baseline ? { baselineFloor: plan.baseline } : {}),
+		...(facts.dataVersion !== undefined || facts.healthRollback !== undefined ? { data: facts } : {}),
+	};
 }

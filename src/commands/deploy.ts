@@ -15,7 +15,7 @@ import { branchChannel, branchNameError, formatSources, type Channel } from "../
 import { DEPLOY_TOPIC } from "../opencloud.ts";
 import { keepPayload } from "../payloads.ts";
 import { assetNaming, fixCensoredName, uploadPayload } from "../upload.ts";
-import { finishRelease, modeFor, reportProposal, waitAfterRelease } from "./approve.ts";
+import { finishRelease, modeFor, replacedHead, reportProposal, waitAfterRelease } from "./approve.ts";
 import { gatePolicy, skipReason } from "../cloudtest.ts";
 import { describeProtocol } from "../protocol.ts";
 import { checkRollout, parseRollout } from "../rollout.ts";
@@ -40,7 +40,7 @@ import {
 	withLocal,
 } from "./common.ts";
 import { makeEntry, messageFor, MissingScopesError, scopeRefusal } from "./release.ts";
-import { oneWayPlan, readFloors, type FloorsRead, type OneWayPlan } from "../floor.ts";
+import { oneWayPlan, planRequest, readFloors, type FloorsRead, type OneWayPlan } from "../floor.ts";
 import { describeHead, expectedHead, liveHistory, type ExpectedHead } from "../livehead.ts";
 import { applyStaleVerdict, gitAncestry, staleVerdict } from "../staleguard.ts";
 import { autoRefreshBackup } from "./backup.ts";
@@ -221,7 +221,7 @@ export async function deployCommand(args: ParsedArgs) {
 	const sharedRead: Promise<SharedSeq | undefined> = deployer ? readSharedSeq(deployer, proj.config.universeId) : Promise.resolve(undefined);
 	// The data floors (floor.ts), only when this deploy can be one-way: --one-way or a typetorch.json dataVersion.
 	const floorsRead: Promise<FloorsRead | undefined> =
-		deployer && typeof deployer.request === "function" && (oneWayFlag || proj.config.dataVersion !== undefined) ? readFloors(deployer, proj.config.universeId) : Promise.resolve(undefined);
+		deployer && typeof deployer.request === "function" && (oneWayFlag || proj.config.dataVersion !== undefined || builtBefore?.meta.dataVersion !== undefined) ? readFloors(deployer, proj.config.universeId) : Promise.resolve(undefined);
 	const plans = new Map<string, Promise<OneWayPlan>>();
 	const planFor = (branch: string, dataVersion = proj.config.dataVersion) => {
 		const key = `${branch}@${dataVersion ?? ""}`;
@@ -410,6 +410,8 @@ export async function deployCommand(args: ParsedArgs) {
 				builtAt: meta.builtAt,
 				assetName: displayName,
 				...(meta.protocolHash ? { protocolHash: meta.protocolHash } : {}),
+				...(meta.dataVersion !== undefined ? { dataVersion: meta.dataVersion } : {}),
+				...(meta.health ? { healthRollback: meta.health.rollback } : {}),
 				universeId: proj.config.universeId,
 				project: proj.config.project,
 				by,
@@ -455,9 +457,8 @@ export async function deployCommand(args: ParsedArgs) {
 			...(test ? { test } : {}),
 			...(rollout !== undefined ? { rollout } : {}),
 			...(live !== undefined ? { expected: live } : {}),
-			...(decision.oneWay ? { oneWay: decision.oneWay } : {}),
-			...(decision.baseline ? { baselineFloor: decision.baseline } : {}),
-			data: { ...(meta.dataVersion !== undefined ? { dataVersion: meta.dataVersion } : {}), ...(meta.health ? { healthRollback: meta.health.rollback } : {}) },
+			...planRequest(decision, { ...(meta.dataVersion !== undefined ? { dataVersion: meta.dataVersion } : {}), ...(meta.health ? { healthRollback: meta.health.rollback } : {}) }),
+			...(forceData ? { forceData } : {}),
 		},
 		oc: deployer!,
 		history,
@@ -486,7 +487,7 @@ export async function deployCommand(args: ParsedArgs) {
 	}
 	const fleet = await waitAfterRelease(proj, result, { seconds: wait, oc: deployer, branchChannel: targetChannel, threshold: rollback.threshold, thresholdSource: rollback.source, keyPaths });
 	// Fresh backups: the replaced build becomes the place's backup when proven healthy (never fails the deploy).
-	const backup = fleet?.autoRollback?.rolledBack ? undefined : await autoRefreshBackup({ proj, action: "deploy", branch, branchChannel: targetChannel, previous: previousHead });
+	const backup = fleet?.autoRollback?.rolledBack ? undefined : await autoRefreshBackup({ proj, action: "deploy", branch, branchChannel: targetChannel, previous: replacedHead(result, previousHead) });
 	// A deploy to another branch while the default branch (what public servers run) has nothing (livecheck.ts).
 	const unreached = await defaultBranchNotice({ proj, branch, shared, local: history.heads, assets });
 	if (unreached) warn(unreached);

@@ -67,7 +67,7 @@ import { gatePolicy, skipReason, type TestSummary } from "../cloudtest.ts";
 import { checkRollout, parseRollout } from "../rollout.ts";
 import { readSharedSeq } from "../seqstore.ts";
 import { describeHead, historyForRelease, readLiveHead, type ExpectedHead } from "../livehead.ts";
-import { checkFloor, readFloors } from "../floor.ts";
+import { checkFloor, checkOneWayBuild, dataFactsFor, oneWayPlan, planRequest, readFloors, type OneWayPlan } from "../floor.ts";
 
 export const PROPOSED_BY_VAR = "TYPETORCH_PROPOSED_BY";
 
@@ -216,6 +216,19 @@ export async function approveProposal(
 			warn(`the live head couldn't be read (${now.error ?? "unknown"}); the publish is checked against the head read when this was proposed`);
 		}
 	}
+	// The floor as it is NOW: another proposal may have raised it since this one was written.
+	let oneWay = p.oneWay;
+	if ((p.kind === "deploy" || p.kind === "promote") && p.data?.dataVersion !== undefined && typeof deployer.request === "function") {
+		const floors = await readFloors(deployer, proj.config.universeId);
+		if (floors.readable) {
+			const plan = oneWayPlan({ flag: oneWay !== undefined, why: oneWay?.why, dataVersion: p.data.dataVersion, read: floors, branch: p.branch, prod: targetChannel === "prod", forceData: p.forceData ?? false });
+			if (plan.oneWay && !oneWay) {
+				checkOneWayBuild(plan, p.data, p.kind, p.artifact.artifactId, p.forceData);
+				warn(`ONE-WAY since it was proposed (${plan.oneWay.why}): approving writes ${p.branch}'s data floor first`);
+			}
+			oneWay ??= plan.oneWay;
+		}
+	}
 	const rollout = options.rollout ?? p.rollout;
 	checkRollout(p.branch, targetChannel, rollout);
 	// Prod-channel: both keys, loaded before the y/N so a missing or mismatched key fails before anyone says yes.
@@ -279,7 +292,7 @@ export async function approveProposal(
 			},
 			rollout,
 			expected,
-			oneWay: p.oneWay,
+			oneWay,
 			forceData: p.forceData,
 			baselineFloor: p.baselineFloor,
 		});
@@ -438,13 +451,28 @@ export async function releaseExisting(input: {
 }) {
 	const { proj, args, kind, branch, history } = input;
 	const forceData = flagBool(args, "force-data");
+	const facts = dataFactsFor(history, input.artifact.artifactId);
+	let plan: OneWayPlan = { notes: [] };
 	// The data floor (floor.ts), checked now so a refused target never becomes a proposal; release() checks it again.
 	if (typeof input.oc?.request === "function") {
+		const read = await readFloors(input.oc, proj.config.universeId);
+		const prod = input.branchChannel === "prod";
+		// A promote can be one-way, like a deploy: --one-way, or a build whose dataVersion is above the branch's floor.
+		if (kind === "promote") {
+			const oneWayFlag = flagBool(args, "one-way");
+			if (facts.dataVersion === undefined && proj.config.dataVersion !== undefined && !oneWayFlag) {
+				warn(`the dataVersion of ${input.artifact.artifactId} isn't known on this machine, so it isn't compared with ${branch}'s data floor; pass --one-way if it migrates player data`);
+			}
+			plan = oneWayPlan({ flag: oneWayFlag, why: flagString(args, "message"), dataVersion: facts.dataVersion, read, branch, prod, forceData });
+			for (const line of plan.notes) warn(line);
+			checkOneWayBuild(plan, facts, kind, input.artifact.artifactId, forceData);
+			if (plan.oneWay) info(yellow(`  one-way     ${plan.oneWay.why}: the data floor is written before it goes live`));
+		}
 		checkFloor({
-			read: await readFloors(input.oc, proj.config.universeId),
+			read,
 			branch,
-			prod: input.branchChannel === "prod",
-			target: input.artifact,
+			prod,
+			target: { ...input.artifact, ...(facts.dataVersion !== undefined ? { dataVersion: facts.dataVersion } : {}) },
 			rows: history.rows,
 			uploads: history.uploads,
 			forceData,
@@ -466,7 +494,7 @@ export async function releaseExisting(input: {
 		const data = messageFor(entry, undefined, { placeholders: input.branchChannel === "prod", rollout });
 		const signing = signingStatus(proj, input.branchChannel, keyPaths);
 		const test = gatePolicy({ kind, branchChannel: input.branchChannel, test: testFlag, skipTest });
-		const plan = {
+		const dry = {
 			dryRun: true,
 			branch,
 			from: head ?? null,
@@ -475,16 +503,17 @@ export async function releaseExisting(input: {
 			approval: { policy: proj.config.approval, ending },
 			test,
 			wait: wait ?? null,
-			autoRollback: wait !== undefined && kind !== "rollback" ? { failedPct: rollback.threshold ?? null, source: rollback.source } : null,
+			autoRollback: wait !== undefined && kind !== "rollback" && !plan.oneWay ? { failedPct: rollback.threshold ?? null, source: rollback.source } : null,
 			signing,
+			oneWay: plan.oneWay ?? null,
 			message: { topic: DEPLOY_TOPIC, data },
 		};
-		if (isJson()) return emitJson(plan);
+		if (isJson()) return emitJson(dry);
 		info(bold(`dry run: would ${kind === "rollback" ? "roll back" : "promote"} ${input.summary} as #${entry.seq}`));
 		info(`  approval  policy "${proj.config.approval}": ${ending}`);
 		info(`  test      ${describeTest(undefined, test)}`);
 		info(`  wait      ${wait !== undefined ? `up to ${wait} s for the servers' reports` : "no (--wait)"}`);
-		if (plan.autoRollback) info(`  rollback  ${describeRollbackSetting(rollback)}`);
+		if (dry.autoRollback) info(`  rollback  ${describeRollbackSetting(rollback)}`);
 		info(`  signing   ${describeSigning(signing)}`);
 		info(`  message   ${DEPLOY_TOPIC} ${JSON.stringify(data)}`);
 		return;
@@ -511,6 +540,7 @@ export async function releaseExisting(input: {
 			rollout,
 			...(input.expected !== undefined ? { expected: input.expected } : {}),
 			...(forceData ? { forceData } : {}),
+			...planRequest(plan, facts),
 		},
 		oc: input.oc,
 		history,
@@ -532,8 +562,13 @@ export async function releaseExisting(input: {
 	}
 	const fleet = await waitAfterRelease(proj, result, { seconds: wait, oc: input.oc, branchChannel: input.branchChannel, threshold: rollback.threshold, thresholdSource: rollback.source, keyPaths });
 	// Fresh backups (promotes; rollbacks never move the backup): the replaced build, once proven healthy.
-	const backup = fleet?.autoRollback?.rolledBack ? undefined : await autoRefreshBackup({ proj, action: kind, branch, branchChannel: input.branchChannel, previous: head });
+	const backup = fleet?.autoRollback?.rolledBack ? undefined : await autoRefreshBackup({ proj, action: kind, branch, branchChannel: input.branchChannel, previous: replacedHead(result, head) });
 	if (isJson()) return emitJson({ deployment: result.entry, message: result.message, registry: result.registry, timings, ...(fleet ? { fleet } : {}), ...(backup ? { backup } : {}) });
+}
+
+/** The build a release replaced, for the backup refresh: the live head when it was read, else `fallback` (already warned). */
+export function replacedHead<T>(result: Pick<ReleaseResult, "replaced">, fallback: T | undefined): ExpectedHead | T | undefined {
+	return result.replaced === undefined ? fallback : (result.replaced ?? undefined);
 }
 
 /** `--wait` after a published release: the servers' reports for its seq (see fleet.ts). */
@@ -665,7 +700,7 @@ export async function approveCommand(args: ParsedArgs) {
 	// Fresh backups: the replaced build becomes the place's backup when proven healthy (never fails the approval).
 	const backup = fleet?.autoRollback?.rolledBack
 		? undefined
-		: await autoRefreshBackup({ proj, action: state.proposal.kind, branch: state.proposal.branch, branchChannel: channel, previous: state.proposal.from, interactive: true });
+		: await autoRefreshBackup({ proj, action: state.proposal.kind, branch: state.proposal.branch, branchChannel: channel, previous: replacedHead(result, state.proposal.from), interactive: true });
 	if (isJson()) return emitJson({ proposal: state.proposal.id, deployment: result.entry, message: result.message, registry: result.registry, ...(fleet ? { fleet } : {}), ...(backup ? { backup } : {}) });
 }
 

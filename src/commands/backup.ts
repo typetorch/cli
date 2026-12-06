@@ -37,6 +37,7 @@ import { bold, dim, emitJson, info, isJson, Stopwatch, warn } from "../log.ts";
 import { branchChannel, type Channel } from "../naming.ts";
 import { BACKUP_FILE, BACKUP_SLOT, BackupError, backupHead, backupRbxm, findKeptPayload, type BackupInfo } from "../payloads.ts";
 import { openCloud, project, projectStateDir, readHistory } from "./common.ts";
+import { liveHistory } from "../livehead.ts";
 import { fleetFor } from "./fleet.ts";
 import { buildSlotsRbxm, IDENTITY_SLOT, KERNEL_LOG, luauDeps, taskTimeout } from "./kernel.ts";
 import { announce, markPosterFor, type MarkPoster } from "../marks.ts";
@@ -285,12 +286,15 @@ export async function backupCommand(args: ParsedArgs) {
 	if (sub !== "refresh") throw new UsageError(`unknown backup subcommand "${sub ?? ""}" (refresh)`);
 	const proj = project(args);
 	const watch = new Stopwatch();
-	const history = await watch.stage("read", () => readHistory(proj));
+	// What prod runs, from the DataStore (deploys made elsewhere too); this machine's log as the fallback.
+	const live = await watch.stage("read", () => liveHistory(proj, openCloud("deploy", true)));
+	if (!live.live) warn(`the live history couldn't be read (${live.error ?? "unknown"}); choosing from this machine's log only, which misses deploys made elsewhere`);
+	const history = live.history;
 	const wanted = flagString(args, "build");
 	let build: BuildRef;
 	if (wanted) {
 		const row = matchDeployment(history.rows.filter((r) => branchChannel(proj.config, r.branch) === "prod"), wanted, proj.config.defaultBranch);
-		if (!row) throw new UsageError(`no prod-channel deployment matches "${wanted}" in this machine's log (typetorch deployments lists them)`);
+		if (!row) throw new UsageError(`no prod-channel deployment matches "${wanted}" in ${live.live ? "the live history or " : ""}this machine's log (typetorch deployments lists them)`);
 		build = { branch: row.branch, seq: row.seq, artifactId: row.artifactId, assetId: row.assetId, at: row.at };
 	} else {
 		const head = backupHead(proj.config, history.heads);

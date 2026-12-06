@@ -92,10 +92,12 @@ const COMMANDS: Record<string, Command> = {
 		flags: uploadFlags,
 		run: uploadCommand,
 		summary: "build and upload a payload, no deploy",
-		usage: `typetorch upload [--branch <b>] [--channel prod|dev] [--no-minify] [--no-build] [--moderation-timeout <s>]
+		usage: `typetorch upload [--branch <b>] [--channel prod|dev] [--no-minify] [--no-build] [--one-way] [--moderation-timeout <s>]
 
   Uploads the payload as a NEW private Model asset named tt-<branch>-<commit>[-dirty] and waits for moderation.
-  Does not touch live servers.`,
+  Does not touch live servers.
+  --one-way  the build migrates player data: HealthRollback = false, so \`promote --one-way\` can send it. Automatic
+             when typetorch.json "dataVersion" is above the branch's data floor`,
 	},
 	deploy: {
 		flags: deployFlags,
@@ -125,9 +127,11 @@ const COMMANDS: Record<string, Command> = {
   --replace-live   deploy anyway
   --one-way        this deploy migrates player data: the branch's data floor is written to the DataStore before it
                  goes live, the build gets HealthRollback = false, no automatic rollback, and rollback / promote / pin
-                 below it need --force-data. A raise of typetorch.json "dataVersion" makes a deploy one-way by itself.
+                 below it need --force-data. A raise of typetorch.json "dataVersion" above the branch's floor makes a deploy one-way by
+                 itself (the first deploy to a branch only records its dataVersion as the starting floor).
+                 --reupload follows the same rules with the build's own dataVersion.
                  A guard against operator mistakes only: the kernel's own fallbacks can still run older builds
-  --force-data     deploy a typetorch.json "dataVersion" below the branch's data floor
+  --force-data     deploy a typetorch.json "dataVersion" below the branch's data floor (--reupload: an older build too)
   --no-registry  does nothing since CLI 0.8 (there is no ConfigService registry; accepted for old scripts)
   Prod-channel branches: the message is signed with both keys (sig + sigF) when it is published; the key files are
   checked before the upload. Dev-channel messages are unsigned. See \`typetorch keys\`.
@@ -148,7 +152,7 @@ ${WIDEN_USAGE}`,
 		flags: promoteFlags,
 		run: promoteCommand,
 		summary: "point a branch at an uploaded build, no rebuild",
-		usage: `typetorch promote <branch> <artifactId|assetId|#seq|commit> [--force] [--force-data] [--dry-run] [--no-registry] [--message <text>]
+		usage: `typetorch promote <branch> <artifactId|assetId|#seq|commit> [--force] [--one-way] [--force-data] [--dry-run] [--no-registry] [--message <text>]
                   [--key-file <path>] [--fallback-key-file <path>]
 
   Re-publishes an approved payload asset to <branch> with a new seq (signed with both keys on a prod-channel branch).
@@ -157,6 +161,9 @@ ${WIDEN_USAGE}`,
   one needs --force. \`promote <artifact> <branch>\` works too when only the second is a known branch.
   The live history: the DataStore heads (with prev) and deployments join this machine's log (a warning when they
   can't be read); "from" is the branch's live head, and the publish is a compare-and-set on it.
+  --one-way      the build migrates player data: the data floor is written first. Automatic when the build's dataVersion
+                 is above the branch's floor. Refused for a build with HealthRollback on (upload --one-way builds one
+                 with it off); no automatic rollback
   --force-data   promote a build older than the branch's data floor (a one-way deploy; see deploy --one-way)
   Approval (typetorch.json "approval": "all" by default, "prod", or "none"): a person at a terminal approves right
   after the upload (y/N). Anyone else (an agent, the dev-server, --propose) only writes a proposal:

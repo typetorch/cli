@@ -88,7 +88,7 @@ By hand, a game repo has `typetorch.json` next to `default.project.json`:
   // optional safety thresholds (see "Health window and auto-rollback settings"):
   "health": { "errors": 3, "window": 30, "rollback": true, "dev": { "rollback": false } },
   "autoRollback": { "failedPct": 20 },
-  // optional: the player data format's version; a raise makes the next deploy one-way (see "One-way deploys")
+  // optional: the player data format's version; a raise above the branch's floor makes a deploy one-way (see "One-way deploys")
   "dataVersion": 0,
   // optional: the place's backup build (see "Backup build"); these are the defaults
   "backup": { "refresh": "auto", "healthyHours": 3 },
@@ -662,6 +662,7 @@ the dev-server, a teammate or another worktree). Since this release:
 - **The live history.** `rollback`, `promote` and the automatic rollback choose from the DataStore `heads` (with their
   `prev`) and `deployments`, merged with this machine's log; prod-channel entries count only when the project's keys
   signed them (forged data can block a command, never pick its target). Unreadable: the local log, with a warning.
+  The backup refresh and the build notes take the build being replaced from there too.
 - **The automatic rollback** reads the branch head again after its 10 s notice and stops when another deploy
   superseded the failed one; its own publish is a compare-and-set on the failed deploy.
 - **The stale-checkout guard** (prod-channel `deploy` only): passes when the build contains the live commit; refuses
@@ -672,7 +673,9 @@ the dev-server, a teammate or another worktree). Since this release:
 #### One-way deploys
 
 A deploy that migrates player data must not be followed by older code. `deploy --one-way`, or a raise of
-typetorch.json `"dataVersion"` (a whole number; no floor counts as 0), makes a deploy one-way:
+typetorch.json `"dataVersion"` (a whole number) above the branch's floor, makes a deploy one-way. The first deploy of a
+branch that has no floor yet only records its `dataVersion` as a starting floor (`baseline`): it isn't one-way, the
+automatic rollbacks stay on and it blocks no older build. A one-way deploy:
 
 1. before it goes live, the branch's **data floor** is written to the DataStore (`floors.<branch>`: seq, asset,
    commit, dataVersion, who, why); a failed write stops the deploy before anything is published;
@@ -680,6 +683,12 @@ typetorch.json `"dataVersion"` (a whole number; no floor counts as 0), makes a d
 3. `rollback`, `promote`, `pin` and the automatic rollback refuse a build older than the floor (first deployed before
    it, or uploaded before it; unknown counts as older) unless `--force-data` (never the automatic rollback). On a
    prod-channel branch an unreadable floor refuses too. A `dataVersion` below the floor's refuses a deploy.
+
+`deploy --reupload` and `upload` + `promote` follow the same rules, with the `dataVersion` the build was uploaded with
+(`upload --one-way` / `promote --one-way` mark one by hand). A build's `HealthRollback` is fixed when it is built:
+`upload` turns it off when the `dataVersion` is above the branch's floor, and a one-way `promote` or `--reupload` of a
+build that has it on (or unknown) is refused unless `--force-data`. Re-uploaded bytes are as old as their first upload.
+A build whose `dataVersion` this machine doesn't know isn't compared (a warning when typetorch.json has one).
 
 **This guards against operator mistakes only.** The kernel never reads the floor: its own fallbacks (the
 BootstrapHeads build, the place's backup build, a server's last good build, `/tt rollback` from `prev`) can still run

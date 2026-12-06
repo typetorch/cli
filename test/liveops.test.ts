@@ -226,7 +226,17 @@ describe("approve re-reads the live head", () => {
 		const { value, lines } = await quiet(() => approveProposal(proj, { proposal: p, status: "pending" }, { io: scriptedInteraction({ answers: ["y"] }), oc: cloud.oc as unknown as OpenCloud }));
 		expect(lines.join("\n")).toContain("dev MOVED since this was proposed: proposed against #44 dev-44");
 		expect(value?.entry).toMatchObject({ seq: 47, fromArtifactId: "dev-46" });
+		// The backup refresh gets the head this replaced, not the one at proposal time.
+		expect(value?.replaced).toMatchObject({ seq: 46 });
 		expect(cloud.published).toHaveLength(1);
+	});
+	test("the floor rose since the proposal: a build for older data is refused at approval", async () => {
+		const proj = project({ approval: "all" });
+		const p = propose(proj, { kind: "deploy", branch: "dev", branchChannel: "dev", artifact: artifact(47), force: false, by: "me", data: { dataVersion: 2, healthRollback: true } }, { name: "agent", explicit: false });
+		const floor: DataFloor = { seq: 46, assetId: 1046, artifactId: "dev-46", commit: "c46", dataVersion: 3, at: AT.toISOString(), by: "me", why: "w" };
+		const cloud = fakeCloud({ heads: { dev: devHead(46) }, seq: 46, floors: { dev: floor } });
+		await expect(quiet(() => approveProposal(proj, { proposal: p, status: "pending" }, { io: scriptedInteraction({ answers: ["y"] }), oc: cloud.oc as unknown as OpenCloud }))).rejects.toThrow("below dev's data floor");
+		expect(cloud.published).toEqual([]);
 	});
 	test("the floor check at approval sees builds known only from the DataStore", async () => {
 		const proj = project({ approval: "all" });
@@ -448,9 +458,9 @@ describe("one-way deploys and the data floor (item 5)", () => {
 		expect(plan(2, { forceData: true }).notes[0]).toContain("--force-data");
 		expect(plan(undefined).oneWay).toBeUndefined();
 		expect(plan(undefined, { flag: true, why: "rename coins" }).oneWay).toEqual({ why: "rename coins" });
-		// no floor yet: dataVersion 0 is the baseline, 1 is a raise
-		expect(plan(0, { read: readable({}) }).oneWay).toBeUndefined();
-		expect(plan(1, { read: readable({}) }).oneWay).toMatchObject({ dataVersion: 1 });
+		// no floor yet: a baseline at the build's dataVersion, two-way unless --one-way
+		expect(plan(1, { read: readable({}) })).toEqual({ baseline: { dataVersion: 1 }, notes: [] });
+		expect(plan(1, { read: readable({}), flag: true, why: "w" })).toEqual({ oneWay: { why: "w", dataVersion: 1 }, notes: [] });
 	});
 	test("dataVersion with the floors unreadable: one-way on prod (its floor write then fails closed), a warning on dev", () => {
 		const down: FloorsRead = { readable: false, floors: {}, error: "503" };
