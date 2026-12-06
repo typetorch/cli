@@ -255,9 +255,11 @@ show whether signing is ready, with placeholders instead of real signatures. Any
 | `typetorch remote-claude [--users <ids>] [...]` | runs `typetorch-dev-server remote-claude` ([`@typetorch/dev-server`](https://github.com/typetorch/dev-server)) with the same arguments in this terminal, and exits with its code: devs prompt Claude Code on this machine from the in-game DEV > Claude tab (dev-channel branches only). `--users` is remembered once given; until then the dev-server (0.3+) defaults to the owners in typetorch.json `members`. Found in `TYPETORCH_DEV_SERVER` (an entry), `node_modules/@typetorch/dev-server` in the game repo or a parent, next to this CLI (`npm i -g @typetorch/dev-server`; with npx: `npx -p @typetorch/cli -p @typetorch/dev-server typetorch remote-claude ...`), or a sibling `../dev-server` checkout; else a clear error. It gets the real environment (the dev-server reads the key, `--env-file` / `TYPETORCH_ENV_FILE` and `.env` itself) |
 | `typetorch dev [--users <ids>] [...]` | the same as `typetorch remote-claude` |
 | `typetorch serve [--detach] [--project <file>] [--port <n>] [--no-watch] [--no-live] [--with <scripts>] [--dev-branch <b>]` | the Studio dev loop in one process: rbxtsc -w, `rojo serve`, the game's `live` script (on by default when package.json has one; `--no-live` off), extra package.json scripts, and the control API the TypeTorch Studio plugin attaches to by itself; `--dev-branch`: where the plugin's "Publish to dev" deploys hot assets (default `dev`); see "Studio: typetorch serve" |
-| `typetorch serve --remote [--remote-port <n>] [--url <your tunnel> \| --no-tunnel]` | also lets a Studio on another machine in: a gateway on `127.0.0.1:34890` behind an automatic Cloudflare quick tunnel (cloudflared installed if missing), and one pairing link to send; see "A Studio on another machine" |
+| `typetorch serve --remote [--remote-port <n>] [--url <your tunnel> \| --no-tunnel] [--idle-minutes <n>]` | also lets Studios on other machines in, through this PC's serve hub: one gateway on `127.0.0.1:34890` and one tunnel (an automatic Cloudflare quick tunnel, cloudflared installed if missing, or your named one) for every project whose serve runs; prints a pairing link for this project; see "Studios on other machines" |
 | `typetorch serve --claude [--claude-users <ids>]` | also runs remote-claude for the plugin's Claude tab; `--claude-users` defaults to the owners in typetorch.json (remembered once given); see "Claude in Studio" |
-| `typetorch serve pair [--url <tunnel URL>] [--claude-user <id or username>]` / `devices` / `unpair (--name <device> \| --all)` | another one-time pairing link (15 min) / the paired devices / revoke them |
+| `typetorch serve pair [--projects [all\|<name,...>]] [--url <tunnel URL>] [--claude-user <id or username>]` | a one-time pairing link (15 min) for those projects (`--projects` alone, or none on a terminal with several known projects: a checkbox list); several can wait at once |
+| `typetorch serve devices` / `devices grant <device> <all\|name,...>` / `devices revoke (<device> \| --all)` / `unpair (--name <device> \| --all)` | this PC's paired devices and their projects / change what one may use / revoke |
+| `typetorch serve hub [--remote-port <n>] [--url <tunnel> \| --no-tunnel] [--idle-minutes <n>]` / `hub status` / `hub stop` | the serve hub in the foreground (serve --remote starts it in the background) / its address, running projects and waiting codes / stop it |
 | `typetorch serve status` / `stop` / `restart <watch\|rojo\|claude\|<script>>` / `logs [--studio] [--since <seq>] [--limit <n>] [--follow]` | the running server's children, attached Studios, sync state, compile errors and pairing link / stop it / restart one child / its log |
 | `typetorch studio status` / `reconnect [--anyway] [--target <id\|edit>]` / `play [--run]` / `stop` / `logs [--since <seq>] [--limit <n>] [--follow]` | drives the Studio the plugin attached: its sync state / resync from scratch / start / end a playtest / Studio's Output. `--timeout <s>`: how long to wait for Studio (default 20) |
 | `typetorch studio install-plugin [--from <dir>]` | builds the TypeTorch Studio plugin (the game's devDependency `@typetorch/studio-plugin`, or `--from` a checkout) with Rojo into Studio's plugins folder as `TypeTorchSync.rbxm` |
@@ -701,21 +703,43 @@ instead if you don't want the devDependency.
 - **MCP.** `typetorch mcp` serves the same as tools over stdio (`serve_status`, `serve_start`, `serve_stop`,
   `serve_logs`, `studio_logs`, `studio_reconnect`, `studio_play`, `studio_stop`). Claude Code, from the game repo:
   `claude mcp add typetorch -- bunx typetorch mcp`.
-- **A Studio on another machine** (`serve --remote`). serve also opens a gateway on `127.0.0.1:34890`
-  (`--remote-port`) and a free Cloudflare quick tunnel to it (no account; cloudflared is installed when it's missing,
-  as the dev-server does), so someone else's Studio can attach over the internet. Once the tunnel answers, serve prints
-  a one-time pairing link (15 min): the tunnel URL with the code after a `#` (`typetorch serve status` shows it too;
-  `typetorch serve pair` makes another). A quick tunnel's address changes when cloudflared restarts, and serve then
-  prints a new link. To use a tunnel you already run (a named Cloudflare tunnel routed to `http://localhost:34890`),
-  pass `--url https://<your tunnel>`; `--no-tunnel` opens none and leaves `typetorch serve pair --url <it>` to you
-  (the URL is remembered, so later it's just `typetorch serve pair`). `serve --remote --detach` waits for the tunnel
-  and prints the link (`link` in `--json`) before it returns. The other person pastes that link into the plugin's Remote card, and their Studio stays paired for 30
-  days (`serve devices`, `serve unpair --name <device>|--all`). Every request but pairing needs that device's token
-  (kept hashed in `.typetorch/serve-remote.json`). A remote Studio syncs code read-only through Rojo (never Rojo's
-  `write` or `open`), reports its state and Output, and runs the hot asset buttons (uploads with your keys, deploys only
-  to the dev branch). It can't stop or restart serve, read serve's log or drive other Studios, and `typetorch studio
-  ...` and the MCP tools never pick a remote Studio unless `--target` names it. Wrong codes lock pairing after 5
-  tries until you make a new code.
+- **Studios on other machines** (`serve --remote`). Every project's serve on a PC shares one **serve hub**: one
+  gateway on `127.0.0.1:34890` (`--remote-port`) and one tunnel to it, so someone else's Studio can attach over the
+  internet. The first `serve --remote` starts the hub in the background (`typetorch serve hub`, log:
+  `~/.config/typetorch/serve-hub.log`); every other one registers with it over localhost, authenticated with a per-user
+  secret (`~/.config/typetorch/serve-hub.secret`, 0600, so other local users can't register projects or make codes).
+  The hub exits 10 minutes after the last serve stops (`--idle-minutes`, 0 = never); `typetorch serve hub status` /
+  `hub stop`. Restarting a project's serve keeps the hub, so the tunnel's address stays.
+  - **The tunnel.** By default the hub opens a free Cloudflare quick tunnel (no account; cloudflared is installed when
+    it's missing); its address changes only when the hub restarts, and each serve then prints a new link. For a team,
+    use a stable named tunnel routed to `http://localhost:34890` and pass `--url https://<your tunnel>`; `--no-tunnel`
+    opens none and leaves `typetorch serve pair --url <it>` to you (remembered). These settings belong to the hub: the
+    serve that starts it decides them, and a later serve with different ones gets a warning (`serve hub stop` to change).
+  - **Pairing, once per PC.** Each serve prints a one-time pairing link (15 min) for its own project once the tunnel
+    answers (`typetorch serve status` shows it; `serve --remote --detach` waits for it, `link` in `--json`).
+    `typetorch serve pair --projects all|<name,...>` makes more: several links can wait at once, each with its own
+    projects (names from `typetorch.json` "project", or `<universeId>/<placeId>`; `all` includes projects added later)
+    and its own Claude user (`--claude-user`). `--projects` alone, or none on a terminal while several projects are
+    known, shows a checkbox list of the running and earlier projects; without a terminal it is this repo's project, and
+    elsewhere the flag is required. The other person pastes the link into the plugin's Remote card; their Studio is then
+    paired with this PC for 30 days, for every project it is granted. Devices live in
+    `~/.config/typetorch/serve-devices.json` (0600; token hashes only): `typetorch serve devices` lists them with their
+    projects, `serve devices grant <device> <projects>` changes what one may use, `serve devices revoke <device>|--all`
+    (or `serve unpair`) unpairs. Devices paired with a project before the hub (`.typetorch/serve-remote.json`) move
+    there once, granted that project, when its serve first registers; their tokens keep working (the old file is renamed
+    `serve-remote.json.migrated`).
+  - **Routing.** A request names its project: the header `X-TypeTorch-Place: <universeId>/<placeId>` for the control
+    API and the Claude stream, and the path `/r/<token>/p/<universeId>-<placeId>/api/...` for Rojo (Rojo sends no
+    headers). The hub picks the serve for that place, else the experience's only serve; `GET /tt/hub` lists the running
+    projects the device may use. A project the device isn't granted is refused (403) whether or not it runs; a granted
+    one that isn't running is a 404 ("no serve running for experience X place Y"). A plugin from before the hub sends
+    no place: it works while exactly one running project is granted to it. Two serves for one place can't run at once.
+  - **What a remote Studio may do.** Every request but pairing needs the device's token, and goes only to projects its
+    grant allows (Rojo and the Claude stream too). It syncs code read-only through Rojo (never Rojo's `write` or
+    `open`), reports its state and Output, and runs the hot asset buttons (uploads with your keys, deploys only to the
+    dev branch). It can't stop or restart serve, read serve's log or drive other Studios, and `typetorch studio ...` and
+    the MCP tools never pick a remote Studio unless `--target` names it. 5 wrong codes in a row drop every waiting code
+    until you make a new one.
 - **Claude in Studio** (`serve --claude`). serve also runs remote-claude (`typetorch remote-claude`, from
   `@typetorch/dev-server`) on this machine without a tunnel, and the plugin's **Claude** tab prompts it: Claude Code
   edits a copy of this branch (Code mode; a prod-channel branch works too, on `remote-claude/<branch>`), then the tab
