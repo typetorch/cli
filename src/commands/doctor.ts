@@ -58,12 +58,14 @@ import { safeText } from "../httphints.ts";
 import { describeRollbackSetting, rollbackSetting } from "./fleet.ts";
 import { describeHealth, effectiveHealth, HEALTH_DEFAULTS, HEALTH_KERNEL } from "../health.ts";
 import { withJob } from "../progress.ts";
+import { listSecrets, SECRET_READ_SCOPE, storeProblems, type SecretList } from "../secretstore.ts";
+import { secretNeeds } from "./secrets.ts";
 import { capture } from "../proc.ts";
 import { hasZstd, isBun, runtimeName } from "../runtime.ts";
 import { rojoBinary } from "../build.ts";
 import { COMPILER_VAR, compilerVersion, GOBLOX_INSTALL, pluginsIgnoredByGoblox, resolveCompiler, type ResolveOptions } from "../compiler.ts";
 import { readTsconfig } from "../debug-macros.ts";
-import { basinSinkOf, describeFields, readSettings, settingsTrust, verifySettingsRecord, verifySettingsTrusted, type SettingsBody, type SettingsRead } from "../settings.ts";
+import { basinSinkOf, describeFields, inlineSecret, readSettings, SECRET_PATHS, settingsTrust, verifySettingsRecord, verifySettingsTrusted, type SettingsBody, type SettingsRead } from "../settings.ts";
 import { DS_READ_SCOPE, DS_WRITE_SCOPES, HEADS_KEY, readSharedSeq, SEQ_DATASTORE } from "../seqstore.ts";
 import { defaultBranchHead, liveServerChecks, versionBeforeKernel } from "../livecheck.ts";
 import { branchCapWarning, HEADS_MAX_BRANCHES } from "../branches.ts";
@@ -125,6 +127,35 @@ async function settingsCheck(oc: OpenCloud, proj: Project, args: ParsedArgs): Pr
 }
 
 export interface DoctorDeps extends EndpointOptions {}
+
+/**
+ * Secrets store: the record's tokens. No `secrets` map but inline tokens: a warning (any DataStore reader gets them).
+ * A map: every named secret in the experience's Secrets Store with a domain that covers the hosts servers send it to
+ * (listed with the deploy key; without universe.secret:read it can't be checked), and which inline copies remain.
+ */
+export async function secretsChecks(body: SettingsBody, list: (universeId: number) => Promise<SecretList>, universeId: number): Promise<Check[]> {
+	const name = "secrets";
+	const inline = SECRET_PATHS.filter((path) => typeof inlineSecret(body, path) === "string");
+	const needs = secretNeeds(body);
+	if (!needs.length) {
+		if (!inline.length) return [];
+		return [{ name, status: "warn", detail: `${inline.join(", ")} sit in the DataStore settings record in plain text: any key with datastore read gets them. Move them to the Roblox Secrets Store: typetorch settings secrets set backend.key <name>` }];
+	}
+	const checks: Check[] = [];
+	const store = await list(universeId);
+	if (!store.secrets) {
+		checks.push({ name, status: "info", detail: `${needs.map((need) => need.name).join(", ")} named; the Secrets Store wasn't checked (${store.scopeMissing ? `add ${SECRET_READ_SCOPE} to the deploy key` : store.error})` });
+	} else {
+		const problems = storeProblems(needs, store.secrets);
+		if (problems.length) for (const problem of problems) checks.push({ name, status: "fail", detail: `${problem}. Fix: create or fix it in Creator Hub (typetorch settings secrets status shows the steps)` });
+		else checks.push({ name, status: "ok", detail: `${needs.map((need) => need.name).join(", ")} in the Secrets Store, domains cover ${[...new Set(needs.flatMap((need) => need.hosts))].join(", ")}` });
+	}
+	const left = inline.filter((path) => body.secrets?.[path] !== undefined);
+	if (left.length) checks.push({ name: "secrets inline", status: "info", detail: `inline copies kept for older servers: ${left.join(", ")}; drop them with typetorch settings secrets inline off once every server runs a kernel and framework that read secrets` });
+	const unnamed = inline.filter((path) => body.secrets?.[path] === undefined);
+	if (unnamed.length) checks.push({ name: "secrets inline", status: "warn", detail: `${unnamed.join(", ")} still inline with no secret named: typetorch settings secrets set <path> <name>` });
+	return checks;
+}
 
 /** An endpoint report as doctor lines: ok / FAIL (with the fix) / info for steps that could not run. */
 export function reportChecks(report: EndpointReport, label: string = report.target): Check[] {
@@ -193,8 +224,24 @@ export async function backendChecks(input: BackendCheckInput): Promise<Check[]> 
 	}
 
 	if (body) {
-		const record = body.backend;
-		if (record) {
+		const stored = body.backend;
+		// Secrets store: a record whose key lives only in a Secrets Store secret (settings secrets inline off) is checked
+		// with your TYPETORCH_API_KEY (the secret's value can't be read back; it should be that key).
+		const keySecret = stored && stored.key === undefined ? body.secrets?.["backend.key"] : undefined;
+		const record = stored && keySecret ? { ...stored, key: creds.key?.value } : stored;
+		if (keySecret) {
+			checks.push({
+				name: "record backend key",
+				status: "info",
+				detail: `in the Secrets Store (secret ${keySecret}): its value can't be read back${creds.key ? `; the checks below use your ${BACKEND_KEY_VAR}, which it should hold` : ""}`,
+			});
+		}
+		if (record && keySecret && !input.trusted) {
+			// Game code can write the entry: your key only goes to an address your keys signed (audit S1).
+			checks.push({ name: "record backend", status: "warn", detail: `not probed: the settings record isn't signed by your keys, so your ${BACKEND_KEY_VAR} isn't sent to its address` });
+		} else if (record && keySecret && !creds.key) {
+			checks.push({ name: "record backend", status: "info", detail: `not probed: its key is in secret ${keySecret} and there is no ${BACKEND_KEY_VAR} to check it with` });
+		} else if (record) {
 			const sameAddress = configUrl !== undefined && sameUrl(record.url, configUrl);
 			const sameKey = creds.key !== undefined && record.key === creds.key.value;
 			if (sameAddress && sameKey) {
@@ -211,8 +258,8 @@ export async function backendChecks(input: BackendCheckInput): Promise<Check[]> 
 			// Separate ingest servers (plans/35 C): game servers post events there with the record's key.
 			if (record.ingest) checks.push(...reportChecks(await checkIngestEndpoint({ url: record.ingest, key: record.key, ...options }), "record ingest"));
 			// A Basin sink: its streams answer and the token isn't refused.
-			if (parts) checks.push(...reportChecks(await checkAnalyticsEndpoint(body.analytics, options), "record analytics"));
-			if (!body.fleet || body.fleet.url !== record.url || body.fleet.token !== record.key) {
+			if (parts) checks.push(...reportChecks(await checkAnalyticsEndpoint(body.analytics, { ...options, tokenInSecret: body.secrets?.["analytics.token"] !== undefined }), "record analytics"));
+			if (!body.fleet || body.fleet.url !== record.url || body.fleet.token !== stored!.key) {
 				checks.push({ name: "record fleet", status: "warn", detail: "the record's fleet section (what kernels before 0.4 read) doesn't match its backend section: run typetorch backend setup" });
 			}
 		} else if (body.fleet || body.analytics) {
@@ -352,10 +399,11 @@ export function configRows(input: { proj?: Project; config: Settings; creds: Bac
 		const backend = read.body.backend;
 		rows.push({ name: "record backend.url", value: backend?.url ?? read.body.fleet?.url ?? "(not set)", source: backend ? seq : read.body.fleet ? `${seq} (fleet section)` : "-" });
 		const key = backend?.key ?? read.body.fleet?.token;
+		const keySecret = key === undefined ? read.body.secrets?.["backend.key"] : undefined;
 		rows.push({
 			name: "record backend.key",
-			value: key ? "set" : "unset",
-			source: key ? seq : "-",
+			value: key ? "set" : keySecret ? `secret ${keySecret}` : "unset",
+			source: key || keySecret ? seq : "-",
 			...(key && creds.key ? { note: key === creds.key.value ? `= your ${BACKEND_KEY_VAR}` : `differs from your ${BACKEND_KEY_VAR}` } : {}),
 		});
 		const dials = backend?.analytics;
@@ -613,6 +661,11 @@ export async function doctorCommand(args: ParsedArgs, deps: DoctorDeps = {}) {
 		const trusted = "trusted" in settingsPart ? settingsPart.trusted === true : false;
 		checks.push(...settingsPart.checks);
 		checks.push(...(await withJob("backend", () => backendChecks({ configUrl: backendUrl(proj!), creds, body: read?.body, seq: read?.record?.seq, trusted, ...deps }))));
+		if (read?.body && keys.deploy) {
+			const oc = new OpenCloud(keys.deploy.key);
+			const body = read.body;
+			checks.push(...(await withJob("secrets", () => secretsChecks(body, (universeId) => listSecrets(oc, universeId), proj!.config.universeId))));
+		}
 	}
 
 	// Scopes, each with its job's key
