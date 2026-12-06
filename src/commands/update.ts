@@ -15,6 +15,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { flagBool, UsageError, type ParsedArgs } from "../args.ts";
+import { inheritedEnv } from "../env.ts";
 import { interaction } from "../interact.ts";
 import { bold, emitJson, green, info, isJson, red, yellow } from "../log.ts";
 import { resolveCommand } from "../runtime.ts";
@@ -151,7 +152,8 @@ function run(cmd: string[], cwd: string): Promise<number> {
 		return Promise.resolve(1);
 	}
 	return new Promise((resolveExit) => {
-		const child = spawn(resolved.file, resolved.args, { cwd, stdio: "inherit", windowsVerbatimArguments: resolved.windowsVerbatimArguments });
+		// The package manager keeps the user's setup (registry config, proxies) but no key reaches a postinstall (audit S3).
+		const child = spawn(resolved.file, resolved.args, { cwd, stdio: "inherit", windowsVerbatimArguments: resolved.windowsVerbatimArguments, env: inheritedEnv() });
 		child.on("error", (error) => {
 			console.error(red(`error: ${error.message}`));
 			resolveExit(1);

@@ -33,7 +33,7 @@ import { extendedOf } from "../extended.ts";
 import { backendUrlError, updateProjectConfig, type Project } from "../config.ts";
 import { checkAnalyticsEndpoint, checkBackendEndpoint, checkIngestEndpoint, enforceEndpoints, reportsJson, type EndpointReport } from "../endpoints.ts";
 import { ADMIN_TOKEN_VAR, BACKEND_KEY_VAR, BASIN_SEND_TOKEN_VAR, childEnv, registerSecret, settings } from "../env.ts";
-import { bold, dim, emitJson, info, isJson } from "../log.ts";
+import { bold, dim, emitJson, info, isJson, warn } from "../log.ts";
 import type { OpenCloud } from "../opencloud.ts";
 import {
 	describeFields,
@@ -43,13 +43,16 @@ import {
 	maskSecrets,
 	readSettings,
 	RECORD_SHARE_BOUNDS,
+	settingsTrust,
+	trustedBody,
 	withBackend,
 	type BackendAnalytics,
 	type BasinSink,
 	type SettingsBody,
 } from "../settings.ts";
 import type { DualSigner } from "../signing.ts";
-import { KEY_FILE_FLAGS, openCloud, project } from "./common.ts";
+import { loadSigner } from "../keyfiles.ts";
+import { KEY_FILE_FLAGS, openCloud, project, signingKeyPaths } from "./common.ts";
 import { streamUrlError } from "../migration.ts";
 import { MIGRATE_FLAGS, MIGRATE_ONLY_FLAGS, MIGRATE_USAGE, migrateCommand, type MigrateDeps } from "./migrate-backend.ts";
 import { changeSettings, ENDPOINT_SECTIONS, reportChange, settingsSigner } from "./settings.ts";
@@ -208,15 +211,25 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 	// one's sink isn't the one checked here.
 	const read = await readSettings(oc, proj.config.universeId);
 	if (read.error) throw new Error(`reading the settings record failed: ${read.error}. Nothing was written`);
-	const current = read.body ?? {};
-	const plan = sinkPlan(request, current);
+	// Addresses we send TYPETORCH_API_KEY / BASIN_SEND_TOKEN to come from the flags or a record that verifies with
+	// typetorch.json's public keys or your key files (audit S1: game code can write the entry). An unverified record
+	// counts as empty here, as it does for the write (which refuses it without --force and drops its fields with it).
+	let localSigner = deps.signer;
+	if (!localSigner) {
+		try {
+			localSigner = loadSigner(proj, signingKeyPaths(proj, args));
+		} catch {}
+	}
+	const current = trustedBody(read, settingsTrust(proj.config, localSigner)) ?? {};
+	if (read.record && current !== read.body) warn("the stored settings record isn't signed by your keys: its addresses are ignored here (typetorch settings status shows why)");
+	const plan = sinkPlan(request, current, inlineSecrets);
 	const ingest = ingestFlag === undefined ? current.backend?.ingest : (ingestFlag ?? undefined);
 
 	// Game servers will post to these addresses with these keys: test them before anything is signed or written.
 	const reports: EndpointReport[] = [
 		await checkBackendEndpoint({ url, key, admin: creds.admin?.value, requireAdmin: true, kernelRules: true, fetch: deps.fetch, parts: plan.sink === "duckdb" ? ["fleet", "analytics"] : ["fleet"] }),
 	];
-	if (plan.sink !== "duckdb") reports.push(await checkAnalyticsEndpoint(plan.sink, { fetch: deps.fetch }));
+	if (plan.sink !== "duckdb") reports.push(await checkAnalyticsEndpoint(plan.sink, { fetch: deps.fetch, tokenInSecret: current.secrets?.["analytics.token"] !== undefined }));
 	if (ingest) reports.push(await checkIngestEndpoint({ url: ingest, key, fetch: deps.fetch }));
 	enforceEndpoints({ reports, what: "settings.backend", force });
 
@@ -248,7 +261,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 		for (const line of describeFields(next)) info(`  ${line}`);
 		return;
 	}
-	const signer = deps.signer ?? settingsSigner(proj, args);
+	const signer = localSigner ?? settingsSigner(proj, args);
 	const result = await changeSettings({
 		proj,
 		oc,
@@ -324,9 +337,20 @@ interface SinkPlan {
  * Which analytics sink to write. --analytics basin: the flags' streams (else the record's Basin streams) and
  * BASIN_SEND_TOKEN; --analytics duckdb: the backend; no flag: what the record has (plans/35 B: a Basin sink is kept).
  */
-function sinkPlan(request: SinkRequest, body: SettingsBody): SinkPlan {
+function sinkPlan(request: SinkRequest, body: SettingsBody, inlineSecrets: boolean): SinkPlan {
+	const inSecret = body.secrets?.["analytics.token"] !== undefined;
 	const existing = basinSinkOf(body);
-	if (request === undefined) return existing ? { sink: existing, keep: true, keptFrom: existing } : { sink: "duckdb", keep: true };
+	if (request === undefined) {
+		if (!existing) return { sink: "duckdb", keep: true };
+		// Its token is only in the Secrets Store (settings secrets inline off): --inline-secrets writes it back from the env.
+		if (existing.token === undefined && inSecret) {
+			const token = settings().get(BASIN_SEND_TOKEN_VAR);
+			if (token) registerSecret(token.value);
+			else if (inlineSecrets) throw new Error(`--inline-secrets needs ${BASIN_SEND_TOKEN_VAR} in ${settings().dotEnv} or the environment: the Basin sink's token is only in the Secrets Store, which can't be read back. Nothing was written`);
+			return { sink: token ? { ...existing, token: token.value } : existing, keep: true, keptFrom: existing };
+		}
+		return { sink: existing, keep: true, keptFrom: existing };
+	}
 	if (request === "duckdb") return { sink: "duckdb", keep: false };
 	const events = request.events ?? existing?.events;
 	const recordings = request.recordings ?? existing?.recordings;

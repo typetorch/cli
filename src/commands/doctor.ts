@@ -65,7 +65,7 @@ import { hasZstd, isBun, runtimeName } from "../runtime.ts";
 import { rojoBinary } from "../build.ts";
 import { COMPILER_VAR, compilerVersion, GOBLOX_INSTALL, pluginsIgnoredByGoblox, resolveCompiler, type ResolveOptions } from "../compiler.ts";
 import { readTsconfig } from "../debug-macros.ts";
-import { basinSinkOf, describeFields, inlineSecret, readSettings, SECRET_PATHS, verifySettingsRecord, type SettingsBody, type SettingsRead } from "../settings.ts";
+import { basinSinkOf, describeFields, inlineSecret, readSettings, SECRET_PATHS, settingsTrust, verifySettingsRecord, verifySettingsTrusted, type SettingsBody, type SettingsRead } from "../settings.ts";
 import { DS_READ_SCOPE, DS_WRITE_SCOPES, HEADS_KEY, readSharedSeq, SEQ_DATASTORE } from "../seqstore.ts";
 import { defaultBranchHead, liveServerChecks, versionBeforeKernel } from "../livecheck.ts";
 import { branchCapWarning, HEADS_MAX_BRANCHES } from "../branches.ts";
@@ -90,7 +90,7 @@ function mark(status: Status): string {
  * The signed settings record (kernel 0.3.8, plans/20): read with the deploy key, verified with your keys (when they load).
  * Never shows a value (keys). The record (when read) feeds the backend checks and the Config section.
  */
-async function settingsCheck(oc: OpenCloud, proj: Project, args: ParsedArgs): Promise<{ checks: Check[]; read?: SettingsRead }> {
+async function settingsCheck(oc: OpenCloud, proj: Project, args: ParsedArgs): Promise<{ checks: Check[]; read?: SettingsRead; trusted?: boolean }> {
 	const name = "settings";
 	const read = await withJob(name, () => readSettings(oc, proj.config.universeId));
 	if (read.scopeMissing) return { checks: [{ name, status: "warn", detail: `can't read the settings record: the deploy key needs ${DS_READ_SCOPE} (${short(read.error ?? "")})` }] };
@@ -102,18 +102,28 @@ async function settingsCheck(oc: OpenCloud, proj: Project, args: ParsedArgs): Pr
 	const fields = describeFields(read.body ?? {}).map((line) => line.split(/\s+/)[0]).join(", ") || "none";
 	let verified = "";
 	// The record's endpoints are tested (backendChecks) whether or not it verifies: servers that trust other keys refuse
-	// an unsigned one, but its address and key are still what a broken push would have left behind.
+	// an unsigned one, but its address and key are still what a broken push would have left behind. Only a verified
+	// record's address may receive the admin token (`trusted`, audit S1).
 	try {
 		const signer = loadSigner(proj, signingKeyPaths(proj, args));
 		const by = verifySettingsRecord(read.record, { main: signer.main.publicKey, fallback: signer.fallback.publicKey });
 		if (!by) {
-			return { checks: [{ name, status: "warn", detail: `#${read.record.seq} (${read.record.at}) is NOT signed by your keys: servers that trust other keys refuse it. Rewrite it (typetorch settings push --force)` }], read };
+			return { checks: [{ name, status: "warn", detail: `#${read.record.seq} (${read.record.at}) is NOT signed by your keys: servers that trust other keys refuse it. Rewrite it (typetorch settings push --force)` }], read, trusted: false };
 		}
 		verified = `, verified by your ${by === "sig" ? "main" : "fallback"} key`;
 	} catch {
-		verified = ", not checked (your signing keys don't load here)";
+		// No key files here: typetorch.json's public keys (what the kernel trusts) still tell a signed record from junk.
+		const by = verifySettingsTrusted(read.record, settingsTrust(proj.config));
+		if (by) verified = `, verified by typetorch.json's ${by === "sig" ? "signingPublicKeys" : "fallbackPublicKey"} (your key files don't load here)`;
+		else {
+			return {
+				checks: [{ name, status: "warn", detail: `#${read.record.seq} (${read.record.at}) doesn't verify with typetorch.json's public keys (and your key files don't load here): servers refuse it. Rewrite it (typetorch settings push --force)` }],
+				read,
+				trusted: false,
+			};
+		}
 	}
-	return { checks: [{ name, status: "ok", detail: `#${read.record.seq} written ${read.record.at}${verified}; fields: ${fields}` }], read };
+	return { checks: [{ name, status: "ok", detail: `#${read.record.seq} written ${read.record.at}${verified}; fields: ${fields}` }], read, trusted: true };
 }
 
 export interface DoctorDeps extends EndpointOptions {}
@@ -172,6 +182,8 @@ export interface BackendCheckInput extends EndpointOptions {
 	/** The live settings record's body and seq, when it was read. */
 	body?: SettingsBody;
 	seq?: number;
+	/** The record verified (doctor's settings check): only then may its backend.url receive the admin token. */
+	trusted?: boolean;
 }
 
 /**
@@ -224,7 +236,10 @@ export async function backendChecks(input: BackendCheckInput): Promise<Check[]> 
 				detail: `in the Secrets Store (secret ${keySecret}): its value can't be read back${creds.key ? `; the checks below use your ${BACKEND_KEY_VAR}, which it should hold` : ""}`,
 			});
 		}
-		if (record && keySecret && !creds.key) {
+		if (record && keySecret && !input.trusted) {
+			// Game code can write the entry: your key only goes to an address your keys signed (audit S1).
+			checks.push({ name: "record backend", status: "warn", detail: `not probed: the settings record isn't signed by your keys, so your ${BACKEND_KEY_VAR} isn't sent to its address` });
+		} else if (record && keySecret && !creds.key) {
 			checks.push({ name: "record backend", status: "info", detail: `not probed: its key is in secret ${keySecret} and there is no ${BACKEND_KEY_VAR} to check it with` });
 		} else if (record) {
 			const sameAddress = configUrl !== undefined && sameUrl(record.url, configUrl);
@@ -243,7 +258,7 @@ export async function backendChecks(input: BackendCheckInput): Promise<Check[]> 
 			// Separate ingest servers (plans/35 C): game servers post events there with the record's key.
 			if (record.ingest) checks.push(...reportChecks(await checkIngestEndpoint({ url: record.ingest, key: record.key, ...options }), "record ingest"));
 			// A Basin sink: its streams answer and the token isn't refused.
-			if (parts) checks.push(...reportChecks(await checkAnalyticsEndpoint(body.analytics, options), "record analytics"));
+			if (parts) checks.push(...reportChecks(await checkAnalyticsEndpoint(body.analytics, { ...options, tokenInSecret: body.secrets?.["analytics.token"] !== undefined }), "record analytics"));
 			if (!body.fleet || body.fleet.url !== record.url || body.fleet.token !== stored!.key) {
 				checks.push({ name: "record fleet", status: "warn", detail: "the record's fleet section (what kernels before 0.4 read) doesn't match its backend section: run typetorch backend setup" });
 			}
@@ -266,7 +281,8 @@ export async function backendChecks(input: BackendCheckInput): Promise<Check[]> 
 	}
 
 	// The owner list (only owners may Sign in with Roblox): the backend's copy vs the signed record.
-	const ownersUrl = configUrl ?? body?.backend?.url;
+	// The admin token goes to typetorch.json's address, or to the record's only when the record verified (audit S1).
+	const ownersUrl = configUrl ?? (input.trusted ? body?.backend?.url : undefined);
 	if (ownersUrl && creds.admin && (adminOk || !configUrl)) {
 		if (!body) checks.push({ name: "owners", status: "info", detail: "not compared: the settings record wasn't read (the deploy key)" });
 		else {
@@ -642,8 +658,9 @@ export async function doctorCommand(args: ParsedArgs, deps: DoctorDeps = {}) {
 	if (proj) {
 		const settingsPart = keys.deploy ? await settingsCheck(new OpenCloud(keys.deploy.key), proj, args) : { checks: [{ name: "settings", status: "warn" as Status, detail: "not read: no deploy key" }] };
 		read = "read" in settingsPart ? settingsPart.read : undefined;
+		const trusted = "trusted" in settingsPart ? settingsPart.trusted === true : false;
 		checks.push(...settingsPart.checks);
-		checks.push(...(await withJob("backend", () => backendChecks({ configUrl: backendUrl(proj!), creds, body: read?.body, seq: read?.record?.seq, ...deps }))));
+		checks.push(...(await withJob("backend", () => backendChecks({ configUrl: backendUrl(proj!), creds, body: read?.body, seq: read?.record?.seq, trusted, ...deps }))));
 		if (read?.body && keys.deploy) {
 			const oc = new OpenCloud(keys.deploy.key);
 			const body = read.body;

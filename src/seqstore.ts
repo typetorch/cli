@@ -29,7 +29,14 @@ function entryPath(universeId: number, key: string): string {
 	return `/cloud/v2/universes/${universeId}/data-stores/${encodeURIComponent(SEQ_DATASTORE)}/entries/${encodeURIComponent(key)}`;
 }
 
-const seqOf = (value: unknown): number | undefined => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined);
+/**
+ * The highest seq taken from the DataStore (audit 2026-12-05, S2). Game code can write `heads`, `deployments` and `seq`
+ * unsigned; a value near Number.MAX_SAFE_INTEGER would make the next seq unsafe and every signed deploy throw. Real
+ * seqs count deploys, so anything above 2^40 is junk and ignored (the next seq stays well inside the signed range).
+ */
+export const SEQ_SANE_MAX = 2 ** 40;
+
+export const seqOf = (value: unknown): number | undefined => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= SEQ_SANE_MAX ? value : undefined);
 
 /** The highest seq in the kernel's `heads` value ({ [branch]: head }). */
 export function highestInHeads(value: unknown): number | undefined {
