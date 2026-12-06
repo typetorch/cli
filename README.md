@@ -197,7 +197,8 @@ it never loaded only `sigF` counts (rules: [Prod signing](https://github.com/typ
 
 **Recovery:** a lost main key: `typetorch keys rotate`, in two phases so no server ever holds a key list that
 refuses what is live:
-1. `typetorch keys rotate`: the key asset gets a version trusting the old key(s) AND a new one (nothing revoked), the key
+1. `typetorch keys rotate`: the key asset gets a version trusting the old key(s) AND a new one (nothing revoked). Until
+   Roblox approves that version the old key keeps signing and the new one waits in `<key file>.new` (run it again). Then the key
    file is replaced, `TypeTorch/rekey` tells servers to re-read it, and after `--propagation-wait` seconds (default 60:
    the hint's rate limit plus the asset's load lag) each prod-channel branch's **live** head (the kernel's DataStore
    `heads`) is **re-signed** with the new key: the same artifact and asset as a fresh signed message with a new seq and

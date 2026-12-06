@@ -26,9 +26,11 @@ import type { LiveHead } from "../deployments.ts";
 import { settings } from "../env.ts";
 import { gitInfo } from "../git.ts";
 import { interaction, NotInteractiveError, type Interaction } from "../interact.ts";
+import { mergeKeys } from "../keyasset.ts";
 import { bold, dim, emitJson, formatTimings, info, isJson, red, Stopwatch, table, yellow } from "../log.ts";
 import { branchChannel, formatSources, strictest, type Channel } from "../naming.ts";
 import { DEPLOY_TOPIC, type OpenCloud } from "../opencloud.ts";
+import { newestSigned } from "./keys.ts";
 import {
 	age,
 	appendProposal,
@@ -182,8 +184,11 @@ export async function approveProposal(
 		let live: { artifactId: string; assetId: number } | undefined = head;
 		if (typeof deployer.request === "function") {
 			const shared = await readSharedSeq(deployer, proj.config.universeId);
-			const stored = shared.readable ? (shared.branches?.[p.branch] as { artifactId?: unknown; assetId?: unknown } | undefined) : undefined;
-			if (stored && typeof stored.assetId === "number" && typeof stored.artifactId === "string") live = { artifactId: stored.artifactId, assetId: stored.assetId };
+			// Only a head the project's keys signed counts (game code can write the DataStore): what keys resign picks. A key
+			// --revoke-now just revoked still counts, next to the fallback's sigF.
+			const c = proj.config;
+			const local = history.rows.filter((row) => row.branch === p.branch).at(-1);
+			if (shared.readable) live = newestSigned(p.branch, shared.branches?.[p.branch], local, mergeKeys(c.signingPublicKeys, c.revokedKeys), c.fallbackPublicKey).head ?? head;
 		}
 		if (!live || live.assetId !== p.artifact.assetId) {
 			throw new Error(`${p.branch} moved since this re-sign was proposed (it runs ${live ? `${live.artifactId}, asset ${live.assetId}` : "nothing"}); reject it (typetorch reject ${p.id}) and run \`typetorch keys resign\` to re-sign the current heads`);

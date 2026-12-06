@@ -341,24 +341,33 @@ export async function rotateMain(ctx: KeysContext) {
 		`Rotate the main signing key (phase 1 of 2)? The key asset will trust ${describeKeys(old)} AND a new key, ${path} is replaced, and the live prod heads and the settings record are re-signed with the new key. \`typetorch keys rotate --finish\` revokes the old key later.`,
 	);
 
-	// The new seed is on disk (next to the key file) before the key asset changes, so it is never lost.
-	const fresh = newKeyFile("main", c.universeId);
-	registerSecret(fresh.seed);
+	// The new seed is on disk (next to the key file) before the key asset changes, so it is never lost. A phase 1 that
+	// moderation stopped left it there: the same key again.
 	const pendingPath = `${path}.new`;
-	writeKeyFile(pendingPath, fresh, { replace: true });
+	const kept = keyFilePublicKey(pendingPath);
+	const fresh = kept && !c.revokedKeys?.includes(kept) ? { publicKey: kept } : newKeyFile("main", c.universeId);
+	if ("seed" in fresh) {
+		registerSecret(fresh.seed);
+		writeKeyFile(pendingPath, fresh, { replace: true });
+	}
 	const trusted = mergeKeys(old, [fresh.publicKey]);
 	const revokedKeys = [...(c.revokedKeys ?? [])];
 	let asset: Awaited<ReturnType<typeof updateKeyAsset>>;
 	try {
 		asset = await updateKeyAsset(assets, c.keyAssetId, { publicKeys: trusted, revokedKeys }, { moderationTimeout: ctx.moderationTimeout });
 	} catch (error) {
-		rmSync(pendingPath, { force: true });
+		if ("seed" in fresh) rmSync(pendingPath, { force: true });
 		throw new Error(`the key asset was not updated, nothing changed: ${(error as Error).message}`);
+	}
+	// Until it is Approved no server can load the new key: the old one has to stay the one that signs.
+	if (asset.moderation !== "Approved") {
+		throw new Error(
+			`key asset ${asset.assetId} moderation is ${asset.moderation}: servers can't load the new key, so the old key in ${path} keeps signing and nothing else changed. The new key waits in ${pendingPath}; run \`typetorch keys rotate\` again once the asset is Approved`,
+		);
 	}
 	// The key asset now trusts both keys: the new one signs from here on.
 	renameSync(pendingPath, path);
 	updateProjectConfig(proj, { signingPublicKeys: trusted });
-	moderationNote(asset.moderation, asset.assetId);
 	const hint = await rekey(ctx);
 	if (!isJson()) {
 		info(bold(`phase 1 of 2: the key asset trusts the old and the new main key (new: public ${fresh.publicKey})`));
@@ -366,11 +375,6 @@ export async function rotateMain(ctx: KeysContext) {
 		info(`  key asset    ${asset.assetId}: PublicKeys = ${trusted.length} keys (old + new), nothing revoked${asset.revisionId ? `; revision ${asset.revisionId}` : ""}`);
 		info(`  rekey        ${hint.published ? `${REKEY_TOPIC} published: servers re-read the key asset now` : "not sent (servers re-read the key asset within 10 minutes)"}`);
 		info(`  typetorch.json  "signingPublicKeys" updated (${proj.configPath}); commit it`);
-	}
-	if (asset.moderation !== "Approved") {
-		warn(`not re-signing yet: servers can't load the new key until key asset ${asset.assetId} is Approved. Both keys stay trusted (nothing is broken); run \`typetorch keys rotate --finish\` once it is`);
-		if (isJson()) return emitJson({ status: "overlap", phase: 1, keyFile: path, publicKey: fresh.publicKey, trusted, keyAsset: asset, rekey: hint, resigned: [], settings: null, config: proj.configPath });
-		return;
 	}
 	if (ctx.propagationSeconds > 0) {
 		info(dim(`  waiting ${ctx.propagationSeconds} s for servers to load the new key asset before anything is signed with it`));
