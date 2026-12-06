@@ -11,8 +11,9 @@
  *   With a Basin sink (CLI 0.19, `backend setup --analytics basin`, plans/35 B) `analytics` = { backend: "basin", events,
  *   recordings, token, ...dials } is the real sink (frameworks 0.4+ read it whenever it names Basin) and `backend` serves
  *   the fleet API, error logs and identities.
- *   For one release the CLI also writes the old `fleet` = { url, token } and `analytics` = { backend: "duckdb", events,
- *   token, ... } derived from it (`withLegacySections`): kernels 0.3.8/0.3.9 and their frameworks read only those.
+ *   The old `fleet` = { url, token } and DuckDB `analytics` = { backend: "duckdb", events, token, ... } (kernels before
+ *   0.4 and their frameworks read only those) are no longer written: `backend setup` drops them (kernel >= 0.4 reads
+ *   `backend` first, Fleet.luau). Only a Basin `analytics` sink is still written.
  *   sig / sigF = Ed25519 by the main and the fallback prod key over  tt1settings \n seq \n at \n body
  *
  * The body is signed as the exact text stored, so the kernel (Settings.luau) verifies the bytes it reads: no canonical
@@ -220,10 +221,11 @@ export interface WithBackendOptions {
 }
 
 /**
- * The body with `backend` set and the old `fleet` and `analytics` sections derived from it (kernels 0.3.8/0.3.9 and
- * frameworks before 0.4 read only those). The old analytics section keeps its other fields (experiments, techEvery: the
- * framework's live dials); its sink becomes the backend's DuckDB ingest, or the Basin sink given (plans/35 B: then it
- * is the real sink for every framework, and `backend` serves the fleet API, error logs and identities).
+ * The body with `backend` set. The old `fleet` section and a DuckDB `analytics` section (what kernels and frameworks
+ * before 0.4 read) are dropped: kernels >= 0.4 read `backend` (a fleet.token there would also keep a revoked key in the
+ * record). With a Basin sink (plans/35 B) `analytics` = the sink plus the dials (every framework reads it then); the
+ * old section's other fields (experiments, techEvery) carry over into it. `analyticsDials` has already moved the dials
+ * and experiment overrides into `backend.analytics`.
  */
 export function withBackend(body: SettingsBody, backend: BackendSection, options: WithBackendOptions = {}): SettingsBody {
 	const url = backend.url.replace(/\/+$/, "");
@@ -237,16 +239,13 @@ export function withBackend(body: SettingsBody, backend: BackendSection, options
 		...(backend.analytics && Object.keys(backend.analytics).length ? { analytics: { ...backend.analytics } } : {}),
 		...(notify ? { notify: JSON.parse(JSON.stringify(notify)) as BackendNotify } : {}),
 	};
-	const previous = { ...(body.analytics ?? {}) };
-	for (const sink of SINK_FIELDS) delete previous[sink];
-	const sink: Record<string, unknown> =
-		options.sink && options.sink !== "duckdb" ? JSON.parse(JSON.stringify(options.sink)) : { backend: "duckdb", events: `${url}${INGEST_PATH}`, token: backend.key };
-	const next: SettingsBody = {
-		...body,
-		backend: section,
-		fleet: { url, token: backend.key },
-		analytics: { ...previous, ...sink, ...(section.analytics ?? {}) },
-	};
+	const next: SettingsBody = { ...body, backend: section };
+	delete next.fleet;
+	if (options.sink && options.sink !== "duckdb") {
+		const previous = { ...(body.analytics ?? {}) };
+		for (const sink of SINK_FIELDS) delete previous[sink];
+		next.analytics = { ...previous, ...(JSON.parse(JSON.stringify(options.sink)) as Record<string, unknown>), ...(section.analytics ?? {}) };
+	} else delete next.analytics;
 	return keepSecretsMode(body, next, options.inlineSecrets === true);
 }
 
