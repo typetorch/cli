@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs, UsageError } from "../src/args";
 import { validateConfig } from "../src/config";
-import { childEnv, parseDotEnv, Settings } from "../src/env";
+import { childEnv, inheritedEnv, parseDotEnv, Settings } from "../src/env";
 import { generateSigningKey, TEST_VECTOR_PUBLIC_KEYS } from "../src/signing";
 import { isEditorTempFile, isGeneratedPath, porcelainPaths, untrackedEditorFiles } from "../src/git";
 import { jsonEqual, parseJsonc, setJsonFields, topLevelValueSpan } from "../src/json";
@@ -214,6 +214,27 @@ describe("env", () => {
 		const env = { PATH: "/bin", TERM: "shared-key-0000", OPENCLOUD_API_KEY: "shared-key-0000" };
 		const child = childEnv({}, { env, settings: new Settings({ startDir: mkdtempSync(join(tmpdir(), "tt-child3-")), env }) });
 		expect(child.TERM).toBeUndefined();
+	});
+	test("inheritedEnv (Claude Code, package managers, the dev-server): the user's setup minus every key and token (audit S3)", () => {
+		const env = {
+			PATH: "/bin",
+			HOME: "/home/me",
+			ANTHROPIC_MODEL: "x",
+			npm_config_registry: "https://registry.example.com",
+			OPENCLOUD_API_KEY: "shared-key-0000",
+			OPENCLOUD_PLACE_KEY: "place-key-00000",
+			TYPETORCH_ADMIN_TOKEN: "admin-token-0000",
+			BASIN_SQL_TOKEN: "basin-sql-00000",
+			TYPETORCH_KEY_FILE: "/k/main.key",
+			ALIAS_OF_ADMIN: "admin-token-0000",
+		};
+		const settings = new Settings({ startDir: mkdtempSync(join(tmpdir(), "tt-inherit-")), env });
+		expect(inheritedEnv({ env, settings })).toEqual({ PATH: "/bin", HOME: "/home/me", ANTHROPIC_MODEL: "x", npm_config_registry: "https://registry.example.com" });
+		// The dev-server keeps the Open Cloud keys (it hands them to its own deploys), nothing else secret.
+		const dev = inheritedEnv({ env, settings, keep: ["OPENCLOUD_API_KEY", "OPENCLOUD_PLACE_KEY"] });
+		expect(dev.OPENCLOUD_API_KEY).toBe("shared-key-0000");
+		expect(dev.OPENCLOUD_PLACE_KEY).toBe("place-key-00000");
+		for (const name of ["TYPETORCH_ADMIN_TOKEN", "BASIN_SQL_TOKEN", "TYPETORCH_KEY_FILE", "ALIAS_OF_ADMIN"]) expect(dev[name]).toBeUndefined();
 	});
 });
 

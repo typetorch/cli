@@ -127,6 +127,8 @@ describe("merge rules", () => {
 		const merged = mergeHeads({ dev: head(44), prod: { assetId: 1, seq: 9 } }, "dev", head(47));
 		expect(merged).toMatchObject({ dev: { seq: 47 }, prod: { seq: 9 } });
 		expect(mergeHeads({ dev: head(50) }, "dev", head(47))).toBeUndefined();
+		// A game-written junk seq (audit S2) never blocks a real head, even with a sig field.
+		expect(headReplaces({ assetId: 1, seq: Number.MAX_SAFE_INTEGER, sig: "x" }, head(47))).toBe(true);
 	});
 	test("CLI 0.8.1 (kernel 0.3.9): the head it replaces goes into prev (newest first, at most 3, the same shape without its own prev)", () => {
 		const first = mergeHeads({}, "dev", head(44))!;
