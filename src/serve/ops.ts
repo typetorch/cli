@@ -8,6 +8,9 @@ import { dirname, join } from "node:path";
 import { sleep } from "../runtime.ts";
 import { call, findRunning, ServeClientError } from "./client.ts";
 import type { CommandKind, CommandResult, LogLine, ServeStatus } from "./protocol.ts";
+import { DeviceStore, hostDir, type CodeResult, type DeviceView, type Grant, type ProjectRef } from "./devices.ts";
+import type { HubStatus } from "./hub.ts";
+import { findHub, hubCall } from "./hubclient.ts";
 import { COMMAND_TIMEOUT_MS } from "./server.ts";
 
 export async function requireRunning(root: string) {
@@ -99,21 +102,91 @@ export async function studioSend(
 	return call<CommandResult>(running.file.port, "POST", "/tt/command", { kind, args, target, timeoutMs }, timeoutMs + 5000);
 }
 
-/** `typetorch serve pair`: a new one-time pairing code for a remote Studio (serve must run with --remote). */
-/** A one-time pairing code; `url` (the tunnel's address) is remembered, and with one the result has a shareable `link`. */
-/** `userId`: the Roblox user the paired device acts as in the Claude tab (none: no Claude tab for it). */
-export async function servePairCode(root: string, url?: string, userId?: number): Promise<{ code: string; expiresAt: string; url?: string; link?: string; userId?: number }> {
-	const running = await requireRunning(root);
-	return call(running.file.port, "POST", "/tt/remote/code", { ...(url === undefined ? {} : { url }), ...(userId === undefined ? {} : { userId }) });
+/** The serve hub's view for the CLI: running serves and the projects seen before, merged (running first). */
+export interface ProjectChoice extends ProjectRef {
+	root?: string;
+	running: boolean;
+	lastSeen?: string;
 }
 
-export async function serveDevices(root: string): Promise<{ devices: { name: string; createdAt: string; expiresAt: string; lastSeen?: string }[] }> {
-	const running = await requireRunning(root);
-	return call(running.file.port, "GET", "/tt/remote/devices");
+export async function hubProjects(dir = hostDir()): Promise<ProjectChoice[]> {
+	const hub = await findHub(dir);
+	const running: ProjectChoice[] = (hub?.status.serves ?? []).map((s) => ({ project: s.project, universeId: s.universeId, placeId: s.placeId, root: s.root, running: true }));
+	const known = hub?.status.known ?? new DeviceStore(dir).knownProjects();
+	const out = [...running];
+	for (const k of known) if (!out.some((p) => p.universeId === k.universeId && p.placeId === k.placeId)) out.push({ ...k, running: false });
+	return out;
 }
 
-/** Revokes the paired devices called `name`, or all of them. */
-export async function serveUnpair(root: string, name?: string): Promise<{ revoked: number }> {
-	const running = await requireRunning(root);
-	return call(running.file.port, "POST", "/tt/remote/revoke", name === undefined ? {} : { name });
+/**
+ * `--projects all|<name,...>` against the known projects: "all", or each name (case-insensitive; every place a name
+ * has) or `<universeId>/<placeId>`. Throws naming the unknown ones and what is known.
+ */
+export function resolveProjects(spec: string, known: ProjectRef[]): Grant {
+	const text = spec.trim();
+	if (text.toLowerCase() === "all") return "all";
+	const out: ProjectRef[] = [];
+	const missing: string[] = [];
+	for (const part of text.split(",").map((p) => p.trim()).filter(Boolean)) {
+		const ref = /^(\d+)\/(\d+)$/.exec(part);
+		const found = ref
+			? known.filter((k) => k.universeId === Number(ref[1]) && k.placeId === Number(ref[2]))
+			: known.filter((k) => k.project.toLowerCase() === part.toLowerCase());
+		if (found.length === 0) missing.push(part);
+		for (const f of found) if (!out.some((o) => o.universeId === f.universeId && o.placeId === f.placeId)) out.push({ project: f.project, universeId: f.universeId, placeId: f.placeId });
+	}
+	const names = [...new Set(known.map((k) => k.project))];
+	if (missing.length) throw new Error(`unknown project${missing.length === 1 ? "" : "s"} ${missing.join(", ")}: known ${names.length ? names.join(", ") : "none yet (start \`typetorch serve --remote\` in a game repo once)"}, or all`);
+	if (out.length === 0) throw new Error("--projects: all, or project names");
+	return out;
+}
+
+async function requireHub(dir: string) {
+	const hub = await findHub(dir);
+	if (!hub) throw new ServeClientError("the serve hub isn't running: start `typetorch serve --remote` in a game repo (or `typetorch serve hub`)");
+	return hub;
+}
+
+/**
+ * `typetorch serve pair`: a new one-time pairing code from the hub for these projects. `url` (the owner's tunnel) is
+ * remembered; with an address the result has a shareable `link`. `userId`: the Roblox user the paired device acts as in
+ * the Claude tab (none: no Claude tab for it).
+ */
+export async function servePairCode(grant: Grant, options: { url?: string; userId?: number; dir?: string } = {}): Promise<CodeResult> {
+	const hub = await requireHub(options.dir ?? hostDir());
+	return hubCall(hub, "POST", "/hub/code", { grant, ...(options.url === undefined ? {} : { url: options.url }), ...(options.userId === undefined ? {} : { userId: options.userId }) });
+}
+
+/** The paired devices of this PC (through the hub while it runs: it is the store's one writer then). */
+export async function serveDevices(dir = hostDir()): Promise<{ devices: DeviceView[] }> {
+	const hub = await findHub(dir);
+	if (hub) return hubCall(hub, "GET", "/hub/devices");
+	return { devices: new DeviceStore(dir).list() };
+}
+
+/** Revokes the devices a selector names (an id, `name#id`, or a name), or all of them. */
+export async function serveUnpair(device: string | undefined, dir = hostDir()): Promise<{ revoked: number }> {
+	const hub = await findHub(dir);
+	if (hub) return hubCall(hub, "POST", "/hub/revoke", device === undefined ? { all: true } : { device });
+	return { revoked: new DeviceStore(dir).revoke(device) };
+}
+
+/** Replaces one device's grant. */
+export async function serveGrant(device: string, grant: Grant, dir = hostDir()): Promise<{ device: DeviceView }> {
+	const hub = await findHub(dir);
+	if (hub) return hubCall(hub, "POST", "/hub/grant", { device, grant });
+	return { device: new DeviceStore(dir).setGrant(device, grant) };
+}
+
+export async function hubStatus(dir = hostDir()): Promise<({ running: true } & HubStatus) | { running: false }> {
+	const hub = await findHub(dir);
+	return hub ? { running: true, ...hub.status } : { running: false };
+}
+
+export async function hubStop(dir = hostDir()): Promise<{ wasRunning: boolean }> {
+	const hub = await findHub(dir);
+	if (!hub) return { wasRunning: false };
+	await hubCall(hub, "POST", "/hub/stop");
+	for (let i = 0; i < 25 && (await findHub(dir)); i++) await sleep(200);
+	return { wasRunning: true };
 }

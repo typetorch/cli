@@ -1,4 +1,4 @@
-/** `typetorch serve --claude`: the Claude tab's bridge to remote-claude (claude.ts), locally and through the gateway. */
+/** `typetorch serve --claude`: the Claude tab's bridge to remote-claude (claude.ts), locally and through the serve hub. */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -6,9 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CLAUDE_CODE_FILE, CLAUDE_SESSION_FILE, ClaudeBridge } from "../src/serve/claude";
 import { call } from "../src/serve/client";
-import { Pairing } from "../src/serve/pairing";
+import { Hub, hostSecret } from "../src/serve/hub";
+import { hubCall, type HubHandle } from "../src/serve/hubclient";
 import type { Hello } from "../src/serve/protocol";
-import { RemoteGateway } from "../src/serve/remote";
 import { ControlServer } from "../src/serve/server";
 
 const SID = "0123456789abcdef0123456789abcdef";
@@ -66,11 +66,16 @@ describe("serve --claude", () => {
 	const root = mkdtempSync(join(tmpdir(), "tt-claude-"));
 	const fake = fakeRemoteClaude();
 	const bridge = new ClaudeBridge({ root });
-	const pairing = new Pairing(root);
-	const control = new ControlServer({ hello, status: () => ({ hello: hello(), children: [], compile: { state: "idle", errors: [] } }), stop: () => {}, restart: async () => false, pairing, claude: bridge });
-	const gateway = new RemoteGateway({ control, pairing, rojoPort: () => 0, log: () => {} });
+	// the serve hub (in a temp config folder) with this serve registered: the path a remote Studio takes
+	const hubDir = mkdtempSync(join(tmpdir(), "tt-claude-hub-"));
+	const hub = new Hub({ dir: hubDir, port: 0, tunnel: "none", idleMinutes: 0, log: () => {}, writeFile: false });
+	const forwardSecret = "f".repeat(43);
+	const control = new ControlServer({ hello, status: () => ({ hello: hello(), children: [], compile: { state: "idle", errors: [] } }), stop: () => {}, restart: async () => false, hubSecret: () => forwardSecret, claude: bridge });
 	let controlPort = 0;
 	let base = "";
+	let admin: HubHandle;
+	/** A pairing code from the hub's admin API (what `typetorch serve pair` asks for). */
+	const newCode = (body: Record<string, unknown> = {}) => hubCall<{ code: string }>(admin, "POST", "/hub/code", { grant: "all", ...body });
 	const writeSession = (port: number) => {
 		mkdirSync(join(root, ".typetorch"), { recursive: true });
 		writeFileSync(join(root, CLAUDE_SESSION_FILE), JSON.stringify({ v: 1, sid: SID, branch: "dev", port, url: null, pid: process.pid }));
@@ -80,10 +85,14 @@ describe("serve --claude", () => {
 	beforeAll(async () => {
 		await new Promise<void>((done) => fake.server.listen(0, "127.0.0.1", done));
 		controlPort = await control.listen([45990, 45991, 45992]);
-		base = `http://127.0.0.1:${await gateway.listen(45993)}`;
+		await hub.start();
+		base = `http://127.0.0.1:${hub.port}`;
+		admin = { info: hub.info(), secret: hostSecret(hubDir) };
+		await hubCall(admin, "POST", "/hub/register", { id: "serve-claude-1", project: "test", universeId: 1, placeId: 2, root, controlPort, rojoPort: 0, pid: process.pid, forwardSecret });
 	});
 	afterAll(async () => {
-		await gateway.close();
+		await hub.stop();
+		rmSync(hubDir, { recursive: true, force: true });
 		await control.close();
 		fake.server.close();
 		rmSync(root, { recursive: true, force: true });
@@ -120,7 +129,7 @@ describe("serve --claude", () => {
 	});
 
 	test("a remote Studio prompts as the Roblox user it paired with, whatever it sends", async () => {
-		const { code } = await call<{ code: string }>(controlPort, "POST", "/tt/remote/code", { userId: 8 });
+		const { code } = await newCode({ userId: 8 });
 		const remote = (path: string, init: RequestInit = {}, bearer?: string) =>
 			fetch(base + path, { ...init, headers: { "x-typetorch": "1", "content-type": "application/json", ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) } });
 		const paired = await remote("/tt/pair", { method: "POST", body: JSON.stringify({ code, name: "asset guy", userId: 8 }) });
@@ -135,7 +144,7 @@ describe("serve --claude", () => {
 		expect(deployed.status).toBe(200);
 		expect(((await (await remote("/tt/claude", {}, token)).json()) as { available: boolean }).available).toBe(true);
 		// paired before the Claude tab existed (no user id): asked to pair again
-		const old = await call<{ code: string }>(controlPort, "POST", "/tt/remote/code");
+		const old = await newCode();
 		const { token: oldToken } = (await (await remote("/tt/pair", { method: "POST", body: JSON.stringify({ code: old.code, name: "old" }) })).json()) as { token: string };
 		const refused = await remote("/tt/claude/prompt", { method: "POST", body: JSON.stringify({ prompt: "x" }) }, oldToken);
 		expect(refused.status).toBe(403);
@@ -161,21 +170,21 @@ describe("serve --claude", () => {
 		await call(controlPort, "POST", "/tt/claude/prompt", { user: 7, prompt: "owner secret" });
 		await call(controlPort, "POST", "/tt/claude/chat", { user: 7, conversationId: "c-owner", prompts: ["p1"] });
 		// a code bound to 8, redeemed claiming the owner's 7: refused
-		const bound = await call<{ code: string }>(controlPort, "POST", "/tt/remote/code", { userId: 8 });
+		const bound = await newCode({ userId: 8 });
 		expect((await remote("/tt/pair", { method: "POST", body: JSON.stringify({ code: bound.code, name: "helper", userId: 7 }) })).status).toBe(403);
 		// an unbound code, claiming 7: paired, but without a Claude user
-		const free = await call<{ code: string }>(controlPort, "POST", "/tt/remote/code");
+		const free = await newCode();
 		const { token: freeToken } = (await (await remote("/tt/pair", { method: "POST", body: JSON.stringify({ code: free.code, name: "helper", userId: 7 }) })).json()) as { token: string };
 		expect((await remote("/tt/claude/chat", {}, freeToken)).status).toBe(403);
 		const sent = fake.state.prompts.length;
 		expect((await remote("/tt/claude/prompt", { method: "POST", body: JSON.stringify({ prompt: "x" }) }, freeToken)).status).toBe(403);
 		expect(fake.state.prompts.length).toBe(sent);
 		// even paired as 7 by the owner, the device has its own chat, not the local one
-		const as7 = await call<{ code: string }>(controlPort, "POST", "/tt/remote/code", { userId: 7 });
+		const as7 = await newCode({ userId: 7 });
 		const { token } = (await (await remote("/tt/pair", { method: "POST", body: JSON.stringify({ code: as7.code, name: "laptop", userId: 7 }) })).json()) as { token: string };
 		expect(await (await remote("/tt/claude/chat", {}, token)).json()).toEqual({ prompts: [] });
 		expect((await call<{ conversationId?: string }>(controlPort, "GET", "/tt/claude/chat?user=7")).conversationId).toBe("c-owner");
-		await expect(call(controlPort, "POST", "/tt/remote/code", { userId: "7" })).rejects.toThrow("userId");
+		await expect(newCode({ userId: "7" })).rejects.toThrow("userId");
 	});
 
 	test("Live mode, Toolbox, screenshots and context reach remote-claude as the in-game tab sends them", async () => {
@@ -215,7 +224,7 @@ describe("serve --claude", () => {
 		const refused = new WebSocket(`ws://127.0.0.1:${controlPort}/tt/claude/stream?user=7`);
 		await expect(first(refused)).rejects.toThrow();
 		// a paired device: its own user, whatever ?user= says
-		const { code } = await call<{ code: string }>(controlPort, "POST", "/tt/remote/code", { userId: 8 });
+		const { code } = await newCode({ userId: 8 });
 		const paired = await fetch(base + "/tt/pair", { method: "POST", headers: { "x-typetorch": "1", "content-type": "application/json" }, body: JSON.stringify({ code, name: "asset guy", userId: 8 }) });
 		const { token } = (await paired.json()) as { token: string };
 		const remote = new WebSocket(`${base.replace("http", "ws")}/tt/claude/stream?user=7`, { headers: { "x-typetorch": "1", authorization: `Bearer ${token}` } } as never);
