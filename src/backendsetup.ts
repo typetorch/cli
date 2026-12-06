@@ -140,7 +140,7 @@ export function describeOwnersAdded(outcome: OwnersAdded): { level: "info" | "wa
 	}
 }
 
-/** A 404 from POST /v1/admin/keys without an error body: the backend has no keys API at all. */
+/** A 404 from POST /v1/admin/keys: the backend has no keys API (or this PC is outside its admin allow list). */
 export function noKeysApi(error: unknown): boolean {
-	return error instanceof BackendError && error.status === 404 && /predates API keys/.test(error.message);
+	return error instanceof BackendError && error.status === 404;
 }

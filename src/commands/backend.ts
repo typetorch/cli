@@ -248,7 +248,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 		try {
 			created = await createFleetKey(adminOptions!, choice.from);
 		} catch (error) {
-			if (noKeysApi(error)) throw new Error(`this backend can't make API keys (it predates them): put the server's ${BACKEND_KEY_VAR} in ${settings().dotEnv}, as before, and run backend setup again (or update the backend). Nothing was written`);
+			if (noKeysApi(error)) throw new Error(`this backend can't make API keys (it predates them, or its admin allow list leaves this PC out): put the server's ${BACKEND_KEY_VAR} in ${settings().dotEnv}, as before, and run backend setup again (or update the backend). Nothing was written`);
 			throw new Error(`creating the fleet API key failed: ${(error as Error).message}. Nothing was written`);
 		}
 		registerSecret(created.key);

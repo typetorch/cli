@@ -171,7 +171,10 @@ describe("env", () => {
 		const old = new Settings({ startDir: mkdtempSync(join(tmpdir(), "tt-oldkey-")), env: { TYPETORCH_API_KEY: "old-roblox-key-0000" } });
 		expect(old.apiKey("deploy")).toBeUndefined();
 		expect(() => old.requireApiKey("deploy")).toThrow(/rename it to OPENCLOUD_API_KEY/);
-		expect(new Settings({ startDir: mkdtempSync(join(tmpdir(), "tt-alias-")), env: { ROBLOX_API_KEY: "alias-key-0000" } }).apiKey("assets")?.name).toBe("ROBLOX_API_KEY");
+		// ROBLOX_API_KEY is no longer read (CLI 0.20): a job needing the shared key fails, naming OPENCLOUD_API_KEY.
+		const removed = new Settings({ startDir: mkdtempSync(join(tmpdir(), "tt-alias-")), env: { ROBLOX_API_KEY: "alias-key-0000" } });
+		expect(removed.apiKey("assets")).toBeUndefined();
+		expect(() => removed.requireApiKey("assets")).toThrow(/ROBLOX_API_KEY is set, but it is no longer read: rename it to OPENCLOUD_API_KEY/);
 		const none = new Settings({ startDir: mkdtempSync(join(tmpdir(), "tt-nokeys-")), env: { OPENCLOUD_DEPLOY_KEY: "deploy-key-0000" } });
 		expect(none.apiKey("deploy")?.key).toBe("deploy-key-0000");
 		expect(() => none.requireApiKey("place")).toThrow(/OPENCLOUD_PLACE_KEY/);

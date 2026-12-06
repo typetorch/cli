@@ -497,21 +497,20 @@ describe("doctor: the backend", () => {
 	const creds = (key = INGEST, admin: string | null = ADMIN) => ({ key: { value: key, name: "TYPETORCH_API_KEY", source: "environment" }, ...(admin ? { admin: { value: admin, name: "TYPETORCH_ADMIN_TOKEN", source: "environment" } } : {}), notes: [] });
 	const body = (patch: object = {}): SettingsBody => ({ backend: { url: HOST, key: INGEST }, fleet: { url: HOST, token: INGEST }, access: { members: { "15": "owner", "16": "dev" }, revoked: {}, devBadgeId: null }, ...patch });
 
-	test("healthy: typetorch.json's backend with both keys, the record matches, the owner list matches", async () => {
-		const server = fakeServer({ access: { seq: 4, owners: [15] } });
-		const checks = await backendChecks({ configUrl: HOST, creds: creds(), body: body(), seq: 5, fetch: server.fetch });
+	test("healthy: typetorch.json's backend with both keys, the record matches, typetorch.json's owners are backend users", async () => {
+		const server = fakeServer({ users: [{ userId: 15, roles: ["admin"] }] });
+		const checks = await backendChecks({ configUrl: HOST, creds: creds(), body: body(), seq: 5, owners: [15], fetch: server.fetch });
 		expect(checks.map((c) => `${c.name}:${c.status}`)).toEqual(["backend url:ok", "backend healthz:ok", "backend key:ok", "backend admin:ok", "fleet API:ok", "record backend:ok", "owners:ok"]);
-		expect(checks.find((c) => c.name === "owners")!.detail).toContain("settings #4");
 		expect(JSON.stringify(checks)).not.toContain(INGEST);
 		expect(JSON.stringify(checks)).not.toContain(ADMIN);
 		expect(server.calls.filter((c) => c.method !== "GET")).toEqual([]);
 	});
-	test("the owner list differs or was never sent: warn with access push", async () => {
-		const differs = await backendChecks({ configUrl: HOST, creds: creds(), body: body(), seq: 5, fetch: fakeServer({ access: { seq: 5, owners: [15, 99] } }).fetch });
-		expect(differs.find((c) => c.name === "owners")).toMatchObject({ status: "warn" });
-		expect(differs.find((c) => c.name === "owners")!.detail).toContain("access push");
-		const never = await backendChecks({ configUrl: HOST, creds: creds(), body: body(), seq: 5, fetch: fakeServer().fetch });
-		expect(never.find((c) => c.name === "owners")!.detail).toContain("hasn't got the signed record's owners yet");
+	test("an owner in typetorch.json who isn't a backend user: warn with backend setup; an older backend (no users): info", async () => {
+		const missing = await backendChecks({ configUrl: HOST, creds: creds(), body: body(), seq: 5, owners: [15, 99], fetch: fakeServer({ users: [{ userId: 15, roles: ["admin"] }] }).fetch });
+		expect(missing.find((c) => c.name === "owners")).toMatchObject({ status: "warn" });
+		expect(missing.find((c) => c.name === "owners")!.detail).toContain("(99): run typetorch backend setup");
+		const older = await backendChecks({ configUrl: HOST, creds: creds(), body: body(), seq: 5, owners: [15], fetch: fakeServer().fetch });
+		expect(older.find((c) => c.name === "owners")).toMatchObject({ status: "info" });
 	});
 	test("a record with another address or key gets its own checks and a mismatch warning; a stale fleet section warns", async () => {
 		const server = fakeServer({ ingest: [INGEST, "other-game-key-0123456789abcdef"] });
