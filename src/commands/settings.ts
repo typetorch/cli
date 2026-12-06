@@ -1,12 +1,10 @@
 /**
  * `typetorch settings`: the signed settings record (kernel 0.3.8, plans/20; settings.ts). Every write reads the record,
  * checks it was signed by your keys, changes one part, signs it with both prod keys, writes it back (guarded by the
- * entry version) and pings servers so they read it within seconds. Then the record's owners go to the backend
- * (`PUT /v1/access`, backend.ts; plans/21 E). Nothing here prints a token.
+ * entry version) and pings servers so they read it within seconds. Nothing here prints a key.
  */
 import { flagBool, UsageError, type ParsedArgs } from "../args.ts";
 import { accessValue } from "../access.ts";
-import { describeOwnerSync, syncOwnerList, type OwnerSync } from "../backend.ts";
 import type { Project } from "../config.ts";
 import { bold, dim, emitJson, info, isJson, warn } from "../log.ts";
 import type { OpenCloud } from "../opencloud.ts";
@@ -47,8 +45,6 @@ typetorch settings push                            (defaultBranch, channels and 
   --force     replace a record your keys didn't sign (lost both keys, or game code wrote junk); its fields are
               dropped, never re-signed, so write them again afterwards
   --no-ping   don't ping servers (they still read it within about a minute)
-  After every write the record's owners go to the backend (PUT /v1/access with TYPETORCH_ADMIN_TOKEN): they get the
-  admin role as backend users (typetorch users). A failure there is a warning: the record is written anyway.
   Needs both signing keys (\`typetorch keys init\`, \`typetorch keys init --fallback\`) and the deploy key's
   ${DS_READ_SCOPE} and ${DS_WRITE_SCOPES}, plus messaging for the ping. The backend's address and key:
   \`typetorch backend setup\` (CLI 0.9 moved \`fleet setup\` and \`settings set analytics\` there). Analytics experiment
@@ -112,13 +108,10 @@ function endpointPart(body: SettingsBody, field: EndpointSection): string {
 export interface ChangeSettingsResult extends SettingsWrite {
 	pinged?: boolean;
 	pingError?: string;
-	/** The owner list sent to the backend after the write (PUT /v1/access). */
-	owners?: OwnerSync;
 }
 
 /**
- * One settings change, end to end (write + ping + the backend's owner list). Throws on refusals and failed writes with
- * what to do; the owner list only ever warns.
+ * One settings change, end to end (write + ping). Throws on refusals and failed writes with what to do.
  */
 export async function changeSettings(input: ChangeSettingsInput): Promise<ChangeSettingsResult> {
 	const { proj } = input;
@@ -148,22 +141,13 @@ export async function changeSettings(input: ChangeSettingsInput): Promise<Change
 			result.pingError = (error as Error).message;
 		}
 	}
-	// The signed owners to the backend (they get the admin role as backend users). Also when nothing changed: the same seq and
-	// list again is a no-op there, and it repairs a backend that lost or never got its copy.
-	result.owners = await syncOwnerList({ proj, seq: write.seq, body: write.after, fetch: input.fetch });
 	return result;
 }
 
-/** One line about a change (and the ping and the owner list), or the "already there" note. */
+/** One line about a change (and the ping), or the "already there" note. */
 export function reportChange(result: ChangeSettingsResult, what: string) {
-	const owners = result.owners ? describeOwnerSync(result.owners) : undefined;
-	const ownerLine = () => {
-		if (owners?.level === "warn") warn(owners.text);
-		else if (owners) info(dim(`  ${owners.text}`));
-	};
 	if (result.outcome === "unchanged") {
 		info(`${what}: already set (settings #${result.seq ?? "-"}); nothing written`);
-		ownerLine();
 		return;
 	}
 	info(bold(`${what}: written as settings #${result.seq}`));
@@ -174,7 +158,6 @@ export function reportChange(result: ChangeSettingsResult, what: string) {
 	if (result.pinged) info(dim("  servers pinged (kernel 0.3.8 reads it within seconds; older kernels ignore it)"));
 	else if (result.pingError) warn(`the ping failed (${result.pingError}); servers still read the record within about a minute`);
 	else info(dim("  not pinged (--no-ping); servers read it within about a minute"));
-	ownerLine();
 }
 
 function parseJson(text: string, what: string): unknown {
@@ -323,7 +306,7 @@ export async function settingsCommand(
 	const signer = deps.signer ?? settingsSigner(proj, args);
 	const result = await changeSettings({ proj, oc: client(), signer, mutate, what, force, noPing, now: deps.now, fetch: deps.fetch });
 	if (isJson()) {
-		return emitJson({ outcome: result.outcome ?? null, seq: result.seq ?? null, pinged: result.pinged ?? false, fields: result.after ? Object.keys(result.after).sort() : [], owners: result.owners ?? null });
+		return emitJson({ outcome: result.outcome ?? null, seq: result.seq ?? null, pinged: result.pinged ?? false, fields: result.after ? Object.keys(result.after).sort() : [] });
 	}
 	reportChange(result, what);
 }

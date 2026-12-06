@@ -29,20 +29,21 @@
  *                         universe.place:write only to publish files (--place-file / restore <file> / --replace-place).
  *                         Roblox has no API-key route for downloading place files (legacy-asset:manage can't be
  *                         granted; universe.place:read only covers the version history)
- *   shared: OPENCLOUD_API_KEY (ROBLOX_API_KEY is an alias). Since CLI 0.9 TYPETORCH_API_KEY is never a Roblox key.
+ *   shared: OPENCLOUD_API_KEY. Since CLI 0.9 TYPETORCH_API_KEY is never a Roblox key.
  *
- * The TypeTorch backend (backend.ts): TYPETORCH_API_KEY = the backend's GAME key (write-only: game servers and the CLI's
- * alerts post with it; it goes into the signed settings record), TYPETORCH_ADMIN_TOKEN = its admin token (reads, the
- * owner list; it never leaves this PC). TYPETORCH_FLEET_KEY is an alias of TYPETORCH_API_KEY (the backend's newer name
- * for it: the "fleet key", role fleet). Old names, read for one release with a warning: TYPETORCH_FLEET_TOKEN (the admin token) and
- * TYPETORCH_FLEET_INGEST_TOKEN (the game key).
+ * The TypeTorch backend (backend.ts): its users, roles and API keys. TYPETORCH_ADMIN_TOKEN = the API key the CLI calls
+ * it with (role admin; on the server it is the first-start / recovery admin key; it never leaves this PC).
+ * TYPETORCH_API_KEY = the fleet API key (role fleet, write-only: game servers and the CLI's alerts post with it; it sits
+ * in the signed settings record). `backend setup` creates it on the backend and saves it here, so nobody sets it by hand.
+ * Removed names (CLI 0.20): ROBLOX_API_KEY, TYPETORCH_FLEET_KEY, TYPETORCH_FLEET_TOKEN, TYPETORCH_FLEET_INGEST_TOKEN: a
+ * command that needs one fails, naming the variable to use instead (REMOVED_VARS).
  */
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
 /** The shared Open Cloud key variables, in priority order (used by every job without its own key). */
-export const API_KEY_VARS = ["OPENCLOUD_API_KEY", "ROBLOX_API_KEY"] as const;
+export const API_KEY_VARS = ["OPENCLOUD_API_KEY"] as const;
 
 export type KeyJob = "assets" | "deploy" | "place";
 
@@ -68,17 +69,17 @@ export const CHILD_ENV_VAR = "TYPETORCH_CHILD_ENV";
  */
 export const NOTIFY_KEY_VAR = "OPENCLOUD_NOTIFY_KEY";
 
-/** The TypeTorch backend's game key (write-only; what game servers hold in the settings record). */
+/** The TypeTorch backend's fleet API key (role fleet, write-only; what game servers hold in the settings record). */
 export const BACKEND_KEY_VAR = "TYPETORCH_API_KEY";
-/**
- * The backend's newer name of the same key (the "fleet key", in the backend's built-in role `fleet`). Read as an
- * alias of TYPETORCH_API_KEY; the CLI keeps writing TYPETORCH_API_KEY (an older backend reads only that name).
- */
-export const FLEET_KEY_VAR = "TYPETORCH_FLEET_KEY";
-/** The TypeTorch backend's admin key (reads, API keys, roles, users, the owner sync). */
+/** The API key the CLI calls the backend with (role admin); the server's first-start / recovery admin key. */
 export const ADMIN_TOKEN_VAR = "TYPETORCH_ADMIN_TOKEN";
-/** CLI 0.7-0.8 names of the backend's two secrets: still read in CLI 0.9 (one release), with a warning. */
-export const LEGACY_BACKEND_VARS: Readonly<Record<string, typeof BACKEND_KEY_VAR | typeof ADMIN_TOKEN_VAR>> = {
+/**
+ * Names no longer read (CLI 0.20), each with the variable to use instead. Still secrets: redacted and never passed to a
+ * child process. A command that needs the new one fails with the rename when only the old one is set.
+ */
+export const REMOVED_VARS: Readonly<Record<string, string>> = {
+	ROBLOX_API_KEY: "OPENCLOUD_API_KEY",
+	TYPETORCH_FLEET_KEY: BACKEND_KEY_VAR,
 	TYPETORCH_FLEET_TOKEN: ADMIN_TOKEN_VAR,
 	TYPETORCH_FLEET_INGEST_TOKEN: BACKEND_KEY_VAR,
 };
@@ -104,9 +105,8 @@ export const SECRET_VARS: readonly string[] = [
 	...Object.values(JOB_KEY_VARS),
 	NOTIFY_KEY_VAR,
 	BACKEND_KEY_VAR,
-	FLEET_KEY_VAR,
 	ADMIN_TOKEN_VAR,
-	...Object.keys(LEGACY_BACKEND_VARS),
+	...Object.keys(REMOVED_VARS),
 	LEGACY_SIGNING_KEY_VAR,
 	BASIN_SEND_TOKEN_VAR,
 	BASIN_SQL_TOKEN_VAR,
@@ -126,6 +126,48 @@ const runtimeSecrets = new Set<string>();
 /** Registers a secret value (a seed read from a key file) so `redact` and `childEnv` treat it like a key. */
 export function registerSecret(value: string | undefined) {
 	if (value && value.length >= 8) runtimeSecrets.add(value);
+}
+
+/**
+ * Removed names set without the variable that replaced them (among `targets`, default all), with what to use instead.
+ * An old name next to its new one is just left over (doctor lists it), not a failure.
+ */
+export function removedNames(config: Pick<Settings, "get">, targets?: readonly string[]): { name: string; use: string }[] {
+	return Object.entries(REMOVED_VARS)
+		.filter(([old, use]) => (!targets || targets.includes(use)) && config.get(old) && !config.get(use))
+		.map(([name, use]) => ({ name, use }));
+}
+
+/** One line for a removed name that is still set: it fails the command that needs the new one. */
+export function removedMessage(found: { name: string; use: string }, where: string): string {
+	return `${found.name} is no longer read (removed in CLI 0.20): rename it to ${found.use} in ${where}`;
+}
+
+/**
+ * Sets or replaces `KEY=value` lines in an env file, keeping every other line as it is. A missing file is created.
+ * Values are written as they are (no quotes), which is what env.ts reads back.
+ */
+export function upsertDotEnv(file: string, values: Record<string, string>): { created: boolean; changed: string[] } {
+	const created = !existsSync(file);
+	const lines = created ? [] : readFileSync(file, "utf8").split(/\r?\n/);
+	const changed: string[] = [];
+	const seen = new Set<string>();
+	const out = lines.map((line) => {
+		const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=/.exec(line);
+		if (!match || !(match[1] in values)) return line;
+		seen.add(match[1]);
+		const next = `${match[1]}=${values[match[1]]}`;
+		if (next !== line) changed.push(match[1]);
+		return next;
+	});
+	while (out.length && out[out.length - 1] === "") out.pop();
+	for (const [key, value] of Object.entries(values)) {
+		if (seen.has(key)) continue;
+		out.push(`${key}=${value}`);
+		changed.push(key);
+	}
+	writeFileSync(file, out.join("\n") + "\n");
+	return { created, changed };
 }
 
 export function parseDotEnv(text: string): Record<string, string> {
@@ -304,8 +346,11 @@ export class Settings {
 	requireApiKey(job: KeyJob): ApiKeyInfo {
 		const found = this.apiKey(job);
 		if (found) return found;
-		// CLI 0.8 read TYPETORCH_API_KEY as the shared Open Cloud key: say what changed instead of only "no key".
-		const renamed = this.get(BACKEND_KEY_VAR)
+		// A removed name (ROBLOX_API_KEY) or CLI 0.8's TYPETORCH_API_KEY: say what changed instead of only "no key".
+		const removed = removedNames(this, ["OPENCLOUD_API_KEY"])[0];
+		const renamed = removed
+			? `. ${removed.name} is set, but it is no longer read: rename it to ${removed.use}`
+			: this.get(BACKEND_KEY_VAR)
 			? `. ${BACKEND_KEY_VAR} is set, but since CLI 0.9 it is the TypeTorch backend's game key, never a Roblox key: if it holds your Open Cloud key, rename it to OPENCLOUD_API_KEY`
 			: "";
 		throw new Error(`no Open Cloud API key for ${job}: set ${JOB_KEY_VARS[job]} (scopes ${JOB_SCOPES[job]}) or ${API_KEY_VARS.join(" / ")} in ${this.describeSources()}${renamed}`);

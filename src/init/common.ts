@@ -15,6 +15,7 @@ import { keysCommand, keysFlags } from "../commands/keys.ts";
 import { capture, run, type RunResult } from "../proc.ts";
 import { sleep, which } from "../runtime.ts";
 import { withStdin } from "./ssh.ts";
+export { upsertDotEnv } from "../env.ts";
 import type { Tui } from "../tui.ts";
 import type { InitState, PhaseName } from "./state.ts";
 
@@ -95,32 +96,6 @@ export function configFlag(ctx: InitContext): string[] {
 	return ["--config", join(ctx.dir, "typetorch.json")];
 }
 
-/**
- * Sets or replaces `KEY=value` lines in an env file, keeping every other line as it is. A missing file is created.
- * Values are written as they are (no quotes), which is what env.ts reads back.
- */
-export function upsertDotEnv(file: string, values: Record<string, string>): { created: boolean; changed: string[] } {
-	const created = !existsSync(file);
-	const lines = created ? [] : readFileSync(file, "utf8").split(/\r?\n/);
-	const changed: string[] = [];
-	const seen = new Set<string>();
-	const out = lines.map((line) => {
-		const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=/.exec(line);
-		if (!match || !(match[1] in values)) return line;
-		seen.add(match[1]);
-		const next = `${match[1]}=${values[match[1]]}`;
-		if (next !== line) changed.push(match[1]);
-		return next;
-	});
-	while (out.length && out[out.length - 1] === "") out.pop();
-	for (const [key, value] of Object.entries(values)) {
-		if (seen.has(key)) continue;
-		out.push(`${key}=${value}`);
-		changed.push(key);
-	}
-	writeFileSync(file, out.join("\n") + "\n");
-	return { created, changed };
-}
 
 /** Makes sure `.gitignore` lists `.env` (the template already does; a migrated game may not). */
 export function ensureGitignored(dir: string, entry = ".env"): boolean {

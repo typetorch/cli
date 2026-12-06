@@ -19,7 +19,7 @@
 import { flagBool, flagList, flagString, UsageError, type ParsedArgs } from "../args.ts";
 import { backendCredentialsWarned, createApiKey, LEGACY_ROLE, listApiKeys, revokeApiKey, updateApiKeyRoles, type ApiKeyInfo, type BackendRequestOptions } from "../backend.ts";
 import type { Project } from "../config.ts";
-import { ADMIN_TOKEN_VAR, BACKEND_KEY_VAR, FLEET_KEY_VAR, registerSecret } from "../env.ts";
+import { ADMIN_TOKEN_VAR, BACKEND_KEY_VAR, registerSecret } from "../env.ts";
 import { ROLE_NAME, ROLES_PER_ENTRY } from "../roles.ts";
 import { bold, dim, emitJson, info, isJson, table, yellow } from "../log.ts";
 import { project } from "./common.ts";
@@ -57,12 +57,12 @@ typetorch apikeys revoke <id>
                           "game" (the older name) is fleet. You can only give what you hold.
            --expires-days 1-3650 (default: never); --expires 90d / 365d / 1y also works
            An older backend (no roles yet) takes one of fleet, lookup, support, analyst, admin per key.
-  list     every key: id, name, roles, expiry, last use, built-in / revoked; --all includes revoked keys. The env tokens
-           show as built-in keys: env:fleet (${BACKEND_KEY_VAR} / ${FLEET_KEY_VAR}, the fleet key: game servers send data
-           with it), env:admin (${ADMIN_TOKEN_VAR}: your CLI), env:lookup (TYPETORCH_LOOKUP_TOKEN)
+  list     every key: id, name, roles, expiry, last use, revoked; --all includes revoked keys. Keys the server got from
+           its environment (${ADMIN_TOKEN_VAR}: the first-start / recovery admin key; an older server's
+           ${BACKEND_KEY_VAR} and TYPETORCH_LOOKUP_TOKEN) are listed too; an older backend shows them as built-in env:* keys
   edit     sets a key's roles (replaces them; the key string stays the same). Not for built-in env:* keys
-  revoke   ends a key at once (it answers 401 from then on). Built-in env:* keys can't be revoked: change the env
-           variable on the backend instead`;
+  revoke   ends a key at once (it answers 401 from then on). An older backend's built-in env:* keys can't be revoked:
+           change the variable on the server instead. The game servers' fleet key: \`typetorch backend setup --new-key\``;
 
 /** `--expires 365d | 90d | 1y` as days (1-3650). */
 export function parseExpires(value: string | undefined): number | undefined {

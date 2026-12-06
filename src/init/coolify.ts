@@ -50,10 +50,14 @@ export function coolifyInstalled(found: CoolifyFound): boolean {
 	return found.data && found.app;
 }
 
-/** The variables the compose file reads, for Coolify's environment. */
-export function coolifyEnv(o: { key: string; admin: string; hostname: string }): Record<string, string> {
+/**
+ * The variables the compose file reads, for Coolify's environment: the admin API key (the server's first-start /
+ * recovery admin key). No fleet key: `backend setup` creates it on the backend. One already in .env from an older
+ * install is passed on (the server saves it as a fleet key).
+ */
+export function coolifyEnv(o: { key?: string; admin: string; hostname: string }): Record<string, string> {
 	return {
-		TYPETORCH_API_KEY: o.key,
+		...(o.key ? { TYPETORCH_API_KEY: o.key } : {}),
 		TYPETORCH_ADMIN_TOKEN: o.admin,
 		TYPETORCH_PUBLIC_URL: `https://${o.hostname}`,
 		TYPETORCH_TRUST_PROXY: "1",
@@ -227,12 +231,12 @@ export function printClickedSteps(ctx: InitContext, o: { hostname: string; ip: s
 	tui.note(`  2. Repository URL ${BACKEND_REPO_URL}, branch main, Build Pack: Docker Compose, Docker Compose Location /compose.yaml`);
 	tui.note(`  3. Name the resource ${RESOURCE_NAME}. On the backend service, Domains: https://${o.hostname}:8787`);
 	tui.note(`  4. Environment Variables, Developer view: paste the contents of ${file}`);
-	tui.note(`     (it holds the two keys; it is not printed here, it is gitignored, delete it once Coolify has them)`);
+	tui.note(`     (it holds the admin API key; it is not printed here, it is gitignored, delete it once Coolify has it)`);
 	tui.note(`  5. Deploy, and wait until the backend container is healthy`);
 	return file;
 }
 
-export async function coolifyBackend(ctx: InitContext, machine: Machine, keys: { key: string; admin: string }): Promise<string> {
+export async function coolifyBackend(ctx: InitContext, machine: Machine, keys: { key?: string; admin: string }): Promise<string> {
 	const { tui } = ctx;
 	const { hostname, ip } = await chooseHostname(ctx, machine);
 	await ensureCoolify(ctx, machine, ip);

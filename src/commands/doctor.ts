@@ -48,12 +48,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type ParsedArgs, flagBool, flagString } from "../args.ts";
 import { CONFIG_FILE, findProjectRoot, loadProject, type Project } from "../config.ts";
-import { ADMIN_TOKEN_VAR, API_KEY_VARS, BACKEND_KEY_VAR, FLEET_KEY_VAR, NOTIFY_KEY_VAR, CHILD_ENV_VAR, FALLBACK_KEY_FILE_VAR, JOB_KEY_VARS, JOB_SCOPES, KEY_FILE_VAR, LEGACY_BACKEND_VARS, settings, type KeyJob, type Settings } from "../env.ts";
+import { ADMIN_TOKEN_VAR, API_KEY_VARS, BACKEND_KEY_VAR, NOTIFY_KEY_VAR, CHILD_ENV_VAR, FALLBACK_KEY_FILE_VAR, JOB_KEY_VARS, JOB_SCOPES, KEY_FILE_VAR, REMOVED_VARS, removedMessage, removedNames, settings, type KeyJob, type Settings } from "../env.ts";
 import { gitInfo } from "../git.ts";
 import { bold, dim, emitJson, green, info, isJson, red, yellow } from "../log.ts";
 import { OpenCloud } from "../opencloud.ts";
 import { checkAnalyticsEndpoint, checkBackendEndpoint, checkFleetEndpoint, checkIngestEndpoint, type EndpointOptions, type EndpointReport, type Part } from "../endpoints.ts";
-import { backendCredentials, backendUrl, getAccessList, ownersOf, type BackendCredentials } from "../backend.ts";
+import { BackendError, backendCredentials, backendUrl, configOwners, ownersOf, type BackendCredentials } from "../backend.ts";
+import { listUsers } from "../roles.ts";
 import { httpFleetClient } from "../fleet.ts";
 import { safeText } from "../httphints.ts";
 import { describeRollbackSetting, rollbackSetting } from "./fleet.ts";
@@ -142,14 +143,16 @@ export interface BackendCheckInput extends EndpointOptions {
 	/** The live settings record's body and seq, when it was read. */
 	body?: SettingsBody;
 	seq?: number;
+	/** typetorch.json's owners (UserIds): each should be a backend user (backend setup adds them once). */
+	owners?: number[];
 }
 
 /**
- * The backend, end to end (plans/21 B and E): typetorch.json backend.url with your keys (url, healthz, the game key's
- * role, the admin token's role, the fleet API's server count); the live record's backend section (its own key, when
- * it differs from yours) or the old fleet / analytics sections of a CLI 0.8 record; and the owners the backend
- * last got (GET /v1/access; it gives them the admin role as backend users) against the signed record's owners. The same checks `backend setup` runs before it signs anything,
- * so a record written some other way (an old CLI, a backend whose tunnel restarted since) still gets caught.
+ * The backend, end to end (plans/21 B): typetorch.json backend.url with your API keys (url, healthz, the fleet key's
+ * role, the admin key's role, the fleet API's server count); the live record's backend section (its own key, when it
+ * differs from yours) or the old fleet / analytics sections of a CLI 0.8 record; and whether typetorch.json's owners
+ * are backend users. The same checks `backend setup` runs before it signs anything, so a record written some other way
+ * (an old CLI, a backend whose tunnel restarted since) still gets caught.
  */
 export async function backendChecks(input: BackendCheckInput): Promise<Check[]> {
 	const options: EndpointOptions = { fetch: input.fetch, timeoutMs: input.timeoutMs };
@@ -161,10 +164,10 @@ export async function backendChecks(input: BackendCheckInput): Promise<Check[]> 
 	if (configUrl) {
 		const report = await checkBackendEndpoint({ url: configUrl, key: creds.key?.value, admin: creds.admin?.value, requireKey: false, kernelRules: false, parts, ...options });
 		for (const check of reportChecks(report, "backend")) {
-			if (check.name === "backend key" && !creds.key) check.detail = `no ${BACKEND_KEY_VAR} (or ${FLEET_KEY_VAR}), the fleet key (game servers send data with it)${creds.refused ? ` (${creds.refused})` : ""}: the CLI posts no alerts (auto_rollback, server_stuck) and backend setup can't run`;
+			if (check.name === "backend key" && !creds.key) check.detail = `no ${BACKEND_KEY_VAR}, the fleet API key (game servers send data with it)${creds.refused ? ` (${creds.refused})` : ""}: the CLI posts no alerts (auto_rollback, server_stuck). typetorch backend setup creates it`;
 			if (check.name === "backend admin" && !creds.admin) {
 				check.status = "warn";
-				check.detail = `no ${ADMIN_TOKEN_VAR}: servers, report, alerts, --wait (auto-rollback) and the owner sync are off`;
+				check.detail = `no ${ADMIN_TOKEN_VAR} (the CLI's admin API key): servers, report, alerts, --wait (auto-rollback) and backend setup are off`;
 			}
 			checks.push(check);
 		}
@@ -187,15 +190,15 @@ export async function backendChecks(input: BackendCheckInput): Promise<Check[]> 
 			const sameAddress = configUrl !== undefined && sameUrl(record.url, configUrl);
 			const sameKey = creds.key !== undefined && record.key === creds.key.value;
 			if (sameAddress && sameKey) {
-				checks.push({ name: "record backend", status: "ok", detail: `the settings record's backend is typetorch.json backend.url with your ${BACKEND_KEY_VAR} (checked above)` });
+				checks.push({ name: "record backend", status: "ok", detail: `the settings record's backend is typetorch.json backend.url with your ${BACKEND_KEY_VAR}, the fleet API key (checked above)` });
 			} else {
-				// Its own address and key, with the kernel's rules (game servers use these); no admin token goes there.
+				// Its own address and key, with the kernel's rules (game servers use these); no admin key goes there.
 				const report = await checkBackendEndpoint({ url: record.url, key: record.key, requireAdmin: false, kernelRules: true, parts, ...options });
 				checks.push(...reportChecks(report, "record backend").filter((check) => check.name !== "record backend admin"));
 				if (configUrl && !sameAddress) {
 					checks.push({ name: "record backend url", status: "warn", detail: `typetorch.json backend.url (${hostOf(configUrl)}) differs from the settings record's (${hostOf(record.url)}): game servers use the record's, the CLI the file's. Run typetorch backend setup --url <the right one>` });
 				}
-				if (creds.key && !sameKey) checks.push({ name: "record backend key", status: "warn", detail: `the settings record's backend key differs from your ${BACKEND_KEY_VAR}: run typetorch backend setup` });
+				if (creds.key && !sameKey) checks.push({ name: "record backend key", status: "warn", detail: `the settings record's fleet API key differs from your ${BACKEND_KEY_VAR}: run typetorch backend setup` });
 			}
 			// Separate ingest servers (plans/35 C): game servers post events there with the record's key.
 			if (record.ingest) checks.push(...reportChecks(await checkIngestEndpoint({ url: record.ingest, key: record.key, ...options }), "record ingest"));
@@ -222,27 +225,21 @@ export async function backendChecks(input: BackendCheckInput): Promise<Check[]> 
 		}
 	}
 
-	// The owner sync: the signed record's owners get the admin role as backend users (PUT /v1/access after each settings
-	// write). The owners the backend last got vs the signed record.
-	const ownersUrl = configUrl ?? body?.backend?.url;
-	if (ownersUrl && creds.admin && (adminOk || !configUrl)) {
-		if (!body) checks.push({ name: "owners", status: "info", detail: "not compared: the settings record wasn't read (the deploy key)" });
-		else {
-			const signed = ownersOf(body.access);
-			try {
-				const copy = await withJob("owner sync", () => getAccessList({ url: ownersUrl, adminToken: creds.admin!.value, fetch: input.fetch, timeoutMs: input.timeoutMs }));
-				const same = copy.owners.join(",") === signed.join(",");
-				if (copy.seq === null) {
-					checks.push({ name: "owners", status: "warn", detail: `the backend hasn't got the signed record's owners yet (${signed.length}): run typetorch access push to give them the admin role as backend users (typetorch users lists who may sign in)` });
-				} else if (!same) {
-					checks.push({ name: "owners", status: "warn", detail: `the owners the backend last got (${copy.owners.length}, from settings #${copy.seq}) differ from the signed record's (${signed.length}, #${input.seq ?? "?"}): run typetorch access push (the record's owners get the admin role as backend users)` });
-				} else {
-					const behind = input.seq !== undefined && copy.seq < input.seq ? ` (sent with settings #${copy.seq}; the record is #${input.seq}: same owners)` : "";
-					checks.push({ name: "owners", status: "ok", detail: `the backend got the signed record's ${copy.owners.length} owner(s), given the admin role as backend users (typetorch users list shows what they hold now)${behind}` });
-				}
-			} catch (error) {
-				checks.push({ name: "owners", status: "warn", detail: `GET /v1/access: ${(error as Error).message}` });
-			}
+	// typetorch.json's owners should be backend users (backend setup adds them once with the admin role; after that the
+	// backend's users are edited there, never synced).
+	if (configUrl && creds.admin && adminOk && input.owners?.length) {
+		try {
+			const users = await withJob("users", () => listUsers({ url: configUrl, adminToken: creds.admin!.value, fetch: input.fetch, timeoutMs: input.timeoutMs }));
+			const have = new Set(users.map((u) => u.userId));
+			const missing = input.owners.filter((id) => !have.has(id));
+			checks.push(
+				missing.length
+					? { name: "owners", status: "warn", detail: `${missing.length} of typetorch.json's ${input.owners.length} owner(s) aren't backend users (${missing.join(", ")}): run typetorch backend setup (adds them once with the admin role), or typetorch users add` }
+					: { name: "owners", status: "ok", detail: `typetorch.json's ${input.owners.length} owner(s) are backend users (typetorch users list shows their roles)` },
+			);
+		} catch (error) {
+			const older = error instanceof BackendError && error.status === 404;
+			checks.push({ name: "owners", status: older ? "info" : "warn", detail: older ? "the backend has no users yet (it predates users and roles): owners sign in as before" : `GET /v1/admin/users: ${(error as Error).message}` });
 		}
 	}
 	return checks;
@@ -327,17 +324,12 @@ export function configRows(input: { proj?: Project; config: Settings; creds: Bac
 		const found = config.get(name);
 		rows.push({ name, value: found ? "set" : "unset", source: found ? where(found.source) : "-", ...(note ? { note } : {}), ...(status ? { status } : {}) });
 	};
-	for (const name of API_KEY_VARS) if (name === "OPENCLOUD_API_KEY" || config.get(name)) secret(name, name === "OPENCLOUD_API_KEY" ? "the shared Open Cloud key" : "alias of OPENCLOUD_API_KEY");
+	for (const name of API_KEY_VARS) secret(name, "the shared Open Cloud key");
 	for (const job of ["assets", "deploy", "place"] as const) if (config.get(JOB_KEY_VARS[job])) secret(JOB_KEY_VARS[job], `the ${job} job's own Open Cloud key`);
-	// Which key is which, in plain words: the fleet key (role fleet) and the admin key (role admin).
-	const fleetKey = "fleet key: game servers send data with it (role fleet); write-only, backend setup signs it into the settings record";
-	if (config.get(FLEET_KEY_VAR) && !config.get(BACKEND_KEY_VAR)) secret(FLEET_KEY_VAR, creds.refused ?? `${fleetKey}; the newer name of ${BACKEND_KEY_VAR}`, creds.refused ? "warn" : undefined);
-	else {
-		secret(BACKEND_KEY_VAR, creds.refused ?? fleetKey, creds.refused ? "warn" : undefined);
-		if (config.get(FLEET_KEY_VAR)) secret(FLEET_KEY_VAR, `the newer name of ${BACKEND_KEY_VAR}: keep one of the two`, "warn");
-	}
-	secret(ADMIN_TOKEN_VAR, "admin key: your CLI (role admin); it never leaves this PC. An MCP server or agent gets an API key with the viewer role instead (typetorch apikeys create <name> --role viewer)");
-	for (const [old, current] of Object.entries(LEGACY_BACKEND_VARS)) if (config.get(old)) secret(old, `old name of ${current} (read until the next release)`, "warn");
+	// Which key is which, in plain words: the fleet API key (role fleet) and the admin API key (role admin).
+	secret(BACKEND_KEY_VAR, creds.refused ?? "fleet API key: game servers send data with it (role fleet); write-only, backend setup creates it and signs it into the settings record", creds.refused ? "warn" : undefined);
+	secret(ADMIN_TOKEN_VAR, "admin API key: your CLI (role admin); it never leaves this PC. An MCP server or agent gets an API key with the viewer role instead (typetorch apikeys create <name> --role viewer)");
+	for (const [old, current] of Object.entries(REMOVED_VARS)) if (config.get(old)) secret(old, `no longer read: ${config.get(current) ? "delete it" : `rename it to ${current}`}`, config.get(current) ? "warn" : "fail");
 	for (const name of PLAIN_VARS) {
 		const found = config.get(name);
 		if (found) rows.push({ name, value: found.value, source: where(found.source) });
@@ -508,6 +500,10 @@ export async function doctorCommand(args: ParsedArgs, deps: DoctorDeps = {}) {
 	for (const warning of config.warnings) checks.push({ name: "env file", status: "warn", detail: warning });
 	const creds = backendCredentials(config);
 	for (const note of creds.notes) checks.push({ name: "backend keys", status: "warn", detail: note });
+	for (const found of removedNames(config)) {
+		const source = config.get(found.name)!.source;
+		checks.push({ name: "env names", status: "fail", detail: removedMessage(found, source === "environment" ? "your environment" : source) });
+	}
 	const keys: Record<KeyJob, ReturnType<typeof config.apiKey>> = { assets: config.apiKey("assets"), deploy: config.apiKey("deploy"), place: config.apiKey("place") };
 	for (const job of ["assets", "deploy", "place"] as const) {
 		const key = keys[job];
@@ -606,7 +602,7 @@ export async function doctorCommand(args: ParsedArgs, deps: DoctorDeps = {}) {
 		const settingsPart = keys.deploy ? await settingsCheck(new OpenCloud(keys.deploy.key), proj, args) : { checks: [{ name: "settings", status: "warn" as Status, detail: "not read: no deploy key" }] };
 		read = "read" in settingsPart ? settingsPart.read : undefined;
 		checks.push(...settingsPart.checks);
-		checks.push(...(await withJob("backend", () => backendChecks({ configUrl: backendUrl(proj!), creds, body: read?.body, seq: read?.record?.seq, ...deps }))));
+		checks.push(...(await withJob("backend", () => backendChecks({ configUrl: backendUrl(proj!), creds, body: read?.body, seq: read?.record?.seq, owners: configOwners(proj!.config), ...deps }))));
 	}
 
 	// Scopes, each with its job's key
