@@ -74,7 +74,13 @@ export function fleetFor(proj: Project, deps: FleetDeps = {}): FleetSetup {
 	const url = backendUrl(proj);
 	if (deps.fleet) return { client: deps.fleet, url: url ?? "(test)", ingest: true };
 	if (!url) return { missing: `the backend isn't configured: set typetorch.json "backend": { "url": ... } (typetorch backend setup --url <url>)` };
-	const creds = backendCredentialsWarned();
+	// Never throws (it runs mid-command: deploy --wait, approve, backup): a removed env name comes back as `missing`.
+	let creds: ReturnType<typeof backendCredentialsWarned>;
+	try {
+		creds = backendCredentialsWarned();
+	} catch (error) {
+		return { missing: (error as Error).message };
+	}
 	if (!creds.admin) return { missing: `the backend's admin API key isn't set: put ${ADMIN_TOKEN_VAR} in the game repo's .env (or the environment)` };
 	return { client: httpFleetClient({ url, adminToken: creds.admin.value, apiKey: creds.key?.value }), url, ingest: Boolean(creds.key) };
 }

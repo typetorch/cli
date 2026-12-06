@@ -2,11 +2,12 @@
  * What `typetorch backend setup` does on the backend itself (users, roles and API keys only; plans/38, the 2026-12-06
  * keys-only decision):
  *
- *   the fleet API key   game servers send data with it (role fleet, write-only). setup uses, in this order: the game
- *                       repo's TYPETORCH_API_KEY; the settings record's backend.key when it still answers role "game"
- *                       at the same address; else a new key it creates with the admin API key (POST /v1/admin/keys,
- *                       roles [fleet], named for the game) and saves into .env. `--new-key` always creates one
- *                       (rotation): the record is re-signed with it, then the old key is revoked.
+ *   the fleet API key   game servers send data with it (role fleet, write-only). setup uses, in this order: the
+ *                       settings record's backend.key while it still answers role "game" at the same address (or the
+ *                       server can't say); else the game repo's TYPETORCH_API_KEY; else a new key it creates with the
+ *                       admin API key (POST /v1/admin/keys, roles [fleet], named for the game). The key is saved as
+ *                       TYPETORCH_API_KEY in .env when .env has none. `--new-key` always creates one (rotation): the
+ *                       record is re-signed with it, .env updated, then the old key is revoked.
  *   the owners          typetorch.json's owners become backend users with the admin role, once: existing users are
  *                       left as they are (never edited or removed). A backend before users and roles gets them the
  *                       old way (PUT /v1/access with the record's owners), with one line saying so.
@@ -35,8 +36,12 @@ export function keyIdOf(key: string): string | undefined {
 	return /^ttk_([0-9a-z]{10})_/.exec(key)?.[1];
 }
 
-/** Whether a key still answers role "game" (write-only) at this backend: GET /v1/auth/check, no side effects. */
-export async function fleetKeyWorks(input: { url: string; key: string; fetch?: typeof fetch; timeoutMs?: number }): Promise<boolean> {
+/**
+ * Whether a key still answers as a fleet key at this backend: GET /v1/auth/check, no side effects. "yes" = role game
+ * (or the older "ingest"); "no" = refused (401 / 403) or another role; "unknown" = no answer, an error or a server
+ * without /v1/auth/check. The full endpoint check (endpoints.ts) runs on the chosen key afterwards either way.
+ */
+export async function fleetKeyWorks(input: { url: string; key: string; fetch?: typeof fetch; timeoutMs?: number }): Promise<"yes" | "no" | "unknown"> {
 	registerSecret(input.key);
 	try {
 		const response = await (input.fetch ?? fetch)(`${input.url.replace(/\/+$/, "")}/v1/auth/check`, {
@@ -44,11 +49,12 @@ export async function fleetKeyWorks(input: { url: string; key: string; fetch?: t
 			redirect: "manual",
 			signal: AbortSignal.timeout(input.timeoutMs ?? 10_000),
 		});
-		if (response.status !== 200) return false;
+		if (response.status === 401 || response.status === 403) return "no";
+		if (response.status !== 200) return "unknown";
 		const json = (await response.json()) as { role?: unknown };
-		return json.role === "game";
+		return json.role === "game" || json.role === "ingest" ? "yes" : "no";
 	} catch {
-		return false;
+		return "unknown";
 	}
 }
 

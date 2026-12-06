@@ -16,9 +16,9 @@
  * (separate ingest servers, plans/35 C; checked: /healthz and the fleet API key there); without it, it is kept.
  * `backend migrate` (commands/migrate-backend.ts) moves history between servers and Basin.
  * with both prod keys, pings servers, adds typetorch.json's owners as backend users once and sets typetorch.json
- * `backend.url` (dropping CLI 0.8's `fleet`). The fleet API key: TYPETORCH_API_KEY, else the record's while it works,
- * else one setup creates with TYPETORCH_ADMIN_TOKEN (the CLI's admin API key) and saves into .env; `--new-key` rotates
- * it (backendsetup.ts). Neither key is printed or passed on a command line.
+ * `backend.url` (dropping CLI 0.8's `fleet`). The fleet API key: the record's while it works, else TYPETORCH_API_KEY,
+ * else one setup creates with TYPETORCH_ADMIN_TOKEN (the CLI's admin API key); saved into .env when .env has none;
+ * `--new-key` rotates it (backendsetup.ts). Neither key is printed or passed on a command line.
  *
  * Replaces `typetorch fleet setup` and `typetorch settings set analytics` (CLI 0.8).
  */
@@ -66,6 +66,8 @@ export const backendFlags = {
 	"no-ping": "boolean",
 	force: "boolean",
 	"new-key": "boolean",
+	/** Only so `backend bless --no-open` (removed) reaches its one line. */
+	"no-open": "boolean",
 	"backend-dir": "string",
 	port: "string",
 	cloudflared: "string",
@@ -82,9 +84,10 @@ export const BACKEND_USAGE = `typetorch backend setup [--url <https url>] [--ana
                         [--new-key] [--force] [--no-ping] [--key-file <path>] [--fallback-key-file <path>]
 
   Points game servers at the TypeTorch backend (fleet status, analytics, error logs; one URL, one fleet API key).
-  The fleet API key (role fleet, write-only): ${BACKEND_KEY_VAR} when set; else the settings record's while it still
-  works there; else setup creates one on the backend with ${ADMIN_TOKEN_VAR} (named fleet.u<universeId>.<time>) and
-  saves it as ${BACKEND_KEY_VAR} in .env. A backend too old for API keys needs the server's ${BACKEND_KEY_VAR} in .env.
+  The fleet API key (role fleet, write-only): the settings record's while it still works there; else ${BACKEND_KEY_VAR};
+  else setup creates one on the backend with ${ADMIN_TOKEN_VAR} (named fleet.u<universeId>.<time>). It is saved as
+  ${BACKEND_KEY_VAR} in .env when .env has none. A backend too old for API keys needs the server's ${BACKEND_KEY_VAR}
+  in .env.
   Checked first (--dry-run too), so a broken address or key never reaches game servers:
     url      parses, https, the server's base address, only the characters the kernel accepts
     healthz  GET <url>/healthz answers {"ok":true} within 5 s
@@ -169,6 +172,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 	if (sub === "migrate") return migrateCommand(args, deps);
 	if (sub !== "setup") throw new UsageError(`unknown backend subcommand "${sub ?? ""}" (setup, run, migrate)`);
 	for (const flag of ["backend-dir", "port", "cloudflared"]) if (flagString(args, flag) !== undefined) throw new UsageError(`--${flag} belongs to \`backend run\``);
+	if (flagBool(args, "no-open")) throw new UsageError("--no-open belonged to `backend bless`, which was removed");
 	for (const flag of MIGRATE_ONLY_FLAGS) if (args.flags[flag] !== undefined) throw new UsageError(`--${flag} belongs to \`backend migrate\``);
 	if (extra !== undefined) throw new UsageError(`unexpected argument "${extra}"`);
 	const proj = project(args);
@@ -207,16 +211,22 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 	const plan = sinkPlan(request, current);
 	const ingest = ingestFlag === undefined ? current.backend?.ingest : (ingestFlag ?? undefined);
 
-	// The fleet API key (backendsetup.ts): TYPETORCH_API_KEY, else the record's when it still works here, else a new one.
+	// The fleet API key (backendsetup.ts): the record's while it still works here, else TYPETORCH_API_KEY, else a new one.
+	// The record wins over .env, so a stale .env (another PC, a rotation since) never undoes a rotation.
 	const recordKey = current.backend?.key;
 	const recordHere = typeof recordKey === "string" && recordKey !== "" && sameUrl(current.backend!.url, url);
+	const recordWorks = !newKey && recordHere ? await fleetKeyWorks({ url, key: recordKey!, fetch: deps.fetch }) : "no";
 	let choice: { value?: string; source: "env" | "record" | "new"; from: string };
-	if (!newKey && creds.key) choice = { value: creds.key.value, source: "env", from: creds.key.name };
-	else if (!newKey && recordHere && (await fleetKeyWorks({ url, key: recordKey!, fetch: deps.fetch }))) choice = { value: recordKey!, source: "record", from: `settings record #${read.record?.seq ?? "?"}` };
+	if (recordWorks !== "no") choice = { value: recordKey!, source: "record", from: `settings record #${read.record?.seq ?? "?"}` };
+	// TYPETORCH_API_KEY, unless it is the record's own key that was just refused (revoked): then a new one.
+	else if (!newKey && creds.key && !(recordHere && creds.key.value === recordKey)) choice = { value: creds.key.value, source: "env", from: creds.key.name };
 	else choice = { source: "new", from: fleetKeyName(proj.config.universeId) };
+	if (choice.source === "record" && creds.key && creds.key.value !== recordKey) {
+		warn(`${BACKEND_KEY_VAR} (${creds.key.source === "environment" ? "your environment" : creds.key.source}) differs from the settings record's fleet API key, which still works: the record's is kept. Remove ${BACKEND_KEY_VAR} there to have the record's saved, or rotate with --new-key`);
+	}
 	// The key a rotation replaces (revoked after the record holds the new one).
 	const replaced = newKey ? (recordHere ? recordKey : creds.key?.value) : undefined;
-	const keyLine = choice.source === "env" ? `fleet key: ${choice.from}` : choice.source === "record" ? `fleet key: the record's (still works; kept)` : `fleet key: a new API key ${choice.from} (role fleet)${newKey ? ", replacing the current one" : ""}`;
+	const keyLine = choice.source === "env" ? `fleet key: ${choice.from}` : choice.source === "record" ? `fleet key: the record's (${recordWorks === "yes" ? "still works" : "the server couldn't say"}; kept)` : `fleet key: a new API key ${choice.from} (role fleet)${newKey ? ", replacing the current one" : ""}`;
 
 	if (dryRun) {
 		const reports: EndpointReport[] = [
@@ -240,6 +250,8 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 		return;
 	}
 
+	// Both signing keys first: a PC without them must not make (and revoke) a key on every run.
+	const signer = deps.signer ?? settingsSigner(proj, args);
 	// A new key is made only once the address and the admin key answer, so a broken backend gets no stray key.
 	let created: CreatedApiKey | undefined;
 	if (choice.source === "new") {
@@ -292,7 +304,6 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 			}
 			return withBackend(body, { url, key, analytics: analyticsDials(body, flags) }, { sink: plan.sink, ingest: ingestFlag });
 		};
-		const signer = deps.signer ?? settingsSigner(proj, args);
 		result = await changeSettings({ proj, oc, signer, what: `backend setup ${new URL(url).host}`, noPing: flagBool(args, "no-ping"), checked: ENDPOINT_SECTIONS, fetch: deps.fetch, mutate });
 		if (raced) throw new Error("the settings record's analytics sink, ingest address or fleet key changed while the checks ran (another machine wrote it): nothing was written. Run it again");
 	} catch (error) {
@@ -300,17 +311,18 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 		throw error;
 	}
 
-	// The new key goes into .env too: the CLI's alerts and chart marks post with it, and the next setup keeps it.
+	// The key goes into .env too (a new one, or the record's when .env has none): the CLI's alerts and chart marks post
+	// with it.
 	let savedTo: string | undefined;
-	if (created) {
+	if (created || (choice.source === "record" && !creds.key)) {
 		const config = settings();
 		const file = config.envFile ?? config.dotEnv;
 		try {
-			upsertDotEnv(file, { [BACKEND_KEY_VAR]: created.key });
+			upsertDotEnv(file, { [BACKEND_KEY_VAR]: key });
 			savedTo = file;
-			if (config.get(BACKEND_KEY_VAR)?.source === "environment") warn(`${BACKEND_KEY_VAR} is also set in your environment, which wins over ${file}: remove it there (the new fleet key is in ${file})`);
+			if (config.get(BACKEND_KEY_VAR)?.source === "environment") warn(`${BACKEND_KEY_VAR} is also set in your environment, which wins over ${file}: remove it there (the fleet API key is in ${file})`);
 		} catch (error) {
-			warn(`the new fleet key (${created.id}) is in the settings record, but saving it into ${file} failed (${(error as Error).message}): the CLI posts no alerts until ${BACKEND_KEY_VAR} is set`);
+			warn(`the fleet API key${created ? ` (${created.id})` : ""} is in the settings record, but saving it into ${file} failed (${(error as Error).message}): the CLI posts no alerts until ${BACKEND_KEY_VAR} is set`);
 		}
 	}
 
@@ -334,7 +346,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 		return emitJson({
 			field: "backend",
 			url,
-			key: { source: choice.source === "new" ? (newKey ? "rotated" : "created") : choice.source, ...(created ? { id: created.id, name: created.name, savedTo: savedTo ?? null } : {}), ...(revoked ? ("id" in revoked ? { revoked: revoked.id } : { revoked: null, revokeHint: revoked.hint }) : {}) },
+			key: { source: choice.source === "new" ? (newKey ? "rotated" : "created") : choice.source, ...(created ? { id: created.id, name: created.name } : {}), savedTo: savedTo ?? null, ...(revoked ? ("id" in revoked ? { revoked: revoked.id } : { revoked: null, revokeHint: revoked.hint }) : {}) },
 			owners,
 			analytics: plan.sink === "duckdb" ? "duckdb" : "basin",
 			ingest: ingest ?? null,
@@ -346,7 +358,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 		});
 	}
 	reportChange(result, `backend setup: game servers use ${new URL(url).host}`);
-	info(dim(`  ${created ? `fleet key: created ${created.name} (${created.id}, role fleet)${savedTo ? `, saved as ${BACKEND_KEY_VAR} in ${savedTo}` : ""}` : keyLine}`));
+	info(dim(`  ${created ? `fleet key: created ${created.name} (${created.id}, role fleet)` : keyLine}${savedTo ? `, saved as ${BACKEND_KEY_VAR} in ${savedTo}` : ""}`));
 	if (revoked) {
 		if ("id" in revoked) info(dim(`  the old fleet key ${revoked.id} is revoked`));
 		else warn(revoked.hint);

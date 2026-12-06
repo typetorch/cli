@@ -575,6 +575,8 @@ describe("backend bless", () => {
 			return new Response("", { status: 404 });
 		}) as typeof fetch;
 		await expect(backendCommand(parseArgs(["bless", "--url", "https://backend.example.com"], backendFlags), { fetch: fetcher })).rejects.toThrow(BLESS_REMOVED);
+		// The old flag still reaches the line (not "unknown option").
+		await expect(backendCommand(parseArgs(["bless", "--no-open"], backendFlags), { fetch: fetcher })).rejects.toThrow(BLESS_REMOVED);
 		expect(BLESS_REMOVED).toContain("a user's roles decide access");
 		expect(BLESS_REMOVED).toContain("Sign in with Roblox");
 		expect(BLESS_REMOVED).toContain("API key");

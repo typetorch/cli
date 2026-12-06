@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { parseArgs } from "../src/args";
 import { backendCredentials, backendCredentialsWarned, ownersOf, putAccessList } from "../src/backend";
 import { configRows } from "../src/commands/doctor";
+import { fleetFor } from "../src/commands/fleet";
 import { accessCommand, accessFlags } from "../src/commands/access";
 import { analyticsDials, backendCommand, backendFlags } from "../src/commands/backend";
 import { settingsCommand, settingsFlags } from "../src/commands/settings";
@@ -221,12 +222,27 @@ describe("backend setup: the fleet API key and the owners (keys only)", () => {
 		expect(kept.error).toBeUndefined();
 		expect(kept.out).toContain("fleet key: the record's (still works; kept)");
 		expect(server.keys).toHaveLength(1);
-		// Revoked on the backend: a new one replaces it.
+		// The record's key was saved into the empty .env.
+		expect(envFile(proj)).toContain(`TYPETORCH_API_KEY=${first.key}`);
+		expect(kept.out).toContain("saved as TYPETORCH_API_KEY in");
+		// Revoked on the backend (the same value in .env): a new one replaces it in the record and .env.
+		useSettings(new Settings({ startDir: proj.root, env: ADMIN_ONLY }));
 		server.ingest.splice(server.ingest.indexOf(first.key), 1);
 		const replaced = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
 		expect(replaced.error).toBeUndefined();
 		expect(server.keys).toHaveLength(2);
 		expect(bodyOf(cloud).backend.key).toBe(server.keys[1].key);
+		expect(envFile(proj)).toContain(`TYPETORCH_API_KEY=${server.keys[1].key}`);
+		// A stale TYPETORCH_API_KEY (another PC, before a rotation) never replaces the record's working key.
+		const stale = project({}, { ...ADMIN_ONLY, TYPETORCH_API_KEY: INGEST });
+		const cloud2 = fakeDataStoreCloud();
+		await run(stale, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { oc: cloud2.oc, signer, fetch: server.fetch }));
+		const rotatedKey = bodyOf(cloud2).backend.key;
+		expect(rotatedKey).not.toBe(INGEST);
+		const again = await run(stale, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud2.oc, signer, fetch: server.fetch }));
+		expect(again.error).toBeUndefined();
+		expect(bodyOf(cloud2).backend.key).toBe(rotatedKey);
+		expect(again.out).toContain("differs from the settings record's fleet API key, which still works: the record's is kept");
 	});
 
 	test("--new-key rotates: a new key in the record and .env, then the old one is revoked", async () => {
@@ -328,6 +344,9 @@ describe("the backend's API keys and the removed env names", () => {
 		expect(old.removed?.join("\n")).toContain("TYPETORCH_FLEET_INGEST_TOKEN is no longer read (removed in CLI 0.20): rename it to TYPETORCH_API_KEY");
 		expect(JSON.stringify(old.removed)).not.toContain(INGEST);
 		expect(() => backendCredentialsWarned(settingsWith({ TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN }))).toThrow("rename it to TYPETORCH_API_KEY");
+		// Commands that look the backend up mid-run (deploy --wait, approve) get it as "not configured", never a throw.
+		const proj = project({ backend: { url: HOST } }, { TYPETORCH_FLEET_TOKEN: ADMIN, OPENCLOUD_API_KEY: "fake-open-cloud-key-0000" });
+		expect(fleetFor(proj)).toEqual({ missing: expect.stringContaining("rename it to TYPETORCH_ADMIN_TOKEN") });
 		// Next to the new name, an old one is only left over (doctor lists it), not a failure.
 		expect(backendCredentials(settingsWith({ ...KEYS, TYPETORCH_FLEET_KEY: INGEST })).removed).toEqual([]);
 	});
