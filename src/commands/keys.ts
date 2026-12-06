@@ -365,9 +365,10 @@ export async function rotateMain(ctx: KeysContext) {
 			`key asset ${asset.assetId} moderation is ${asset.moderation}: servers can't load the new key, so the old key in ${path} keeps signing and nothing else changed. The new key waits in ${pendingPath}; run \`typetorch keys rotate\` again once the asset is Approved`,
 		);
 	}
-	// The key asset now trusts both keys: the new one signs from here on.
-	renameSync(pendingPath, path);
+	// The key asset now trusts both keys: the new one signs from here on. The config first: it trusts both, so stopping in
+	// between leaves the old key usable.
 	updateProjectConfig(proj, { signingPublicKeys: trusted });
+	renameSync(pendingPath, path);
 	const hint = await rekey(ctx);
 	if (!isJson()) {
 		info(bold(`phase 1 of 2: the key asset trusts the old and the new main key (new: public ${fresh.publicKey})`));
@@ -591,7 +592,7 @@ export function signedByProject(branch: string, head: SignedHead, mainKeys: read
 export function newestSigned(
 	branch: string,
 	live: unknown,
-	local: SignedHead | undefined,
+	local: unknown,
 	mainKeys: readonly string[],
 	fallbackKey: string | undefined,
 ): { head?: SignedHead; source?: "live" | "prev" | "log"; note?: string } {
@@ -600,7 +601,8 @@ export function newestSigned(
 	if (liveHead) candidates.push({ head: liveHead, source: "live" });
 	const prev = (live as { prev?: unknown } | null | undefined)?.prev;
 	if (Array.isArray(prev)) for (const entry of prev) if (asSignedHead(entry)) candidates.push({ head: entry as SignedHead, source: "prev" });
-	if (local && asSignedHead(local)) candidates.push({ head: local, source: "log" });
+	const localHead = asSignedHead(local);
+	if (localHead) candidates.push({ head: localHead, source: "log" });
 	const signed = candidates.filter((c) => signedByProject(branch, c.head, mainKeys, fallbackKey));
 	signed.sort((a, b) => b.head.seq - a.head.seq || (a.source === "live" ? -1 : b.source === "live" ? 1 : 0));
 	const best = signed[0];
