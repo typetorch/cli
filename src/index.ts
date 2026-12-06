@@ -10,6 +10,7 @@ import { ACCESS_USAGE, accessCommand, accessFlags } from "./commands/access.ts";
 import { assetsCommand, assetsFlags } from "./commands/assets.ts";
 import { BACKEND_USAGE, backendCommand, backendFlags } from "./commands/backend.ts";
 import { buildCommand, buildFlags, uploadCommand, uploadFlags } from "./commands/build.ts";
+import { SECRETS_USAGE } from "./commands/secrets.ts";
 import { SETTINGS_USAGE, settingsCommand, settingsFlags } from "./commands/settings.ts";
 import { EXPERIMENT_USAGE, experimentCommand, experimentFlags } from "./commands/experiment.ts";
 import { ANALYTICS_USAGE, analyticsCommand, analyticsFlags } from "./commands/analytics.ts";
@@ -222,7 +223,9 @@ typetorch branch rm <branch> [--dry-run] [--yes] [--force] [--json]
 		flags: settingsFlags,
 		run: (args) => settingsCommand(args),
 		summary: "the signed settings record (branches, dev access, game values)",
-		usage: SETTINGS_USAGE,
+		usage: `${SETTINGS_USAGE}
+
+${SECRETS_USAGE}`,
 	},
 	analytics: {
 		flags: analyticsFlags,
