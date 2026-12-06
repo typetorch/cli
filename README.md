@@ -181,7 +181,7 @@ it never loaded only `sigF` counts (rules: [Prod signing](https://github.com/typ
 | Key file (plaintext JSON, no passphrase: keep it safe and backed up) | `~/.config/typetorch/keys/<universeId>.key` | `~/.config/typetorch/keys/<universeId>.fallback.key` |
 | Other path | `--key-file` or `TYPETORCH_KEY_FILE` | `--fallback-key-file` or `TYPETORCH_FALLBACK_KEY_FILE` |
 | Where servers get the public key | the **key asset** (a group-owned Model with `PublicKeys` / `RevokedKeys` attributes; its id is stamped on the kernel as `KeyAssetId`) | baked into the place as `FallbackPublicKey` |
-| Replace it | `typetorch keys rotate` (no restart; re-signs the live prod heads) | `typetorch keys init --fallback --force`, then `typetorch kernel deploy` |
+| Replace it | `typetorch keys rotate`, then `keys rotate --finish` (two phases, no restart; re-signs the live prod heads and settings) | `typetorch keys init --fallback --force`, then `typetorch kernel deploy` |
 
 **Set up once, in this order:**
 1. `typetorch keys init`: the main key file, `signingPublicKeys`, and the key asset (created through Open Cloud with
@@ -195,12 +195,29 @@ it never loaded only `sigF` counts (rules: [Prod signing](https://github.com/typ
 5. `typetorch doctor`: both key files exist and match typetorch.json, the key asset (Approved, right owner, same
    lists) and the place's kernel attributes; any mismatch is a warning.
 
-**Recovery:** a lost or leaked main key: `typetorch keys rotate`. The key asset trusts only the new key and revokes
-the old one, `TypeTorch/rekey` tells servers to re-read it, and then each prod-channel branch's live head is
-**re-signed**: the same artifact and asset as a fresh signed message with a new seq and `r` = `"resign"` (servers
-update the head, no swap), through the approval policy like any prod publish. `typetorch keys resign` does only that
-step (to retry it). A leaked or lost fallback key: `typetorch keys init --fallback --force` (adds the old key to the
-key asset's RevokedKeys first, then makes a new pair), then `typetorch kernel deploy`.
+**Recovery:** a lost main key: `typetorch keys rotate`, in two phases so no server ever holds a key list that
+refuses what is live:
+1. `typetorch keys rotate`: the key asset gets a version trusting the old key(s) AND a new one (nothing revoked), the key
+   file is replaced, `TypeTorch/rekey` tells servers to re-read it, and after `--propagation-wait` seconds (default 60:
+   the hint's rate limit plus the asset's load lag) each prod-channel branch's **live** head (the kernel's DataStore
+   `heads`) is **re-signed** with the new key: the same artifact and asset as a fresh signed message with a new seq and
+   `r` = `"resign"` (servers update the head, no swap), through the approval policy like any prod publish. The settings
+   record is re-signed too. A live head is re-signed only when the project's keys made it (`sigF` by the fallback key
+   AND `sig` by a trusted main key): an unsigned, forged or game-written head is skipped with a warning (the newest
+   signed head in its `prev` list or this machine's log is re-signed instead) and never blocks the rotation.
+2. `typetorch keys rotate --finish`: waits for the key asset's moderation, re-signs whatever still isn't (a re-run only
+   does what is left: heads already signed with the new key are "current"), reads the live heads and settings again,
+   and only when none is still signed with the old key does the key asset trust only the new key and revoke the old
+   one (rekey hint again). Otherwise it stops with both keys still trusted (nothing is broken) and says what is left.
+
+`typetorch keys rotate --revoke-now` is the one-step order for a **leaked** main key: trust only the new key and revoke
+the old one first, then re-sign. Until the re-signs land, servers that reload the key asset refuse the old-signed heads
+and settings, and booting servers fall back to the BootstrapHeads build. Re-signing then trusts a head only with the
+fallback key's `sigF`, which a leaked main key can't make. `typetorch keys resign` re-signs the live heads and the
+settings record with the current keys (to retry a step). A leaked or lost fallback key: `typetorch keys init --fallback
+--force` (adds the old key to the key asset's RevokedKeys first, then makes a new pair), then `typetorch kernel deploy`.
+The rotation was checked against the kernel's Signing and Settings code under Lune (`test/kernel-rotation.test.ts`),
+not yet on Roblox.
 
 **Signed pins (A/B experiments on prod):** `typetorch pin <artifact> --branch <b> (--servers <jobId,...> | --pct
 <1-99>)` and `typetorch pin --unpin --branch <b> (--servers ... | --all)` publish `TypeTorch/pin` (kernel 0.2.3 fields)
@@ -246,7 +263,7 @@ show whether signing is ready, with placeholders instead of real signatures. Any
 | `typetorch backend run [--backend-dir <checkout>] [--port <n>] [--cloudflared <path>]` | the backend on this PC behind a Cloudflare quick tunnel (no account): starts the backend checkout's server (default port 8787) with the two backend keys, opens the tunnel and runs `backend setup --url <tunnel>` each time the tunnel's address changes; restarts either when it drops. `init` sets it up (`.typetorch/backend.json`) and registers it as a login task; the current address is in `.typetorch/backend-run.json` |
 | `typetorch backend bless [--url <url>] [--no-open]` | trusts one browser for admin when you sign in with typetorch.dev: sends the public signing keys to the backend, signs its one-time challenge with the main prod key (it never leaves this PC) and opens the single-use link (5 minutes) |
 | `typetorch report <seq\|artifact\|latest> [--branch]` | what the servers did with one deploy; exits 1 when one failed or rolled back (see "Fleet") |
-| `typetorch keys init [--key-file]` / `keys init --fallback [--force] [--yes]` / `keys rotate [--yes]` / `keys resign` | the signing keys: see "Signing prod deploys" |
+| `typetorch keys init [--key-file]` / `keys init --fallback [--force] [--yes]` / `keys rotate [--yes] [--propagation-wait <s>]` / `keys rotate --finish` / `keys rotate --revoke-now` / `keys resign` | the signing keys: see "Signing prod deploys" |
 | `typetorch keys create --name <name> --role <game\|lookup\|support\|analyst\|admin> [--expires 365d\|90d\|1y]` / `keys list [--all]` / `keys revoke <id>` | (CLI 0.19.0) named API keys with roles on the backend (plans/31), with `TYPETORCH_ADMIN_TOKEN`: for tools that must not hold the admin token (a support bot reading one player's rows). `create` prints the key `ttk_<id>_<secret>` ONCE (`--json`: in `key`) and never writes it anywhere; `list` shows id, name, role, scopes, expiry, last use, built-in / revoked; `revoke` ends one at once (built-in `env:*` keys, the env tokens, are rotated in the backend's environment instead) |
 | `typetorch pin <artifact> --branch <b> (--servers <ids> \| --pct <1-99>)` / `pin --unpin --branch <b> (--servers <ids> \| --all)` | A/B experiment pins, signed on prod-channel branches; `--by`, `--dry-run` |
 | `typetorch reject <id> [--reason]` / `typetorch proposals [--all]` | drop a proposal / list them |

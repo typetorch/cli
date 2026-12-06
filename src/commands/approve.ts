@@ -65,6 +65,7 @@ import { autoRefreshBackup } from "./backup.ts";
 import { describeTest, GATE_FLAGS, gateRelease, type TestDeps } from "./test.ts";
 import { gatePolicy, skipReason, type TestSummary } from "../cloudtest.ts";
 import { checkRollout, parseRollout } from "../rollout.ts";
+import { readSharedSeq } from "../seqstore.ts";
 
 export const PROPOSED_BY_VAR = "TYPETORCH_PROPOSED_BY";
 
@@ -176,9 +177,16 @@ export async function approveProposal(
 
 	const targetChannel = approvalChannel(proj, p);
 	if (p.kind === "resign") {
-		// Re-signing republishes exactly what is live (keys rotate); it never moves a branch.
-		if (!head || head.assetId !== p.artifact.assetId) {
-			throw new Error(`${p.branch} moved since this re-sign was proposed (it runs ${head ? `${head.artifactId}, asset ${head.assetId}` : "nothing"}); reject it (typetorch reject ${p.id}) and run \`typetorch keys resign\` to re-sign the current heads`);
+		// Re-signing republishes exactly what is live (keys rotate); it never moves a branch. What is live: the kernel's
+		// DataStore heads when the deploy key reads them (keys resign takes its heads from there), else this machine's log.
+		let live: { artifactId: string; assetId: number } | undefined = head;
+		if (typeof deployer.request === "function") {
+			const shared = await readSharedSeq(deployer, proj.config.universeId);
+			const stored = shared.readable ? (shared.branches?.[p.branch] as { artifactId?: unknown; assetId?: unknown } | undefined) : undefined;
+			if (stored && typeof stored.assetId === "number" && typeof stored.artifactId === "string") live = { artifactId: stored.artifactId, assetId: stored.assetId };
+		}
+		if (!live || live.assetId !== p.artifact.assetId) {
+			throw new Error(`${p.branch} moved since this re-sign was proposed (it runs ${live ? `${live.artifactId}, asset ${live.assetId}` : "nothing"}); reject it (typetorch reject ${p.id}) and run \`typetorch keys resign\` to re-sign the current heads`);
 		}
 	} else {
 		if (p.kind === "promote") checkPromoteChannel({ branch: p.branch, branchChannel: targetChannel, artifactId: p.artifact.artifactId, artifactChannel: p.artifact.channel });
