@@ -88,8 +88,10 @@ describe("validation", () => {
 		for (const bad of [undefined, "", "Upper", "has space", "x".repeat(49), "slash/no"]) expect(() => parseKeyName(bad)).toThrow("the key's name must be");
 		// The CLI 0.19 key roles are role names; game is the fleet role.
 		for (const role of ["lookup", "support", "analyst", "admin", "viewer", "fleet", "ops"]) expect(parseRoles([role])).toEqual([role]);
-		expect(parseRoles(["game"])).toEqual(["fleet"]);
-		expect(parseRoles(["viewer,game", "fleet", "ops"])).toEqual(["viewer", "fleet", "ops"]);
+		expect(parseRoles(["game"], { legacyGame: true })).toEqual(["fleet"]);
+		expect(parseRoles(["viewer,game", "fleet", "ops"], { legacyGame: true })).toEqual(["viewer", "fleet", "ops"]);
+		// Only apikeys create reads game as fleet (users add / apikeys edit pass the name on as it is).
+		expect(parseRoles(["game"])).toEqual(["game"]);
 		for (const bad of ["Admin", "has space", "-x"]) expect(() => parseRoles([bad])).toThrow("isn't a role name");
 		expect(() => parseRoles([","])).toThrow("at least one role");
 		expect(() => parseRoles([Array.from({ length: 17 }, (_, i) => `r${i}`).join(",")])).toThrow("at most 16 roles");

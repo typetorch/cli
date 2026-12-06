@@ -82,14 +82,15 @@ export function parseExpiresDays(value: string | undefined): number | undefined 
 }
 
 /**
- * `--role a,b --role c` as role names: checked for shape only (custom roles exist; the backend knows which), the older
- * key role `game` read as `fleet`, no duplicates, 1-16.
+ * `--role a,b --role c` as role names: checked for shape only (custom roles exist; the backend knows which), no
+ * duplicates, 1-16. `legacyGame`: the CLI 0.19 key role `game` is read as `fleet` (apikeys create only, where
+ * `keys create --role game` was released).
  */
-export function parseRoles(values: string[]): string[] {
+export function parseRoles(values: string[], options: { legacyGame?: boolean } = {}): string[] {
 	const out: string[] = [];
 	for (const raw of values.flatMap((value) => value.split(",")).map((part) => part.trim())) {
 		if (!raw) continue;
-		const name = raw === "game" ? LEGACY_ROLE.game : raw;
+		const name = options.legacyGame && raw === "game" ? LEGACY_ROLE.game : raw;
 		if (!ROLE_NAME.test(name)) throw new UsageError(`--role: "${raw}" isn't a role name (1-32 characters of a-z 0-9 . _ -; typetorch roles list)`);
 		if (!out.includes(name)) out.push(name);
 	}
@@ -176,7 +177,7 @@ export async function apiKeysCommand(sub: ApiKeySubcommand, args: ParsedArgs, de
 		misplaced(["all"]);
 		const name = nameForCreate(args);
 		if (!flagList(args, "role").length) throw new UsageError("--role is required: fleet, viewer, analyst, support, lookup, admin, or a custom role (typetorch roles list)");
-		const roles = parseRoles(flagList(args, "role"));
+		const roles = parseRoles(flagList(args, "role"), { legacyGame: true });
 		const expiresDays = expiresForCreate(args);
 		const proj = project(args);
 		const created = await createApiKey(backendOptions(proj, deps.fetch), { name, roles, ...(expiresDays !== undefined ? { expiresDays } : {}) });
