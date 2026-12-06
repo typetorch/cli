@@ -11,7 +11,7 @@
  * The keys reach the server through its environment only; nothing here prints them.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isRecord } from "./json.ts";
@@ -188,7 +188,8 @@ export async function runLocalBackend(o: RunOptions, deps: RunDeps): Promise<voi
 	};
 
 	const startTunnel = async (): Promise<string> => {
-		const config = join(mkdtempSync(join(tmpdir(), "tt-tunnel-")), "config.yml");
+		const configDir = mkdtempSync(join(tmpdir(), "tt-tunnel-"));
+		const config = join(configDir, "config.yml");
 		// An empty config, so a ~/.cloudflared/config.yml cannot override --url.
 		writeFileSync(config, "# empty: quick tunnel only\n");
 		const child = deps.spawn([o.cloudflared, "tunnel", "--config", config, "--no-autoupdate", "--url", local], o.backendDir, o.baseEnv);
@@ -204,6 +205,8 @@ export async function runLocalBackend(o: RunOptions, deps: RunDeps): Promise<voi
 			});
 			child.onExit((code) => {
 				if (tunnel === child) tunnel = undefined;
+				// Each start makes its own temp folder: removed once its cloudflared is gone (audit O3).
+				rmSync(configDir, { recursive: true, force: true });
 				if (!found) fail(new Error(`cloudflared exited (${code}) before it printed a trycloudflare.com address`));
 			});
 		});

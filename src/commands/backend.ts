@@ -44,13 +44,16 @@ import {
 	maskSecrets,
 	readSettings,
 	RECORD_SHARE_BOUNDS,
+	settingsTrust,
+	trustedBody,
 	withBackend,
 	type BackendAnalytics,
 	type BasinSink,
 	type SettingsBody,
 } from "../settings.ts";
 import type { DualSigner } from "../signing.ts";
-import { KEY_FILE_FLAGS, openCloud, project } from "./common.ts";
+import { loadSigner } from "../keyfiles.ts";
+import { KEY_FILE_FLAGS, openCloud, project, signingKeyPaths } from "./common.ts";
 import { streamUrlError } from "../migration.ts";
 import { MIGRATE_FLAGS, MIGRATE_ONLY_FLAGS, MIGRATE_USAGE, migrateCommand, type MigrateDeps } from "./migrate-backend.ts";
 import { changeSettings, ENDPOINT_SECTIONS, reportChange, settingsSigner } from "./settings.ts";
@@ -75,6 +78,7 @@ export const backendFlags = {
 	events: "string",
 	recordings: "string",
 	ingest: "string",
+	"inline-secrets": "boolean",
 	...MIGRATE_FLAGS,
 	...KEY_FILE_FLAGS,
 } as const;
@@ -115,6 +119,8 @@ export const BACKEND_USAGE = `typetorch backend setup [--url <https url>] [--ana
                    save it in .env, then revoke the old one (an old key from the server's environment: remove it there)
   --flush-seconds  seconds between analytics sends (default: the record's, else the framework's ~15)
   --record-share   share (0-1) of new players whose first session is recorded in detail (default: the record's)
+  --inline-secrets write the keys inline again after \`typetorch settings secrets inline off\` (without it, a token
+                   whose secret the record names stays out of the record)
   API keys: ${ADMIN_TOKEN_VAR} (the CLI's admin API key) and ${BACKEND_KEY_VAR} (the fleet API key), from the
   environment or the game repo's .env (never printed, never on a command line). Needs both signing keys and the
   deploy key's DataStore read/create/update scopes. Replaces \`fleet setup\` and \`settings set analytics\` (CLI 0.8).
@@ -189,6 +195,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 	const force = flagBool(args, "force");
 	const request = sinkRequest(args);
 	const ingestFlag = ingestRequest(args);
+	const inlineSecrets = flagBool(args, "inline-secrets");
 
 	// The Open Cloud deploy key first: without it nothing can be written (and a CLI 0.8 env, where TYPETORCH_API_KEY was
 	// the Roblox key, gets the rename hint here before anything is sent to the backend).
@@ -207,8 +214,18 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 	// one's sink, ingest address or key isn't the one checked here.
 	const read = await readSettings(oc, proj.config.universeId);
 	if (read.error) throw new Error(`reading the settings record failed: ${read.error}. Nothing was written`);
-	const current = read.body ?? {};
-	const plan = sinkPlan(request, current);
+	// Addresses we send TYPETORCH_API_KEY / BASIN_SEND_TOKEN to come from the flags or a record that verifies with
+	// typetorch.json's public keys or your key files (audit S1: game code can write the entry). An unverified record
+	// counts as empty here, as it does for the write (which refuses it without --force and drops its fields with it).
+	let localSigner = deps.signer;
+	if (!localSigner) {
+		try {
+			localSigner = loadSigner(proj, signingKeyPaths(proj, args));
+		} catch {}
+	}
+	const current = trustedBody(read, settingsTrust(proj.config, localSigner)) ?? {};
+	if (read.record && current !== read.body) warn("the stored settings record isn't signed by your keys: its addresses are ignored here (typetorch settings status shows why)");
+	const plan = sinkPlan(request, current, inlineSecrets);
 	const ingest = ingestFlag === undefined ? current.backend?.ingest : (ingestFlag ?? undefined);
 
 	// The fleet API key (backendsetup.ts): the record's while it still works here, else TYPETORCH_API_KEY, else a new one.
@@ -227,16 +244,22 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 	// The key a rotation replaces (revoked after the record holds the new one).
 	const replaced = newKey ? (recordHere ? recordKey : creds.key?.value) : undefined;
 	const keyLine = choice.source === "env" ? `fleet key: ${choice.from}` : choice.source === "record" ? `fleet key: the record's (${recordWorks === "yes" ? "still works" : "the server couldn't say"}; kept)` : `fleet key: a new API key ${choice.from} (role fleet)${newKey ? ", replacing the current one" : ""}`;
+	// Servers take the key from the secret the record names, which the CLI can't write: a new key would never reach them
+	// (and a rotation would revoke the one they use).
+	const secretName = current.secrets?.["backend.key"];
+	if (choice.source === "new" && secretName !== undefined) {
+		throw new Error(`game servers read the fleet API key from the Roblox secret ${secretName}, which the CLI can't change. Create a key (typetorch apikeys create <name> --role fleet), put it in that secret (Creator Hub) and in ${settings().dotEnv} as ${BACKEND_KEY_VAR}, then run backend setup${newKey ? " without --new-key and revoke the old key" : " again"}. Nothing was written`);
+	}
 
 	if (dryRun) {
 		const reports: EndpointReport[] = [
 			await checkBackendEndpoint({ url, key: choice.value, admin, requireAdmin: true, requireKey: choice.source !== "new", kernelRules: true, fetch: deps.fetch, parts: plan.sink === "duckdb" ? ["fleet", "analytics"] : ["fleet"] }),
 		];
-		if (plan.sink !== "duckdb") reports.push(await checkAnalyticsEndpoint(plan.sink, { fetch: deps.fetch }));
+		if (plan.sink !== "duckdb") reports.push(await checkAnalyticsEndpoint(plan.sink, { fetch: deps.fetch, tokenInSecret: current.secrets?.["analytics.token"] !== undefined }));
 		if (ingest && choice.value) reports.push(await checkIngestEndpoint({ url: ingest, key: choice.value, fetch: deps.fetch }));
 		enforceEndpoints({ reports, what: "settings.backend", force });
 		const before = current;
-		const next = withBackend(JSON.parse(JSON.stringify(before)) as SettingsBody, { url, key: choice.value ?? "(new fleet key)", analytics: analyticsDials(before, flags) }, { sink: plan.sink, ingest: ingestFlag });
+		const next = withBackend(JSON.parse(JSON.stringify(before)) as SettingsBody, { url, key: choice.value ?? "(new fleet key)", analytics: analyticsDials(before, flags) }, { sink: plan.sink, ingest: ingestFlag, inlineSecrets });
 		const changed = encodeBody(next) !== encodeBody(before);
 		const owners = configOwners(proj.config);
 		if (isJson()) {
@@ -251,7 +274,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 	}
 
 	// Both signing keys first: a PC without them must not make (and revoke) a key on every run.
-	const signer = deps.signer ?? settingsSigner(proj, args);
+	const signer = localSigner ?? settingsSigner(proj, args);
 	// A new key is made only once the address and the admin key answer, so a broken backend gets no stray key.
 	let created: CreatedApiKey | undefined;
 	if (choice.source === "new") {
@@ -282,7 +305,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 		reports = [
 			await checkBackendEndpoint({ url, key, admin, requireAdmin: true, kernelRules: true, fetch: deps.fetch, parts: plan.sink === "duckdb" ? ["fleet", "analytics"] : ["fleet"] }),
 		];
-		if (plan.sink !== "duckdb") reports.push(await checkAnalyticsEndpoint(plan.sink, { fetch: deps.fetch }));
+		if (plan.sink !== "duckdb") reports.push(await checkAnalyticsEndpoint(plan.sink, { fetch: deps.fetch, tokenInSecret: current.secrets?.["analytics.token"] !== undefined }));
 		if (ingest) reports.push(await checkIngestEndpoint({ url: ingest, key, fetch: deps.fetch }));
 		enforceEndpoints({ reports, what: "settings.backend", force });
 
@@ -302,7 +325,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 				raced = true;
 				return undefined;
 			}
-			return withBackend(body, { url, key, analytics: analyticsDials(body, flags) }, { sink: plan.sink, ingest: ingestFlag });
+			return withBackend(body, { url, key, analytics: analyticsDials(body, flags) }, { sink: plan.sink, ingest: ingestFlag, inlineSecrets });
 		};
 		result = await changeSettings({ proj, oc, signer, what: `backend setup ${new URL(url).host}`, noPing: flagBool(args, "no-ping"), checked: ENDPOINT_SECTIONS, fetch: deps.fetch, mutate });
 		if (raced) throw new Error("the settings record's analytics sink, ingest address or fleet key changed while the checks ran (another machine wrote it): nothing was written. Run it again");
@@ -435,9 +458,20 @@ interface SinkPlan {
  * Which analytics sink to write. --analytics basin: the flags' streams (else the record's Basin streams) and
  * BASIN_SEND_TOKEN; --analytics duckdb: the backend; no flag: what the record has (plans/35 B: a Basin sink is kept).
  */
-function sinkPlan(request: SinkRequest, body: SettingsBody): SinkPlan {
+function sinkPlan(request: SinkRequest, body: SettingsBody, inlineSecrets: boolean): SinkPlan {
+	const inSecret = body.secrets?.["analytics.token"] !== undefined;
 	const existing = basinSinkOf(body);
-	if (request === undefined) return existing ? { sink: existing, keep: true, keptFrom: existing } : { sink: "duckdb", keep: true };
+	if (request === undefined) {
+		if (!existing) return { sink: "duckdb", keep: true };
+		// Its token is only in the Secrets Store (settings secrets inline off): --inline-secrets writes it back from the env.
+		if (existing.token === undefined && inSecret) {
+			const token = settings().get(BASIN_SEND_TOKEN_VAR);
+			if (token) registerSecret(token.value);
+			else if (inlineSecrets) throw new Error(`--inline-secrets needs ${BASIN_SEND_TOKEN_VAR} in ${settings().dotEnv} or the environment: the Basin sink's token is only in the Secrets Store, which can't be read back. Nothing was written`);
+			return { sink: token ? { ...existing, token: token.value } : existing, keep: true, keptFrom: existing };
+		}
+		return { sink: existing, keep: true, keptFrom: existing };
+	}
 	if (request === "duckdb") return { sink: "duckdb", keep: false };
 	const events = request.events ?? existing?.events;
 	const recordings = request.recordings ?? existing?.recordings;

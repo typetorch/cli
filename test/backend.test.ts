@@ -271,6 +271,20 @@ describe("backend setup: the fleet API key and the owners (keys only)", () => {
 		expect(fromEnv.out).toContain("the old fleet key came from the server's environment");
 	});
 
+	test("the record takes the key from a Roblox secret: a new key is refused before one is made", async () => {
+		const proj = project({}, ADMIN_ONLY);
+		const cloud = fakeDataStoreCloud();
+		const server = fakeServer({ users: [] });
+		const signer = newSigner();
+		await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		await run(proj, () => settingsCommand(parseArgs(["secrets", "set", "backend.key", "tt_key"], settingsFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		expect(bodyOf(cloud).secrets["backend.key"]).toBe("tt_key");
+		const rotated = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		expect(rotated.error?.message).toContain("from the Roblox secret tt_key");
+		expect(server.keys).toHaveLength(1);
+		expect(server.keys[0].revoked).toBe(false);
+	});
+
 	test("a failed check after the key was made revokes it again; nothing is written", async () => {
 		const proj = project({}, ADMIN_ONLY);
 		const cloud = fakeDataStoreCloud();

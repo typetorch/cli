@@ -106,6 +106,8 @@ export class OpenCloud {
 	/** One request; never throws for HTTP errors (see `call`). Retries 429, 5xx and network errors when allowed. */
 	async request(method: string, path: string, options: RequestOptions = {}): Promise<ApiResponse> {
 		const url = path.startsWith("http") ? path : `${API}${path}`;
+		// The key only ever goes to Open Cloud (audit S7): an absolute URL elsewhere is a bug, refused before sending.
+		if (new URL(url).origin !== new URL(API).origin) throw new Error(`refusing to send the Open Cloud key to ${new URL(url).host}`);
 		const headers: Record<string, string> = { "x-api-key": this.apiKey, ...(options.headers ?? {}) };
 		let body = options.body;
 		if (options.json !== undefined) {
@@ -146,7 +148,7 @@ export class OpenCloud {
 				return { status: response.status, ok: response.ok, body: parsed, text, headers: response.headers };
 			} catch (error) {
 				lastError = error;
-				debug(`${method} ${path} failed: ${error}`);
+				debug(redact(`${method} ${path} failed: ${error}`));
 				if (attempt < attempts) await sleep(500 * 2 ** (attempt - 1));
 			}
 		}

@@ -23,6 +23,7 @@ import {
 import { keyFingerprint, type DualSigner } from "../signing.ts";
 import { DS_READ_SCOPE, DS_WRITE_SCOPES } from "../seqstore.ts";
 import { KEY_FILE_FLAGS, loadSignerOrExplain, openCloud, project, signingKeyPaths } from "./common.ts";
+import { secretsCommand } from "./secrets.ts";
 
 export const settingsFlags = { "dry-run": "boolean", force: "boolean", "no-ping": "boolean", ...KEY_FILE_FLAGS } as const;
 
@@ -31,6 +32,7 @@ typetorch settings get [field | game.<key>]
 typetorch settings set game.<key> <json | ->       (- reads the JSON from stdin)
 typetorch settings unset game.<key> | backend | fleet | analytics
 typetorch settings push                            (defaultBranch, channels and dev access from typetorch.json)
+typetorch settings secrets [status | set | unset | inline off]   (tokens in the Roblox Secrets Store: settings secrets --help)
   [--dry-run] [--force] [--no-ping] [--key-file <path>] [--fallback-key-file <path>]
 
   Kernel 0.3.8 reads ONE settings record from the game's DataStore (TypeTorch / settings), signed with both prod keys:
@@ -187,6 +189,7 @@ export async function settingsCommand(
 	deps: { oc?: Pick<OpenCloud, "request" | "publishMessage">; signer?: DualSigner; stdin?: () => Promise<string>; now?: () => Date; fetch?: typeof fetch } = {},
 ) {
 	const [sub, path, valueArg, extra] = args.positionals;
+	if (sub === "secrets") return secretsCommand(args, deps);
 	if (extra !== undefined) throw new UsageError(`unexpected argument "${extra}"`);
 	if (sub === "set" && path === "analytics") throw new UsageError(MOVED_TO_BACKEND_SETUP("settings set analytics"));
 	const proj = project(args);
@@ -248,7 +251,7 @@ export async function settingsCommand(
 		return;
 	}
 
-	if (sub !== "set" && sub !== "unset" && sub !== "push") throw new UsageError(`unknown settings subcommand "${sub ?? ""}" (status, get, set, unset, push)`);
+	if (sub !== "set" && sub !== "unset" && sub !== "push") throw new UsageError(`unknown settings subcommand "${sub ?? ""}" (status, get, set, unset, push, secrets)`);
 	let mutate: (body: SettingsBody) => SettingsBody | undefined;
 	let what: string;
 	if (sub === "push") {

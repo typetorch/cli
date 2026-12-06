@@ -3,7 +3,7 @@
  * report their sync state and Studio's Output here; the CLI's subcommands read status and logs and stop the server.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import {
 	COMMAND_KINDS,
 	CONTROL_PORTS,
@@ -22,7 +22,7 @@ import { ClaudeError, type ClaudeBridge } from "./claude.ts";
 import { serveClaudeStream } from "./claude-stream.ts";
 import { acceptWebSocket, refuseUpgrade, type WebSocketConnection } from "./ws.ts";
 import type { Socket } from "node:net";
-import type { Pairing } from "./pairing.ts";
+import { DEVICE_HEADER, HUB_HEADER, USER_HEADER } from "./remote.ts";
 import { safeText } from "../httphints.ts";
 
 /** Lines kept per source group (serve's own children, Studio). */
@@ -77,8 +77,12 @@ export interface ControlHandlers {
 	jobs?: JobRunner;
 	/** The hot assets the lockfile knows (GET /tt/assets). */
 	assets?: () => unknown;
-	/** Devices paired for --remote (absent without it). */
-	pairing?: Pairing;
+	/**
+	 * --remote: the secret this serve gave the hub at registration (hub.ts). A request carrying it in X-TypeTorch-Hub is
+	 * a paired device's, forwarded by the hub (remote.ts), with its label and bound user in X-TypeTorch-Device / -User.
+	 * Absent (no --remote): any X-TypeTorch-Hub header is refused.
+	 */
+	hubSecret?: () => string | undefined;
 	/** The plugin's Claude tab (claude.ts; absent in tests that don't need it). */
 	claude?: ClaudeBridge;
 }
@@ -274,8 +278,9 @@ export class ControlServer {
 	 * A WebSocket upgrade: only `/tt/claude/stream` (claude-stream.ts). Local callers pass the same checks as HTTP and
 	 * name their user (`?user=`); a paired device (remote.ts checked its token) streams as the user it paired with.
 	 */
-	upgrade(req: IncomingMessage, socket: Socket, head: Buffer, remote?: { userId?: number }) {
+	upgrade(req: IncomingMessage, socket: Socket, head: Buffer) {
 		try {
+			const remote = this.fromHub(req);
 			this.checkRequest(req, remote !== undefined);
 			const url = new URL(req.url ?? "/", "http://127.0.0.1");
 			if (url.pathname !== "/tt/claude/stream") throw new HttpError(404, "Not Found");
@@ -293,15 +298,35 @@ export class ControlServer {
 	}
 
 	/**
-	 * A request a paired device sent through the remote gateway (remote.ts checked its token): REMOTE_ROUTES only, and
-	 * its plugin ids live under `remote/<device>/` so they can't take over a local Studio's.
+	 * A paired device's request, forwarded by the serve hub (remote.ts checked its token and grant): the hub's header
+	 * must carry this serve's forward secret, or the request is refused. Fails closed: a wrong or unexpected
+	 * X-TypeTorch-Hub is a 403, never a local call. Undefined: no hub header (a local caller).
 	 */
-	handleRemote(req: IncomingMessage, res: ServerResponse, device: string, userId?: number) {
-		return this.handle(req, res, device, userId);
+	private fromHub(req: IncomingMessage): { device: string; userId?: number } | undefined {
+		const given = req.headers[HUB_HEADER];
+		if (given === undefined) return undefined;
+		const secret = this.handlers.hubSecret?.();
+		const a = Buffer.from(typeof given === "string" ? given : "", "utf8");
+		const b = Buffer.from(secret ?? "", "utf8");
+		if (!secret || a.length !== b.length || !timingSafeEqual(a, b)) throw new HttpError(403, "bad hub secret");
+		const device = req.headers[DEVICE_HEADER];
+		if (typeof device !== "string" || !/^[\w .-]{1,60}#[0-9a-f]{6}$/.test(device)) throw new HttpError(403, "bad device label");
+		const user = req.headers[USER_HEADER];
+		if (user === undefined) return { device };
+		const userId = typeof user === "string" && /^\d{1,16}$/.test(user) ? Number(user) : 0;
+		if (!Number.isSafeInteger(userId) || userId <= 0) throw new HttpError(403, "bad device user");
+		return { device, userId };
 	}
 
-	private async handle(req: IncomingMessage, res: ServerResponse, remote?: string, remoteUser?: number) {
+	/**
+	 * A device's request (see fromHub): REMOTE_ROUTES only, and its plugin ids live under `remote/<device>/` so they can't
+	 * take over a local Studio's.
+	 */
+	private async handle(req: IncomingMessage, res: ServerResponse) {
 		try {
+			const hub = this.fromHub(req);
+			const remote = hub?.device;
+			const remoteUser = hub?.userId;
 			this.checkRequest(req, remote !== undefined);
 			const url = new URL(req.url ?? "/", "http://127.0.0.1");
 			if (remote !== undefined && !REMOTE_ROUTES.has(`${req.method} ${url.pathname}`)) throw new HttpError(403, "not available to a remote Studio");
@@ -312,9 +337,12 @@ export class ControlServer {
 					if (typeof id !== "string" || id.length === 0 || id.length > 64) throw new HttpError(400, "id: expected a string");
 					return prefix + id;
 				};
-				if (body && "id" in (body as Record<string, unknown>)) (body as Record<string, unknown>).id = own((body as Record<string, unknown>).id);
+				// Plugin ids only: a Claude route's body.id is the dev-server's prompt id (owned per Roblox user there), and a
+				// prefixed one 404s (audit 2026-12-05, C2).
+				const plugin = url.pathname.startsWith("/tt/plugin/");
+				if (plugin && body && "id" in (body as Record<string, unknown>)) (body as Record<string, unknown>).id = own((body as Record<string, unknown>).id);
 				const id = url.searchParams.get("id");
-				if (id && url.pathname.startsWith("/tt/plugin/")) url.searchParams.set("id", String(own(id)));
+				if (id && plugin) url.searchParams.set("id", String(own(id)));
 				if (url.pathname === "/tt/plugin/hello" && body) (body as Record<string, unknown>).remote = remote;
 			}
 			const gone = new AbortController();
@@ -420,22 +448,6 @@ export class ControlServer {
 			}
 			case "POST /tt/plugin/hello":
 				return this.pluginHello(body ?? {});
-			case "POST /tt/remote/code": {
-				const url = body?.url === undefined ? undefined : str(body.url, "url", 300);
-				const userId = body?.userId;
-				if (userId !== undefined && (typeof userId !== "number" || !Number.isSafeInteger(userId) || userId <= 0)) throw new HttpError(400, "userId: expected a Roblox user id");
-				try {
-					return this.pairing().newCode(url, userId);
-				} catch (error) {
-					throw new HttpError(400, (error as Error).message);
-				}
-			}
-			case "GET /tt/remote/devices":
-				return { devices: this.pairing().list() };
-			case "POST /tt/remote/revoke": {
-				const name = body?.name === undefined ? undefined : str(body.name, "name", 60);
-				return { revoked: this.pairing().revoke(name) };
-			}
 			case "POST /tt/plugin/state": {
 				const studio = this.touch(str(body?.id, "id", 140));
 				const status = str(body?.status, "status", 20);
@@ -499,10 +511,6 @@ export class ControlServer {
 		}
 	}
 
-	get pairingStore(): Pairing | undefined {
-		return this.handlers.pairing;
-	}
-
 	private claude(): ClaudeBridge {
 		if (!this.handlers.claude) throw new HttpError(404, "no Claude here");
 		return this.handlers.claude;
@@ -520,11 +528,6 @@ export class ControlServer {
 		const user = typeof given === "string" ? Number(given) : given;
 		if (typeof user !== "number" || !Number.isSafeInteger(user) || user <= 0) throw new HttpError(400, "user: expected a Roblox user id");
 		return user;
-	}
-
-	private pairing(): Pairing {
-		if (!this.handlers.pairing) throw new HttpError(404, "typetorch serve runs without --remote");
-		return this.handlers.pairing;
 	}
 
 	private pluginHello(body: Record<string, unknown>) {

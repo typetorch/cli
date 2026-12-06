@@ -9,7 +9,8 @@
  * Deploys hold `deploy.lock` in the state dir from choosing the seq until the deployment is logged, so two deploys
  * from one machine (the dev's terminal and remote-claude) never take the same seq.
  */
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { expandPath, settings, type Settings } from "./env.ts";
@@ -30,6 +31,31 @@ export class LockError extends Error {
 
 /** `typetorch assets sync` holds this one while it uploads and writes the lockfile (deploys keep `deploy.lock`). */
 export const ASSETS_SYNC_LOCK = "assets-sync.lock";
+
+/**
+ * Removes the lock at `file` only if it is still the stale one that was judged (its text is `holder`; every lock's text
+ * holds its pid and creation time). Two runs that saw the same stale lock used to both delete "it", the second one
+ * deleting the lock the first had just made (audit 2026-12-05, C5). Now each moves the file aside atomically first; a
+ * run that moved a live lock puts it back (a hard link, which never replaces a newer lock) and retries.
+ */
+export function removeStaleLock(file: string, holder: string): void {
+	const aside = `${file}.stale-${process.pid}-${randomBytes(4).toString("hex")}`;
+	try {
+		renameSync(file, aside);
+	} catch {
+		return; // gone already: another run took it over
+	}
+	let moved: string | undefined;
+	try {
+		moved = readFileSync(aside, "utf8");
+	} catch {}
+	if (moved !== holder) {
+		try {
+			linkSync(aside, file);
+		} catch {}
+	}
+	rmSync(aside, { force: true });
+}
 
 /**
  * Runs `fn` while holding the state dir's deploy lock (or `options.file`). Waits up to `waitMs` for another holder; a
@@ -64,7 +90,7 @@ export async function withStateLock<T>(
 			}
 			if (age > staleMs) {
 				debug(`taking over a stale ${file} (${Math.round(age / 1000)} s old): ${holder}`);
-				rmSync(file, { force: true });
+				removeStaleLock(file, holder);
 				continue;
 			}
 			if (Date.now() - started > waitMs) {

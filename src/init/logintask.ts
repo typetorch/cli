@@ -35,12 +35,35 @@ function xml(text: string): string {
 	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-/** systemd quoting for one argument. */
+/** systemd quoting for one argument; `%` starts a specifier there, so it is doubled. */
 function unitArg(text: string): string {
-	return /[\s"\\]/.test(text) ? `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : text;
+	const escaped = unitText(text);
+	return /[\s"\\]/.test(escaped) ? `"${escaped.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : escaped;
+}
+
+/** A value in a unit file outside quotes (a path after `append:`): `%` doubled. */
+function unitText(text: string): string {
+	return text.replace(/%/g, "%%");
+}
+
+/** `%` doubled: a .cmd file expands %NAME% even inside quotes. */
+function cmdText(text: string): string {
+	return text.replace(/%/g, "%%");
+}
+
+/**
+ * The paths go into unit files, plists and .cmd/.vbs scripts: a line break would start a new line (a new directive or
+ * command) in each of them, and a `"` would end a quoted .cmd/.vbs argument. Refused (audit 2026-12-05, S6).
+ */
+function checkPaths(o: LoginTaskOptions) {
+	for (const [name, value] of [["the game folder", o.gameDir], ["Bun's path", o.bun], ["PATH", o.path]] as const) {
+		if (/[\r\n]/.test(value)) throw new Error(`${name} holds a line break: a login task can't be written for it`);
+		if (o.platform === "win32" && name !== "PATH" && value.includes('"')) throw new Error(`${name} holds a double quote: a login task can't be written for it`);
+	}
 }
 
 export function loginTask(o: LoginTaskOptions): LoginTask {
+	checkPaths(o);
 	// Paths follow the target OS, not the OS running the CLI (so tests and previews are stable everywhere).
 	const join = o.platform === "win32" ? win32.join : posix.join;
 	const log = join(o.gameDir, BACKEND_LOG_FILE);
@@ -58,8 +81,8 @@ export function loginTask(o: LoginTaskOptions): LoginTask {
 			`ExecStart=${unitArg(o.bun)} run typetorch backend run`,
 			"Restart=on-failure",
 			"RestartSec=10",
-			`StandardOutput=append:${log}`,
-			`StandardError=append:${log}`,
+			`StandardOutput=append:${unitText(log)}`,
+			`StandardError=append:${unitText(log)}`,
 			"",
 			"[Install]",
 			"WantedBy=default.target",
@@ -106,7 +129,7 @@ export function loginTask(o: LoginTaskOptions): LoginTask {
 	return {
 		describe: `a hidden launcher in your Startup folder (${vbs})`,
 		files: [
-			{ path: cmd, content: `@echo off\r\ncd /d "${o.gameDir}"\r\n"${o.bun}" run typetorch backend run >> "${log}" 2>&1\r\n` },
+			{ path: cmd, content: `@echo off\r\ncd /d "${cmdText(o.gameDir)}"\r\n"${cmdText(o.bun)}" run typetorch backend run >> "${cmdText(log)}" 2>&1\r\n` },
 			// Window style 0: no console window.
 			{ path: vbs, content: `CreateObject("WScript.Shell").Run """${cmd}""", 0, False\r\n` },
 		],

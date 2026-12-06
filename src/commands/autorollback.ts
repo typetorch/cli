@@ -1,13 +1,17 @@
 /**
  * The automatic rollback `--wait` runs when a deploy's failures cross the threshold (fleet.ts `rollbackDecision`;
  * user decision 2026-10-05, replacing "never roll back by itself"):
- *   1. pick the previous artifact: the deploy's `from` (the head it replaced), else the newest earlier different one;
+ *   1. pick the previous artifact: the deploy's `from` (the head it replaced), else the newest earlier different one,
+ *      from the live history (livehead.ts: the DataStore heads and deployments, this machine's log as the fallback);
  *   2. post a critical `auto_rollback` alert to the fleet API (ingest token), or print it without one;
  *   3. at a terminal, a 10 s notice ("Ctrl+C keeps the new build"); without one, no wait;
- *   4. the same release path as `typetorch rollback` (release.ts, action "rollback"): signed with both keys on a
+ *   4. after the notice, the branch head is read again: a deploy that landed meanwhile (someone else's fix) stops the
+ *      rollback ("superseded"), and the release itself is a compare-and-set on the failed deploy's head;
+ *   5. the same release path as `typetorch rollback` (release.ts, action "rollback"): signed with both keys on a
  *      prod-channel branch (the deployer's PC holds them); the reason goes on the deployment line (`autoRollback`)
  *      and, when the deploy came from a proposal, as an `auto_rollback` proposal event;
- *   5. then waits for the rollback's own reports (no second automatic rollback).
+ *   6. then waits for the rollback's own reports (no second automatic rollback).
+ * Below a one-way deploy's data floor it never goes (no --force-data here); a one-way deploy itself never gets here.
  * The approval policy isn't asked again: the person who approved the deploy chose --wait with auto-rollback.
  */
 import { appendProposalEvent } from "../proposals.ts";
@@ -22,9 +26,11 @@ import type { Channel } from "../naming.ts";
 import type { OpenCloud } from "../opencloud.ts";
 import { progress } from "../progress.ts";
 import type { DualSigner } from "../signing.ts";
-import { projectStateDir, readHistory, signerFor } from "./common.ts";
+import { projectStateDir, signerFor } from "./common.ts";
+import { DataFloorError } from "../floor.ts";
+import { describeHead, HeadMovedError, liveHistory, readLiveHead } from "../livehead.ts";
 import type { AutoRollbackHook } from "./fleet.ts";
-import { release, type ReleaseResult } from "./release.ts";
+import { MissingScopesError, release, type ReleaseResult } from "./release.ts";
 
 export const ROLLBACK_NOTICE_SECONDS = 10;
 
@@ -72,7 +78,9 @@ export function autoRollbackHook(input: AutoRollbackInput, threshold: number): A
 		threshold,
 		run: async ({ reason }) => {
 			const { proj, deployed } = input;
-			const history = await readHistory(proj);
+			const live = await liveHistory(proj, input.oc);
+			if (!live.live) warn(`auto-rollback: the live history couldn't be read (${live.error ?? "unknown"}); choosing from this machine's log only`);
+			const history = live.history;
 			const target =
 				(deployed.fromAssetId !== undefined ? matchDeployment(history.rows.filter((d) => d.assetId === deployed.fromAssetId), String(deployed.fromAssetId), deployed.branch) : undefined) ??
 				previousDifferent(history.rows, deployed.branch, deployed);
@@ -93,12 +101,26 @@ export function autoRollbackHook(input: AutoRollbackInput, threshold: number): A
 				info(bold(`kept #${deployed.seq} ${deployed.artifactId} on ${deployed.branch} (Ctrl+C); roll back later with: typetorch rollback --branch ${deployed.branch} --to ${target.artifactId}`));
 				return { rolledBack: false, kept: true };
 			}
+			// Superseded: someone deployed (a fix, a rollback of their own) while the deploy was failing or during the notice.
+			const now = await readLiveHead(input.oc, proj, deployed.branch);
+			if (now.readable && now.head && (now.head.seq !== deployed.seq || now.head.assetId !== deployed.assetId) && now.head.seq > deployed.seq) {
+				const stopped = `${deployed.branch} moved to ${describeHead(now.head)} after #${deployed.seq}`;
+				warn(`auto-rollback stopped: ${stopped}; nothing changed (the newer deploy is left alone)`);
+				return { rolledBack: false, stopped };
+			}
+			if (!now.readable) warn(`auto-rollback: the live head couldn't be read again (${now.error ?? "unknown"}); rolling back without the superseded check`);
 			const signer = input.branchChannel === "prod" ? (input.signer ?? signerFor(proj, "prod", input.keyPaths)) : undefined;
-			const result = await release({
+			let result: ReleaseResult;
+			try {
+				result = await release({
 				proj,
 				oc: input.oc,
 				history,
 				action: "rollback",
+				// Compare-and-set on the failed deploy: a deploy landing between the re-read and the write stops it too.
+				expected: { seq: deployed.seq, assetId: deployed.assetId, artifactId: deployed.artifactId, commit: deployed.commit },
+				// The rollback is the safety action: it goes out by message even when the head can't be stored.
+				allowNotDurable: true,
 				branch: deployed.branch,
 				artifact: {
 					artifactId: target.artifactId,
@@ -123,7 +145,12 @@ export function autoRollbackHook(input: AutoRollbackInput, threshold: number): A
 					...(target.sha256 ? { sha256: target.sha256 } : {}),
 					...(target.protocolHash ? { protocolHash: target.protocolHash } : {}),
 				},
-			});
+				});
+			} catch (error) {
+				if (!(error instanceof HeadMovedError || error instanceof DataFloorError || error instanceof MissingScopesError)) throw error;
+				warn(`auto-rollback stopped: ${error.message}`);
+				return { rolledBack: false, stopped: error.message };
+			}
 			if (deployed.proposalId) appendProposalEvent(projectStateDir(proj), { event: "auto_rollback", id: deployed.proposalId, seq: result.entry.seq, reason: reason.slice(0, 300) });
 			info(red(bold(`rolled back #${deployed.seq} ${deployed.branch}: #${result.entry.seq} -> ${target.artifactId} (asset ${target.assetId})`)));
 			await input.waitAfter?.(result);

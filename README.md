@@ -88,6 +88,8 @@ By hand, a game repo has `typetorch.json` next to `default.project.json`:
   // optional safety thresholds (see "Health window and auto-rollback settings"):
   "health": { "errors": 3, "window": 30, "rollback": true, "dev": { "rollback": false } },
   "autoRollback": { "failedPct": 20 },
+  // optional: the player data format's version; a raise above the branch's floor makes a deploy one-way (see "One-way deploys")
+  "dataVersion": 0,
   // optional: the place's backup build (see "Backup build"); these are the defaults
   "backup": { "refresh": "auto", "healthyHours": 3 },
   // optional: "goblox" (needs `bun add -d goblox`) | "rbxtsc"; unset: goblox when installed, else rbxtsc (see "Compiler")
@@ -182,7 +184,7 @@ it never loaded only `sigF` counts (rules: [Prod signing](https://github.com/typ
 | Key file (plaintext JSON, no passphrase: keep it safe and backed up) | `~/.config/typetorch/keys/<universeId>.key` | `~/.config/typetorch/keys/<universeId>.fallback.key` |
 | Other path | `--key-file` or `TYPETORCH_KEY_FILE` | `--fallback-key-file` or `TYPETORCH_FALLBACK_KEY_FILE` |
 | Where servers get the public key | the **key asset** (a group-owned Model with `PublicKeys` / `RevokedKeys` attributes; its id is stamped on the kernel as `KeyAssetId`) | baked into the place as `FallbackPublicKey` |
-| Replace it | `typetorch keys rotate` (no restart; re-signs the live prod heads) | `typetorch keys init --fallback --force`, then `typetorch kernel deploy` |
+| Replace it | `typetorch keys rotate`, then `keys rotate --finish` (two phases, no restart; re-signs the live prod heads and settings) | `typetorch keys init --fallback --force`, then `typetorch kernel deploy` |
 
 **Set up once, in this order:**
 1. `typetorch keys init`: the main key file, `signingPublicKeys`, and the key asset (created through Open Cloud with
@@ -196,12 +198,30 @@ it never loaded only `sigF` counts (rules: [Prod signing](https://github.com/typ
 5. `typetorch doctor`: both key files exist and match typetorch.json, the key asset (Approved, right owner, same
    lists) and the place's kernel attributes; any mismatch is a warning.
 
-**Recovery:** a lost or leaked main key: `typetorch keys rotate`. The key asset trusts only the new key and revokes
-the old one, `TypeTorch/rekey` tells servers to re-read it, and then each prod-channel branch's live head is
-**re-signed**: the same artifact and asset as a fresh signed message with a new seq and `r` = `"resign"` (servers
-update the head, no swap), through the approval policy like any prod publish. `typetorch keys resign` does only that
-step (to retry it). A leaked or lost fallback key: `typetorch keys init --fallback --force` (adds the old key to the
-key asset's RevokedKeys first, then makes a new pair), then `typetorch kernel deploy`.
+**Recovery:** a lost main key: `typetorch keys rotate`, in two phases so no server ever holds a key list that
+refuses what is live:
+1. `typetorch keys rotate`: the key asset gets a version trusting the old key(s) AND a new one (nothing revoked). Until
+   Roblox approves that version the old key keeps signing and the new one waits in `<key file>.new` (run it again). Then the key
+   file is replaced, `TypeTorch/rekey` tells servers to re-read it, and after `--propagation-wait` seconds (default 60:
+   the hint's rate limit plus the asset's load lag) each prod-channel branch's **live** head (the kernel's DataStore
+   `heads`) is **re-signed** with the new key: the same artifact and asset as a fresh signed message with a new seq and
+   `r` = `"resign"` (servers update the head, no swap), through the approval policy like any prod publish. The settings
+   record is re-signed too. A live head is re-signed only when the project's keys made it (`sigF` by the fallback key
+   AND `sig` by a trusted main key): an unsigned, forged or game-written head is skipped with a warning (the newest
+   signed head in its `prev` list or this machine's log is re-signed instead) and never blocks the rotation.
+2. `typetorch keys rotate --finish`: waits for the key asset's moderation, re-signs whatever still isn't (a re-run only
+   does what is left: heads already signed with the new key are "current"), reads the live heads and settings again,
+   and only when none is still signed with the old key does the key asset trust only the new key and revoke the old
+   one (rekey hint again). Otherwise it stops with both keys still trusted (nothing is broken) and says what is left.
+
+`typetorch keys rotate --revoke-now` is the one-step order for a **leaked** main key: trust only the new key and revoke
+the old one first, then re-sign. Until the re-signs land, servers that reload the key asset refuse the old-signed heads
+and settings, and booting servers fall back to the BootstrapHeads build. Re-signing then trusts a head only with the
+fallback key's `sigF`, which a leaked main key can't make. `typetorch keys resign` re-signs the live heads and the
+settings record with the current keys (to retry a step). A leaked or lost fallback key: `typetorch keys init --fallback
+--force` (adds the old key to the key asset's RevokedKeys first, then makes a new pair), then `typetorch kernel deploy`.
+The rotation was checked against the kernel's Signing and Settings code under Lune (`test/kernel-rotation.test.ts`),
+not yet on Roblox.
 
 **Signed pins (A/B experiments on prod):** `typetorch pin <artifact> --branch <b> (--servers <jobId,...> | --pct
 <1-99>)` and `typetorch pin --unpin --branch <b> (--servers ... | --all)` publish `TypeTorch/pin` (kernel 0.2.3 fields)
@@ -221,10 +241,10 @@ show whether signing is ready, with placeholders instead of real signatures. Any
 | `typetorch init [--dir <folder>] [--phase <name>] [--answers <file>] [--agent] [--teardown]` | the guided setup, from an empty folder to a live game (see "Setup"); `--agent` prints `AGENT_PROMPT.md` again; `--teardown` removes the backend step 6 installed (asks first; its data only when you say so) |
 | `typetorch build [--branch <b>] [--channel prod\|dev] [--clean] [--no-minify]` | writes `src/shared/build.ts`, runs the compiler (goblox when installed, else rbxtsc; `bun run build` if the repo has a build script), and rojo-builds `.typetorch/payload.rbxm` with the identity stamped on the root; checks it holds only Folders and ModuleScripts; writes `.typetorch/payload.json`. `--clean`: `git clean -fdX` out/ and include/ first, then restore the build cache |
 | `typetorch upload [--branch <b>] [--channel prod\|dev] [--no-build] [--no-minify] [--moderation-timeout <s>]` | clean build, upload as a new Model asset, wait for moderation; no deploy (then `promote` it) |
-| `typetorch deploy [--branch] [--channel] [--no-build] [--no-minify] [--dry-run] [--message <text>] [--force] [--propose] [--proposed-by <who>] [--moderation-timeout <s>] [--test] [--skip-test <reason>] [--wait [s]] [--no-wait] [--no-auto-rollback] [--rollback-at <pct>] [--rollout <1-99>]` | clean build, upload, wait until Approved, log "uploaded"; the cloud test (always for prod-channel branches); then approve here (a person at a terminal) or write a proposal; on approval: deploy message, durable head, log "published"; then (prod: by default) wait for the servers' reports. Per-stage timings |
+| `typetorch deploy [--branch] [--channel] [--no-build] [--no-minify] [--dry-run] [--message <text>] [--force] [--propose] [--proposed-by <who>] [--moderation-timeout <s>] [--test] [--skip-test <reason>] [--wait [s]] [--no-wait] [--no-auto-rollback] [--rollback-at <pct>] [--rollout <1-99>] [--one-way] [--force-data] [--replace-live]` | clean build, upload, wait until Approved, log "uploaded"; the cloud test (always for prod-channel branches); then approve here (a person at a terminal) or write a proposal; on approval: durable head (compare-and-set), log "published", deploy message; then (prod: by default) wait for the servers' reports. Per-stage timings. Prod: the stale-checkout guard (`--replace-live`); `--one-way`: see "Live ops" |
 | `typetorch deploy --widen <1-100> [--branch]` | re-send the branch's live deploy (same seq) to more servers; dev-channel branches only (see "Rollouts") |
-| `typetorch promote <branch> <artifactId\|assetId\|#seq\|commit> [--force] [--dry-run] [--test] [--skip-test <reason>] [--wait [s]] [--rollout <1-99>]` | point a branch at an already uploaded, approved payload (from the deployments or `uploads.jsonl`) with a new seq; no rebuild. A prod-channel branch only takes prod-channel artifacts, even with `--force` ("rebuild for prod"). `promote <artifact> <branch>` works too when only the second is a known branch |
-| `typetorch rollback [--branch] [--to <commit\|artifactId\|assetId\|#seq>] [--force] [--dry-run] [--message <text>] [--propose] [--test] [--wait [s]]` | point the branch at an earlier, already approved asset (no build or upload) and tell its servers; no cloud test unless `--test` (it is an earlier build) |
+| `typetorch promote <branch> <artifactId\|assetId\|#seq\|commit> [--force] [--force-data] [--dry-run] [--test] [--skip-test <reason>] [--wait [s]] [--rollout <1-99>]` | point a branch at an already uploaded, approved payload (from the deployments or `uploads.jsonl`) with a new seq; no rebuild. A prod-channel branch only takes prod-channel artifacts, even with `--force` ("rebuild for prod"). `promote <artifact> <branch>` works too when only the second is a known branch |
+| `typetorch rollback [--branch] [--to <commit\|artifactId\|assetId\|#seq>] [--force] [--force-data] [--dry-run] [--message <text>] [--propose] [--test] [--wait [s]]` | point the branch at an earlier, already approved asset (no build or upload) and tell its servers; chooses from the live history (the DataStore heads and deployments plus this machine's log); no cloud test unless `--test` (it is an earlier build) |
 | `typetorch deployments [--branch] [--limit n]` | deployment history with git identity; `*` = each branch's live head; lists uploads that never went out |
 | `typetorch branch ls` | branches (the kernel's DataStore heads and this machine's log), channels, heads, signed or not, live servers per branch; warns from 28 of the kernel's 32 stored branches |
 | `typetorch branch rm <branch>` | removes a dev branch's head from the DataStore heads (y/N or `--yes`; `--dry-run`). Refuses the default and prod-channel branches, a branch live servers run (the fleet API; without it only with `--force`), and a head that changed meanwhile. Servers' MemoryStore copy keeps it until it expires (up to 45 days) |
@@ -247,20 +267,22 @@ show whether signing is ready, with placeholders instead of real signatures. Any
 | `typetorch backend run [--backend-dir <checkout>] [--port <n>] [--cloudflared <path>]` | the backend on this PC behind a Cloudflare quick tunnel (no account): starts the backend checkout's server (default port 8787) with `TYPETORCH_ADMIN_TOKEN` (and `TYPETORCH_API_KEY` when set: an older backend needs it to start), opens the tunnel and runs `backend setup --url <tunnel>` each time the tunnel's address changes; restarts either when it drops. `init` sets it up (`.typetorch/backend.json`) and registers it as a login task; the current address is in `.typetorch/backend-run.json` |
 | `typetorch backend bless` | removed (2026-12-06): prints one line. Who may do what on the backend is users, roles and API keys only: sign in with Roblox (`typetorch users` lists who may) or use an API key |
 | `typetorch report <seq\|artifact\|latest> [--branch]` | what the servers did with one deploy; exits 1 when one failed or rolled back (see "Fleet") |
-| `typetorch keys init [--key-file]` / `keys init --fallback [--force] [--yes]` / `keys rotate [--yes]` / `keys resign` | the signing keys: see "Signing prod deploys" |
+| `typetorch keys init [--key-file]` / `keys init --fallback [--force] [--yes]` / `keys rotate [--yes] [--propagation-wait <s>]` / `keys rotate --finish` / `keys rotate --revoke-now` / `keys resign` | the signing keys: see "Signing prod deploys" |
 | `typetorch apikeys create <name> --role <role>[,<role>...] [--expires-days <1-3650>]` / `apikeys list [--all]` / `apikeys edit <id> --role <role>[,...]` / `apikeys regenerate <id\|name> [--keep-old <hours>]` / `apikeys revoke <id>` (also `typetorch keys create` / `list` / `edit` / `revoke`) | named API keys on the backend, each with one or more roles, with `TYPETORCH_ADMIN_TOKEN` (the backend checks `access:manage`): for tools that must not hold the admin key (a support bot reading one player's rows; an MCP server or LLM agent gets an API key with the `viewer` role). Built-in roles: `fleet` (send game data) and `admin` (everything), both fixed; `viewer` (read the explorer, run SQL), `analyst`, `support`, `lookup`, which can be edited; custom ones from `typetorch roles`. `game` (the older name) is `fleet`; the CLI 0.19 form `keys create --name <name> --role <role> --expires 90d` still works. `create` prints the key `ttk_<id>_<secret>` ONCE (`--json`: in `key`) and never writes it anywhere; `list` shows id, name, roles, expiry, last use, built-in / revoked, and the keys the server got from its environment (an older backend shows them as built-in `env:*` keys) in plain words; `edit` replaces a key's roles (the key string stays); `regenerate` replaces a lost or leaked key with a new one (new id, same name, roles and expiry), printed once like `create`'s: the old value stops at once, or `--keep-old` hours later (0-168); the CLI's own key needs `--keep-old` 1 or more (put the new one in `TYPETORCH_ADMIN_TOKEN` yourself), the game servers' fleet key is better rotated with `backend setup --new-key`, and a backend without the route is named as such; `revoke` ends one at once (an older backend's built-in `env:*` keys are changed in its environment instead). The game servers' fleet key is rotated with `backend setup --new-key`. An older backend (no roles yet, it answers 404 on `/v1/admin/roles`) takes one of `fleet`, `lookup`, `support`, `analyst`, `admin` per key and can't change a key's roles: the CLI says so (no key is made) |
 | `typetorch roles list` / `roles create <name> --permissions <perm>[,...] [--description <text>]` / `roles edit <name> [--permissions ...] [--description ...]` / `roles delete <name>` | the backend's roles (a role = a set of permissions), with `TYPETORCH_ADMIN_TOKEN`: `list` shows every role (built-in: `admin` and `fleet` fixed, the others editable), its permissions and how many keys and users have it, then every permission in words; custom roles are created, edited (permissions replaced) and deleted (only when no key or user has them). Nobody can give permissions they don't hold: the backend's reason is shown |
 | `typetorch users list` / `users add <UserId\|username> --role <role>[,...] [--note <text>]` / `users edit <UserId\|username> [--role ...] [--note ...]` / `users remove <UserId\|username>` | Roblox users who may Sign in with Roblox on the backend (explorer, app) and their roles, with `TYPETORCH_ADMIN_TOKEN`. A username is looked up on the backend (`GET /v1/identity?name=`), which only knows players who joined the game: pass the UserId for anyone else. `list` shows each user's source: `explorer` (added there, here or by `backend setup`, which adds typetorch.json's owners once with the admin role), `cli` (given the admin role by an older CLI's owner sync), `migrated`. Removing a user ends their sessions at once. An older backend (no users yet) is named as such |
-| `typetorch pin <artifact> --branch <b> (--servers <ids> \| --pct <1-99>)` / `pin --unpin --branch <b> (--servers <ids> \| --all)` | A/B experiment pins, signed on prod-channel branches; `--by`, `--dry-run` |
+| `typetorch pin <artifact> --branch <b> (--servers <ids> \| --pct <1-99>)` / `pin --unpin --branch <b> (--servers <ids> \| --all)` | A/B experiment pins, signed on prod-channel branches; `--by`, `--dry-run`, `--force-data` (below a data floor); the pin's time comes from Roblox's clock when this PC's is more than 30 s off |
 | `typetorch reject <id> [--reason]` / `typetorch proposals [--all]` | drop a proposal / list them |
 | `typetorch assets sync [--dry-run] [--deploy <branch>] [--place-version <n> \| --studio-export <file>]` | hot assets: export the instances marked `TypeTorchAsset` from the place's latest published version (or the Studio plugin's export), upload new and changed ones, write `typetorch.assets.lock.json`; see "Hot assets" |
 | `typetorch assets status` / `typetorch assets list` | export + diff without uploading / the lockfile |
 | `typetorch remote-claude [--users <ids>] [...]` | runs `typetorch-dev-server remote-claude` ([`@typetorch/dev-server`](https://github.com/typetorch/dev-server)) with the same arguments in this terminal, and exits with its code: devs prompt Claude Code on this machine from the in-game DEV > Claude tab (dev-channel branches only). `--users` is remembered once given; until then the dev-server (0.3+) defaults to the owners in typetorch.json `members`. Found in `TYPETORCH_DEV_SERVER` (an entry), `node_modules/@typetorch/dev-server` in the game repo or a parent, next to this CLI (`npm i -g @typetorch/dev-server`; with npx: `npx -p @typetorch/cli -p @typetorch/dev-server typetorch remote-claude ...`), or a sibling `../dev-server` checkout; else a clear error. It gets the real environment (the dev-server reads the key, `--env-file` / `TYPETORCH_ENV_FILE` and `.env` itself) |
 | `typetorch dev [--users <ids>] [...]` | the same as `typetorch remote-claude` |
 | `typetorch serve [--detach] [--project <file>] [--port <n>] [--no-watch] [--no-live] [--with <scripts>] [--dev-branch <b>]` | the Studio dev loop in one process: rbxtsc -w, `rojo serve`, the game's `live` script (on by default when package.json has one; `--no-live` off), extra package.json scripts, and the control API the TypeTorch Studio plugin attaches to by itself; `--dev-branch`: where the plugin's "Publish to dev" deploys hot assets (default `dev`); see "Studio: typetorch serve" |
-| `typetorch serve --remote [--remote-port <n>] [--url <your tunnel> \| --no-tunnel]` | also lets a Studio on another machine in: a gateway on `127.0.0.1:34890` behind an automatic Cloudflare quick tunnel (cloudflared installed if missing), and one pairing link to send; see "A Studio on another machine" |
+| `typetorch serve --remote [--remote-port <n>] [--url <your tunnel> \| --no-tunnel] [--idle-minutes <n>]` | also lets Studios on other machines in, through this PC's serve hub: one gateway on `127.0.0.1:34890` and one tunnel (an automatic Cloudflare quick tunnel, cloudflared installed if missing, or your named one) for every project whose serve runs; prints a pairing link for this project; see "Studios on other machines" |
 | `typetorch serve --claude [--claude-users <ids>]` | also runs remote-claude for the plugin's Claude tab; `--claude-users` defaults to the owners in typetorch.json (remembered once given); see "Claude in Studio" |
-| `typetorch serve pair [--url <tunnel URL>] [--claude-user <id or username>]` / `devices` / `unpair (--name <device> \| --all)` | another one-time pairing link (15 min) / the paired devices / revoke them |
+| `typetorch serve pair [--projects [all\|<name,...>]] [--url <tunnel URL>] [--claude-user <id or username>]` | a one-time pairing link (15 min) for those projects (`--projects` alone, or none on a terminal with several known projects: a checkbox list); several can wait at once |
+| `typetorch serve devices` / `devices grant <device> <all\|name,...>` / `devices revoke (<device> \| --all)` / `unpair (--name <device> \| --all)` | this PC's paired devices and their projects / change what one may use / revoke |
+| `typetorch serve hub [--remote-port <n>] [--url <tunnel> \| --no-tunnel] [--idle-minutes <n>]` / `hub status` / `hub stop` | the serve hub in the foreground (serve --remote starts it in the background) / its address, running projects and waiting codes / stop it |
 | `typetorch serve status` / `stop` / `restart <watch\|rojo\|claude\|<script>>` / `logs [--studio] [--since <seq>] [--limit <n>] [--follow]` | the running server's children, attached Studios, sync state, compile errors and pairing link / stop it / restart one child / its log |
 | `typetorch studio status` / `reconnect [--anyway] [--target <id\|edit>]` / `play [--run]` / `stop` / `logs [--since <seq>] [--limit <n>] [--follow]` | drives the Studio the plugin attached: its sync state / resync from scratch / start / end a playtest / Studio's Output. `--timeout <s>`: how long to wait for Studio (default 20) |
 | `typetorch studio install-plugin [--from <dir>]` | builds the TypeTorch Studio plugin (the game's devDependency `@typetorch/studio-plugin`, or `--from` a checkout) with Rojo into Studio's plugins folder as `TypeTorchSync.rbxm` |
@@ -390,8 +412,7 @@ goblox is selected and the tsconfig lists one. Set `"compiler": "rbxtsc"` to kee
   requires them by). Needs darklua (`rokit add seaofvoices/darklua`; `TYPETORCH_DARKLUA` picks a binary): without it
   the build warns and packs unminified. Each module's output is cached by content hash in
   `.typetorch/build-cache/pack/`, and a darklua failure fails the build. `--no-minify` (build, upload, deploy) turns it
-  off. The build also reads `"minify": false` from typetorch.json (and the darklua warning suggests it), but the config
-  check doesn't know the key yet: it warns `unknown key "minify" (ignored)` and drops it, so only `--no-minify` works. `typetorch serve` never packs. On a 1160-module game: about 2-3 s cold, under 0.5 s
+  off, and so does `"minify": false` in typetorch.json (for every build). `typetorch serve` never packs. On a 1160-module game: about 2-3 s cold, under 0.5 s
   unchanged, the rbxm 26-27% smaller.
 - **Payload check:** the built `.rbxm` must be one `Model` holding only `Folder`s and `ModuleScript`s; anything else
   (Scripts, values from `.txt` files, models from `.rbxm` files...) fails the build with its path.
@@ -613,15 +634,16 @@ Without the read scope a deploy warns and uses this machine's log only.
 
 ### The durable head
 
-After the deploy message goes out (`deploy`, `promote`, `rollback`, `approve`, the automatic rollback, and `deploy
---widen`), the CLI also writes the head into the game's DataStore `TypeTorch`: `heads.<branch>` (the shape the kernel
+Before the deploy message goes out (`deploy`, `promote`, `rollback`, `approve`, the automatic rollback; `deploy
+--widen` after it), the CLI writes the head into the game's DataStore `TypeTorch`: `heads.<branch>` (the shape the kernel
 stores, with `sig`/`sigF` for prod) and the deploy's entry in `deployments` (newest first, 100 kept). So a deploy made
 while **no server of that branch runs** isn't lost: with kernel 0.3.5, new servers boot it and running ones pick it up
 within about a minute (the kernel reads this copy every ~60 s and writes the MemoryStore copy back). It is a
 read-merge-write guarded by the entry's version (DataStores v1 `matchVersion`, or `exclusiveCreate` for a new key),
 retried when a game server wrote the key meanwhile, and a branch's seq is never lowered. It needs the shared seq's
-scopes (`universe-datastores.objects:read`, `:create`, `:update`); without them the deploy still succeeds, with one
-warning: "the head isn't stored durably: deploys reach only running servers". `typetorch doctor` checks the write
+scopes (`universe-datastores.objects:read`, `:create`, `:update`); without them a dev-channel deploy still succeeds,
+with one warning: "the head isn't stored durably: deploys reach only running servers", and a prod-channel one is
+refused (see "Live ops"). `typetorch doctor` checks the write
 scopes (`scope datastore write`, a tiny value under the key `doctor`).
 
 CLI 0.8.1 (kernel 0.3.9): `heads.<branch>` also keeps the branch's last 3 heads before it as `prev` (newest first, the
@@ -630,6 +652,54 @@ servers take only a previous head whose signature verifies); `typetorch rollback
 branch back. Records written before have no `prev` (the kernel falls back to the deployment history).
 `typetorch deployments` shows each row's branch channel (prod: the default branch or one configured prod), with the
 build's channel in brackets when it differs.
+
+### Live ops: save before send, the live head, one-way deploys
+
+What a branch runs is its DataStore head, not this machine's `deployments.jsonl` (which misses deploys made from CI,
+the dev-server, a teammate or another worktree). Since this release:
+
+- **Save before send.** A release stores the head first, then appends `deployments.jsonl`, then sends the message. A
+  failed message is a warning: the head is stored, and servers read it within about 60 s. On a prod-channel branch a
+  deploy key without the DataStore scopes is refused before the upload (the message reads how to add them in Creator
+  Hub > Open Cloud > API Keys); `--force` sends the message alone. A DataStore outage warns. Dev branches warn.
+- **Compare-and-set.** `deploy`, `promote`, `rollback` and `approve` remember the branch head they read when they
+  started; the head is written only while it is still that one (inside the read-merge-write). A deploy that landed
+  meanwhile stops the command with one line naming it, before anything is published.
+- **The live history.** `rollback`, `promote` and the automatic rollback choose from the DataStore `heads` (with their
+  `prev`) and `deployments`, merged with this machine's log; prod-channel entries count only when the project's keys
+  signed them (forged data can block a command, never pick its target). Unreadable: the local log, with a warning.
+  The backup refresh and the build notes take the build being replaced from there too.
+- **The automatic rollback** reads the branch head again after its 10 s notice and stops when another deploy
+  superseded the failed one; its own publish is a compare-and-set on the failed deploy.
+- **The stale-checkout guard** (prod-channel `deploy` only): passes when the build contains the live commit; refuses
+  when the checkout is behind it, when the live commit isn't in this clone (`git fetch`), or when they diverged and
+  the live deploy wasn't made from this machine (made here: a warning). `--replace-live` overrides. Backtested on four
+  real single-machine deploy logs: no prod refusals, 3 diverged prod pairs (hotfixes) that only warn.
+
+#### One-way deploys
+
+A deploy that migrates player data must not be followed by older code. `deploy --one-way`, or a raise of
+typetorch.json `"dataVersion"` (a whole number) above the branch's floor, makes a deploy one-way. The first deploy of a
+branch that has no floor yet only records its `dataVersion` as a starting floor (`baseline`): it isn't one-way, the
+automatic rollbacks stay on and it blocks no older build. A one-way deploy:
+
+1. before it goes live, the branch's **data floor** is written to the DataStore (`floors.<branch>`: seq, asset,
+   commit, dataVersion, who, why); a failed write stops the deploy before anything is published;
+2. the build carries `HealthRollback = false` (no server rolls it back by itself), and `--wait` doesn't roll back;
+3. `rollback`, `promote`, `pin` and the automatic rollback refuse a build older than the floor (first deployed before
+   it, or uploaded before it; unknown counts as older) unless `--force-data` (never the automatic rollback). On a
+   prod-channel branch an unreadable floor refuses too. A `dataVersion` below the floor's refuses a deploy.
+
+`deploy --reupload` and `upload` + `promote` follow the same rules, with the `dataVersion` the build was uploaded with
+(`upload --one-way` / `promote --one-way` mark one by hand). A build's `HealthRollback` is fixed when it is built:
+`upload` turns it off when the `dataVersion` is above the branch's floor, and a one-way `promote` or `--reupload` of a
+build that has it on (or unknown) is refused unless `--force-data`. Re-uploaded bytes are as old as their first upload.
+A build whose `dataVersion` this machine doesn't know isn't compared (a warning when typetorch.json has one).
+
+**This guards against operator mistakes only.** The kernel never reads the floor: its own fallbacks (the
+BootstrapHeads build, the place's backup build, a server's last good build, `/tt rollback` from `prev`) can still run
+older code, and older CLIs ignore the floor. Your game's own record versioning (refuse to load a record newer than the
+code) is the real protection. `approve` shows a one-way proposal in yellow.
 
 ### Chart marks on the backend
 
@@ -704,21 +774,43 @@ instead if you don't want the devDependency.
 - **MCP.** `typetorch mcp` serves the same as tools over stdio (`serve_status`, `serve_start`, `serve_stop`,
   `serve_logs`, `studio_logs`, `studio_reconnect`, `studio_play`, `studio_stop`). Claude Code, from the game repo:
   `claude mcp add typetorch -- bunx typetorch mcp`.
-- **A Studio on another machine** (`serve --remote`). serve also opens a gateway on `127.0.0.1:34890`
-  (`--remote-port`) and a free Cloudflare quick tunnel to it (no account; cloudflared is installed when it's missing,
-  as the dev-server does), so someone else's Studio can attach over the internet. Once the tunnel answers, serve prints
-  a one-time pairing link (15 min): the tunnel URL with the code after a `#` (`typetorch serve status` shows it too;
-  `typetorch serve pair` makes another). A quick tunnel's address changes when cloudflared restarts, and serve then
-  prints a new link. To use a tunnel you already run (a named Cloudflare tunnel routed to `http://localhost:34890`),
-  pass `--url https://<your tunnel>`; `--no-tunnel` opens none and leaves `typetorch serve pair --url <it>` to you
-  (the URL is remembered, so later it's just `typetorch serve pair`). `serve --remote --detach` waits for the tunnel
-  and prints the link (`link` in `--json`) before it returns. The other person pastes that link into the plugin's Remote card, and their Studio stays paired for 30
-  days (`serve devices`, `serve unpair --name <device>|--all`). Every request but pairing needs that device's token
-  (kept hashed in `.typetorch/serve-remote.json`). A remote Studio syncs code read-only through Rojo (never Rojo's
-  `write` or `open`), reports its state and Output, and runs the hot asset buttons (uploads with your keys, deploys only
-  to the dev branch). It can't stop or restart serve, read serve's log or drive other Studios, and `typetorch studio
-  ...` and the MCP tools never pick a remote Studio unless `--target` names it. Wrong codes lock pairing after 5
-  tries until you make a new code.
+- **Studios on other machines** (`serve --remote`). Every project's serve on a PC shares one **serve hub**: one
+  gateway on `127.0.0.1:34890` (`--remote-port`) and one tunnel to it, so someone else's Studio can attach over the
+  internet. The first `serve --remote` starts the hub in the background (`typetorch serve hub`, log:
+  `~/.config/typetorch/serve-hub.log`); every other one registers with it over localhost, authenticated with a per-user
+  secret (`~/.config/typetorch/serve-hub.secret`, 0600, so other local users can't register projects or make codes).
+  The hub exits 10 minutes after the last serve stops (`--idle-minutes`, 0 = never); `typetorch serve hub status` /
+  `hub stop`. Restarting a project's serve keeps the hub, so the tunnel's address stays.
+  - **The tunnel.** By default the hub opens a free Cloudflare quick tunnel (no account; cloudflared is installed when
+    it's missing); its address changes only when the hub restarts, and each serve then prints a new link. For a team,
+    use a stable named tunnel routed to `http://localhost:34890` and pass `--url https://<your tunnel>`; `--no-tunnel`
+    opens none and leaves `typetorch serve pair --url <it>` to you (remembered). These settings belong to the hub: the
+    serve that starts it decides them, and a later serve with different ones gets a warning (`serve hub stop` to change).
+  - **Pairing, once per PC.** Each serve prints a one-time pairing link (15 min) for its own project once the tunnel
+    answers (`typetorch serve status` shows it; `serve --remote --detach` waits for it, `link` in `--json`).
+    `typetorch serve pair --projects all|<name,...>` makes more: several links can wait at once, each with its own
+    projects (names from `typetorch.json` "project", or `<universeId>/<placeId>`; `all` includes projects added later)
+    and its own Claude user (`--claude-user`). `--projects` alone, or none on a terminal while several projects are
+    known, shows a checkbox list of the running and earlier projects; without a terminal it is this repo's project, and
+    elsewhere the flag is required. The other person pastes the link into the plugin's Remote card; their Studio is then
+    paired with this PC for 30 days, for every project it is granted. Devices live in
+    `~/.config/typetorch/serve-devices.json` (0600; token hashes only): `typetorch serve devices` lists them with their
+    projects, `serve devices grant <device> <projects>` changes what one may use, `serve devices revoke <device>|--all`
+    (or `serve unpair`) unpairs. Devices paired with a project before the hub (`.typetorch/serve-remote.json`) move
+    there once, granted that project, when its serve first registers; their tokens keep working (the old file is renamed
+    `serve-remote.json.migrated`).
+  - **Routing.** A request names its project: the header `X-TypeTorch-Place: <universeId>/<placeId>` for the control
+    API and the Claude stream, and the path `/r/<token>/p/<universeId>-<placeId>/api/...` for Rojo (Rojo sends no
+    headers). The hub picks the serve for that place, else the experience's only serve; `GET /tt/hub` lists the running
+    projects the device may use. A project the device isn't granted is refused (403) whether or not it runs; a granted
+    one that isn't running is a 404 ("no serve running for experience X place Y"). A plugin from before the hub sends
+    no place: it works while exactly one running project is granted to it. Two serves for one place can't run at once.
+  - **What a remote Studio may do.** Every request but pairing needs the device's token, and goes only to projects its
+    grant allows (Rojo and the Claude stream too). It syncs code read-only through Rojo (never Rojo's `write` or
+    `open`), reports its state and Output, and runs the hot asset buttons (uploads with your keys, deploys only to the
+    dev branch). It can't stop or restart serve, read serve's log or drive other Studios, and `typetorch studio ...` and
+    the MCP tools never pick a remote Studio unless `--target` names it. 5 wrong codes in a row drop every waiting code
+    until you make a new one.
 - **Claude in Studio** (`serve --claude`). serve also runs remote-claude (`typetorch remote-claude`, from
   `@typetorch/dev-server`) on this machine without a tunnel, and the plugin's **Claude** tab prompts it: Claude Code
   edits a copy of this branch (Code mode; a prod-channel branch works too, on `remote-claude/<branch>`), then the tab

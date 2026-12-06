@@ -713,3 +713,22 @@ describe("Open Cloud: binary inputs and task creation", () => {
 		expect(creates).toBe(1);
 	});
 });
+
+describe("OpenCloud: the key only goes to Open Cloud (audit S7)", () => {
+	test("an absolute URL on another host is refused before anything is sent", async () => {
+		const real = globalThis.fetch;
+		let sent = 0;
+		globalThis.fetch = (async () => {
+			sent++;
+			return new Response("{}");
+		}) as unknown as typeof fetch;
+		try {
+			await expect(new OpenCloud("test-api-key-not-real-0000").request("GET", "https://evil.example.com/x")).rejects.toThrow("refusing to send the Open Cloud key to evil.example.com");
+			await expect(new OpenCloud("test-api-key-not-real-0000").request("GET", "https://apis.roblox.com.evil.example.com/x")).rejects.toThrow("refusing");
+			expect(sent).toBe(0);
+			expect((await new OpenCloud("test-api-key-not-real-0000").request("GET", "https://apis.roblox.com/x")).status).toBe(200);
+		} finally {
+			globalThis.fetch = real;
+		}
+	});
+});

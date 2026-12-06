@@ -13,6 +13,10 @@
  * Approval follows the typetorch.json policy like a deploy: when it applies, a person at the terminal answers y/N
  * (pins can't wait as proposals: the kernel drops pins older than 120 s, and `t` is set when published). Signing
  * happens right before publishing; dry runs show placeholders.
+ *
+ * Pinning a build below the branch's data floor (a one-way deploy, floor.ts) is refused without --force-data. The
+ * floors read also gives Roblox's clock (the response's Date header): when this PC's clock is off by more than 30 s,
+ * `t` is set from Roblox's time instead (servers drop pins whose `t` is over 120 s off), and the correction is logged.
  */
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -21,7 +25,9 @@ import type { Project } from "../config.ts";
 import { matchDeployment, type UploadRecord } from "../deployments.ts";
 import { gitInfo } from "../git.ts";
 import { interaction, NotInteractiveError, type Interaction } from "../interact.ts";
-import { bold, emitJson, info, isJson, yellow } from "../log.ts";
+import { bold, emitJson, info, isJson, warn, yellow } from "../log.ts";
+import { checkFloor, readFloors } from "../floor.ts";
+import { liveHistory } from "../livehead.ts";
 import { branchChannel, branchNameError, type Channel } from "../naming.ts";
 import { encodePinMessage, PIN_TOPIC, pinMessage, type OpenCloud, type PinMessage } from "../opencloud.ts";
 import { JOB_ID_PATTERN, type DualSigner, type PinFields } from "../signing.ts";
@@ -33,7 +39,6 @@ import {
 	project,
 	projectStateDir,
 	noteRegistryFlags,
-	readHistory,
 	signerFor,
 	signingKeyPaths,
 	signingStatus,
@@ -50,12 +55,24 @@ export const pinFlags = {
 	by: "string",
 	"dry-run": "boolean",
 	"no-registry": "boolean",
+	/** Pin a build below a one-way deploy's data floor anyway (floor.ts). */
+	"force-data": "boolean",
 	...KEY_FILE_FLAGS,
 } as const;
 
 export const PIN_LOG = "pins.jsonl";
 /** kernel 0.2.3 refuses more JobIds in one message. */
 export const MAX_JOBS = 100;
+/** Beyond this, `t` comes from Roblox's clock (the floors read's Date header) instead of this PC's. */
+export const CLOCK_TOLERANCE_MS = 30_000;
+
+/** The offset (ms) to add to this PC's clock, from a response's Date header; 0 within the tolerance or without one. */
+export function clockOffset(read: { serverDate?: number; localDate?: number } | undefined): number {
+	if (read?.serverDate === undefined || read.localDate === undefined) return 0;
+	const offset = read.serverDate - read.localDate;
+	// The Date header has 1 s resolution: anything within the tolerance is left alone.
+	return Math.abs(offset) > CLOCK_TOLERANCE_MS ? offset : 0;
+}
 
 export interface PinTarget {
 	/** JobIds, or undefined for a percentage. */
@@ -172,18 +189,30 @@ export async function pinCommand(args: ParsedArgs, deps: PinDeps = {}) {
 
 	noteRegistryFlags(args); // CLI 0.8: --no-registry does nothing
 	const oc = deps.oc ?? openCloud("deploy", true);
-	const history = await readHistory(proj);
 	const channel = branchChannel(proj.config, branch);
+	const reader = oc && typeof oc.request === "function" ? oc : undefined;
+	// The live history (builds deployed elsewhere count for the floor), the floors and Roblox's clock, in parallel.
+	const clock = deps.now ?? Date.now;
+	const before = clock();
+	const [live, floors] = await Promise.all([liveHistory(proj, reader), reader ? readFloors(reader, proj.config.universeId) : Promise.resolve(undefined)]);
+	const history = live.history;
+	// This PC's time halfway through the read, on the clock `t` is taken from.
+	const localDate = Math.round((before + clock()) / 2);
 
 	let artifact: Candidate | undefined;
 	if (wanted) {
 		artifact = findArtifact(history, wanted, branch);
 		if (!artifact) throw new Error(`nothing matches "${wanted}" in the deployments or uploads (${history.stateDir}); try a #seq, asset id, artifact id or commit from \`typetorch deployments\``);
 		if (artifact.moderation !== "Approved") throw new Error(`asset ${artifact.assetId} moderation is ${artifact.moderation}; only Approved assets can be pinned`);
+		if (!unpin) {
+			checkFloor({ read: floors, branch, prod: channel === "prod", target: artifact, rows: history.rows, uploads: history.uploads, forceData: flagBool(args, "force-data"), what: "pin" });
+		}
 	}
+	const offset = clockOffset(floors?.serverDate !== undefined ? { serverDate: floors.serverDate, localDate } : undefined);
+	if (offset !== 0) warn(`this PC's clock is ${Math.round(Math.abs(offset) / 1000)} s ${offset > 0 ? "behind" : "ahead of"} Roblox's: the pin's time comes from Roblox's clock (servers drop pins more than 120 s off)`);
 	const signed = channel === "prod";
 	const fields = { b: branch, by, ...(artifact ? { a: artifact.assetId } : {}), ...(unpin ? { unpin: true as const } : {}) };
-	const now = deps.now ?? Date.now;
+	const now = () => clock() + offset;
 	const planned = pinMessages(fields, target, signed, now());
 	const keyPaths = signingKeyPaths(proj, args);
 	const what = `${unpin ? "unpin" : "pin"}${artifact ? ` ${artifact.artifactId} (asset ${artifact.assetId}, ${artifact.channel} channel, from ${artifact.from})` : ""} on ${branch} (${channel}-channel branch), ${target.jobs ? `${target.jobs.length} server(s)` : target.pct === 100 ? "every server" : `${target.pct}% of servers`}, by ${by}`;
@@ -241,6 +270,7 @@ export async function pinCommand(args: ParsedArgs, deps: PinDeps = {}) {
 			by,
 			signed,
 			messages: sent.length,
+			...(offset !== 0 ? { clockCorrectionMs: offset } : {}),
 			approvedBy: mode.kind === "approve-now" ? approver : undefined,
 			proposedBy: proposer.name,
 		}) + "\n",

@@ -13,6 +13,7 @@ import { changeSettings, settingsCommand, settingsFlags } from "../src/commands/
 import { validateConfig, type Project } from "../src/config";
 import { Settings, useSettings } from "../src/env";
 import { setOutputMode } from "../src/log";
+import { SEQ_SANE_MAX } from "../src/seqstore";
 import {
 	bodyProblems,
 	describeFields,
@@ -151,6 +152,11 @@ describe("writes", () => {
 		expect(forced).toMatchObject({ outcome: "written", seq: 5, untrusted: true, dropped: ["game"] });
 		expect(forced.after).toEqual({ access: { members: { "1": "dev" }, revoked: {}, devBadgeId: null } });
 		expect(verifySettingsRecord(cloud.values.settings as SettingsRecord, { main: mine.main.publicKey })).toBe("sig");
+		// A junk seq near MAX_SAFE_INTEGER (audit S2) doesn't break --force: it is capped, the result still signs.
+		const huge = fakeDataStoreCloud({ settings: signSettings(theirs, Number.MAX_SAFE_INTEGER - 1, "x", { game: { a: 1 } }) });
+		const recovered = await writeSettings(huge.oc, 42, mine, (body) => ({ ...body, game: { a: 3 } }), { force: true });
+		expect(recovered).toMatchObject({ outcome: "written", seq: SEQ_SANE_MAX + 1 });
+		expect(verifySettingsRecord(huge.values.settings as SettingsRecord, { main: mine.main.publicKey })).toBe("sig");
 		const junk = fakeDataStoreCloud({ settings: { hello: "game code wrote this" } });
 		expect((await writeSettings(junk.oc, 42, mine, (body) => body)).error).toContain("isn't a usable record");
 	});

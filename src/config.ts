@@ -24,6 +24,7 @@
  *   // Safety thresholds (health.ts; kernel 0.3.7), all optional:
  *   "health": { "errors": 3, "window": 30, "rollback": true, "dev": { "rollback": false } }, // stamped on each build
  *   "autoRollback": { "failedPct": 20 },         // deploy --wait rolls the branch back at this % of failed servers
+ *   "dataVersion": 3,                            // raise it with a player-data migration: that deploy is one-way (floor.ts)
  *   // The backup build in the place (kernel 0.3.6, refreshed by the luau engine; commands/backup.ts):
  *   "backup": { "refresh": "auto", "healthyHours": 3 }, // "off": only kernel deploy / typetorch backup refresh
  *   // The compiler (compiler.ts), optional: default goblox when it is installed (`bun add -d goblox`), else rbxtsc;
@@ -84,6 +85,14 @@ export interface ProjectConfig {
 	compiler?: CompilerName;
 	/** Experience notifications (plans/29): the kinds and caps `typetorch notify push` sends to the backend as-is. */
 	notifications?: NotificationsConfig;
+	/** false: builds skip the production pack (darklua), like --no-minify. Unset: minified when darklua is installed. */
+	minify?: boolean;
+	/**
+	 * The game's player-data format version (plans/40 item 5): a deploy that raises it above the branch's data floor is
+	 * one-way (floor.ts: the floor is written first, the build can't health-roll back, and rollback / promote / pin
+	 * refuse anything older without --force-data). A deploy below the floor is refused the same way.
+	 */
+	dataVersion?: number;
 }
 
 // Experience notifications (plans/29, plans/29-contract.md "Config") ---------------------------------------------------
@@ -298,6 +307,8 @@ const KNOWN_KEYS = new Set([
 	"backup",
 	"compiler",
 	"notifications",
+	"minify",
+	"dataVersion",
 ]);
 
 function positiveInt(value: unknown): number | undefined {
@@ -458,6 +469,8 @@ export function validateConfig(raw: unknown): { config?: ProjectConfig; errors: 
 		const problem = compilerValueError(raw.compiler);
 		if (problem) errors.push(`"compiler" ${problem}`);
 	}
+	if (raw.minify !== undefined && typeof raw.minify !== "boolean") errors.push(`"minify" must be true or false`);
+	if (raw.dataVersion !== undefined && !(Number.isSafeInteger(raw.dataVersion) && (raw.dataVersion as number) >= 0)) errors.push(`"dataVersion" must be a whole number (0 or more): the player-data format version, raised with a migration`);
 	if (raw.autoRollback !== undefined) {
 		const checked = validateAutoRollback(raw.autoRollback);
 		errors.push(...checked.errors);
@@ -497,6 +510,8 @@ export function validateConfig(raw: unknown): { config?: ProjectConfig; errors: 
 			...(backup ? { backup } : {}),
 			...(raw.compiler !== undefined ? { compiler: raw.compiler as CompilerName } : {}),
 			...(notifications ? { notifications } : {}),
+			...(typeof raw.minify === "boolean" ? { minify: raw.minify } : {}),
+			...(typeof raw.dataVersion === "number" ? { dataVersion: raw.dataVersion } : {}),
 		},
 	};
 }

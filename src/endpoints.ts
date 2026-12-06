@@ -494,7 +494,7 @@ function analyticsUrl(value: unknown, field: string, allowHttpLoopback: boolean)
  * The checks for the `analytics` settings value: { backend: "duckdb" | "basin", events, recordings?, token?, identity? ... }.
  * The shape is validated here only as far as the endpoint goes (analytics' own validateSettings checks the dials).
  */
-export async function checkAnalyticsEndpoint(settings: unknown, options: EndpointOptions = {}): Promise<EndpointReport> {
+export async function checkAnalyticsEndpoint(settings: unknown, options: EndpointOptions & { tokenInSecret?: boolean } = {}): Promise<EndpointReport> {
 	const doFetch = options.fetch ?? fetch;
 	const timeoutMs = options.timeoutMs ?? CHECK_TIMEOUT_MS;
 	const raw = typeof settings === "object" && settings !== null && !Array.isArray(settings) ? (settings as Record<string, unknown>) : undefined;
@@ -535,14 +535,14 @@ export async function checkAnalyticsEndpoint(settings: unknown, options: Endpoin
 		return reportOf("analytics", [fail("url", problems.join("; "), backend === "duckdb" ? `events is <server address>${INGEST_PATH}, e.g. https://abc.trycloudflare.com${INGEST_PATH}; ${LOCAL_BACKEND_HINT}` : "events and recordings are the two Basin stream URLs (https://<stream id>.ingest.cloudflare.com)"), ...skipped("not checked: the settings are not usable")], host);
 	}
 	const url = pass("url", `${backend} at ${host}${events.url!.protocol === "http:" ? " over http (loopback: works in Studio only; live servers need https)" : " over https"}`);
-	if (backend === "basin") return checkBasin(doFetch, url, events.url!, recordings, token, timeoutMs);
+	if (backend === "basin") return checkBasin(doFetch, url, events.url!, recordings, token, timeoutMs, options.tokenInSecret === true);
 	const healthz = await healthzStep(doFetch, base!, host!, timeoutMs, token);
 	if (!healthz.ok) return reportOf("analytics", [url, healthz, skip("token", "not checked: the server didn't answer")], host);
 	return reportOf("analytics", [url, healthz, await tokenStep(doFetch, base!, host!, token!, { parts: ["analytics"], target: "analytics" }, timeoutMs)], host);
 }
 
 /** Basin: any HTTP answer from each stream URL means it exists; 401/403 with the token is a failure (see the module comment). */
-async function checkBasin(doFetch: typeof fetch, url: EndpointStep, events: URL, recordings: URL | undefined, token: string | undefined, timeoutMs: number): Promise<EndpointReport> {
+async function checkBasin(doFetch: typeof fetch, url: EndpointStep, events: URL, recordings: URL | undefined, token: string | undefined, timeoutMs: number, tokenInSecret: boolean): Promise<EndpointReport> {
 	const host = events.host;
 	let ms = 0;
 	let refused: number | undefined;
@@ -561,6 +561,7 @@ async function checkBasin(doFetch: typeof fetch, url: EndpointStep, events: URL,
 		}
 	}
 	const healthz = pass("healthz", `the Basin stream URL${recordings ? "s" : ""} answered (any HTTP status counts: Basin has no /healthz)`, ms);
+	if (!token && tokenInSecret) return reportOf("analytics", [url, healthz, skip("token", "not checked: the token is in the Secrets Store, which can't be read back")], host);
 	if (refused !== undefined) {
 		return reportOf("analytics", [url, healthz, fail("token", `Basin refused the token (HTTP ${refused})`, "use an API token with the 'Basin Pipelines Send' permission, or switch off 'Require authentication' on the stream")], host);
 	}

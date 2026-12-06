@@ -127,6 +127,8 @@ describe("merge rules", () => {
 		const merged = mergeHeads({ dev: head(44), prod: { assetId: 1, seq: 9 } }, "dev", head(47));
 		expect(merged).toMatchObject({ dev: { seq: 47 }, prod: { seq: 9 } });
 		expect(mergeHeads({ dev: head(50) }, "dev", head(47))).toBeUndefined();
+		// A game-written junk seq (audit S2) never blocks a real head, even with a sig field.
+		expect(headReplaces({ assetId: 1, seq: Number.MAX_SAFE_INTEGER, sig: "x" }, head(47))).toBe(true);
 	});
 	test("CLI 0.8.1 (kernel 0.3.9): the head it replaces goes into prev (newest first, at most 3, the same shape without its own prev)", () => {
 		const first = mergeHeads({}, "dev", head(44))!;
@@ -236,7 +238,7 @@ describe("release stores the head", () => {
 			errors.mockRestore();
 		});
 	};
-	test("no server running (the #46/#47 case): after the message, heads and deployments hold the deploy", async () => {
+	test("no server running (the #46/#47 case): heads and deployments hold the deploy, stored before the message", async () => {
 		const proj = project();
 		const cloud = fakeCloud({ heads: { dev: kernelHead(devMessage(44), AT) }, deployments: { list: [kernelDeployment(devMessage(44), AT)] }, seq: 44 });
 		const published: string[] = [];
@@ -254,9 +256,10 @@ describe("release stores the head", () => {
 		expect(cloud.values.heads).toMatchObject({ dev: { seq: 45, assetId: 1047, artifactId: "dev-47", t: message.t } });
 		expect((cloud.values.deployments as { list: { seq: number }[] }).list[0].seq).toBe(45);
 		expect(result.durable?.heads.outcome).toBe("written");
-		// written after the message went out
+		// save before send (plans/40 item 1): the head is stored before the message goes out
 		const store = cloud.calls.findIndex((c) => c.startsWith("POST") && c.includes("entryKey=heads"));
-		expect(store).toBeGreaterThan(cloud.calls.indexOf("PUBLISH"));
+		expect(store).toBeGreaterThan(-1);
+		expect(store).toBeLessThan(cloud.calls.indexOf("PUBLISH"));
 		expect(cloud.calls.indexOf("PUBLISH")).toBeGreaterThan(-1);
 	});
 	test("without the DataStore write scopes the deploy still succeeds", async () => {

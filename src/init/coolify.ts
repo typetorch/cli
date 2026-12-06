@@ -201,7 +201,7 @@ async function forwardPanel(ctx: InitContext, machine: Machine): Promise<{ base:
 	if (!machine.ssh) return { base: "http://127.0.0.1:8000", close: () => {} };
 	const port = await freePort();
 	const t = machine.ssh;
-	const args = ["-N", "-p", String(t.port), "-o", "StrictHostKeyChecking=accept-new", "-o", "ExitOnForwardFailure=yes", "-L", `127.0.0.1:${port}:127.0.0.1:8000`, ...(t.keyFile ? ["-i", t.keyFile, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes"] : []), `${t.user}@${t.host}`];
+	const args = ["-N", "-p", String(t.port), "-o", "StrictHostKeyChecking=accept-new", "-o", "ExitOnForwardFailure=yes", "-L", `127.0.0.1:${port}:127.0.0.1:8000`, ...(t.keyFile ? ["-i", t.keyFile, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes"] : []), "--", `${t.user}@${t.host}`];
 	const child: ChildProcess = spawn("ssh", args, { stdio: ["inherit", "ignore", "inherit"], env: childEnv(process.env.SSH_AUTH_SOCK ? { SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK } : {}) });
 	const base = `http://127.0.0.1:${port}`;
 	for (let i = 0; i < 60; i++) {
