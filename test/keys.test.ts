@@ -4,7 +4,7 @@
  * in a temp dir; HOME/USERPROFILE point at a temp dir too, so nothing can touch ~/.config/typetorch.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -17,7 +17,12 @@ import { parseArgs } from "../src/args";
 import { approveProposal, finishRelease, propose, type ReleaseRequest } from "../src/commands/approve";
 import { signingStatus, withLocal } from "../src/commands/common";
 import { checkPromoteChannel, ChannelGuardError } from "../src/commands/deploy";
-import { keysCommand, keysFlags } from "../src/commands/keys";
+import { asSignedHead, keysCommand, keysFlags, newestSigned, pendingRotation, signedByProject } from "../src/commands/keys";
+import { fakeDataStore } from "./fixtures/fake-datastore-fetch";
+import { kernelHead } from "../src/durablehead";
+import { signSettings } from "../src/settings";
+import { parseSigningKey, verifyCanonical } from "../src/signing";
+import { deployMessage, OpenCloud as OpenCloudClient } from "../src/opencloud";
 import { promoteArguments } from "../src/commands/promote";
 import { messageFor, release, SIGNATURE_PLACEHOLDER, SigningRequiredError } from "../src/commands/release";
 import { loadProject, type Project } from "../src/config";
@@ -33,6 +38,7 @@ import {
 	keyFilePath,
 	loadSigner,
 	newKeyFile,
+	looseKeyFileWarning,
 	readKeyFile,
 	SigningSetupError,
 	writeKeyFile,
@@ -54,6 +60,8 @@ afterEach(() => {
 	globalThis.fetch = realFetch;
 	useSettings(undefined);
 	setOutputMode({ json: false, verbose: false });
+	// `keys resign` sets exitCode 1 when a re-sign fails; a test that leaves it set would fail the whole run.
+	process.exitCode = 0;
 });
 
 // Fixtures ----------------------------------------------------------------------------------------------------------
@@ -84,7 +92,7 @@ interface Call {
 }
 
 /** A fake apis.roblox.com: asset create/PATCH, operations, moderation and messaging. No real network. */
-function mockOpenCloud(options: { patchFails?: boolean; assetId?: number } = {}) {
+function mockOpenCloud(options: { patchFails?: boolean; assetId?: number; ds?: ReturnType<typeof fakeDataStore>; moderation?: string; patchModeration?: string } = {}) {
 	const calls: Call[] = [];
 	const assetId = options.assetId ?? 555;
 	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -100,6 +108,9 @@ function mockOpenCloud(options: { patchFails?: boolean; assetId?: number } = {})
 		} else if (typeof init?.body === "string") call.json = JSON.parse(init.body);
 		calls.push(call);
 		const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+		const stored = options.ds?.handle(url, method, typeof init?.body === "string" ? init.body : undefined);
+		if (stored) return stored;
+		if (method === "GET" && url.pathname === `/assets/v1/assets/${assetId}`) return json(200, { moderationResult: { moderationState: options.moderation ?? "Approved" } });
 		if (method === "POST" && url.pathname === "/assets/v1/assets") return json(200, { operationId: "op-create" });
 		if (method === "PATCH" && url.pathname === `/assets/v1/assets/${assetId}`) {
 			return options.patchFails ? json(403, { message: "Forbidden" }) : json(200, { operationId: "op-patch" });
@@ -108,7 +119,7 @@ function mockOpenCloud(options: { patchFails?: boolean; assetId?: number } = {})
 			return json(200, { done: true, response: { assetId: String(assetId), moderationResult: { moderationState: "Approved" } } });
 		}
 		if (method === "GET" && url.pathname === "/assets/v1/operations/op-patch") {
-			return json(200, { done: true, response: { assetId: String(assetId), revisionId: "2", moderationResult: { moderationState: "Approved" } } });
+			return json(200, { done: true, response: { assetId: String(assetId), revisionId: "2", moderationResult: { moderationState: options.patchModeration ?? "Approved" } } });
 		}
 		if (method === "POST" && url.pathname === "/cloud/v2/universes/42:publishMessage") return json(200, {});
 		// the registry: no universe:read on this key, so releases fall back to the local log
@@ -118,9 +129,9 @@ function mockOpenCloud(options: { patchFails?: boolean; assetId?: number } = {})
 	return calls;
 }
 
-async function keys(proj: Project, argv: string[], io = scriptedInteraction({ interactive: false })) {
+async function keys(proj: Project, argv: string[], io = scriptedInteraction({ interactive: false }), extra: { sleep?: (ms: number) => Promise<void> } = {}) {
 	const args = parseArgs([...argv, "--config", proj.configPath], keysFlags);
-	return keysCommand(args, { io });
+	return keysCommand(args, { io, ...extra });
 }
 
 /** Captures console output (to check no seed is ever printed). */
@@ -152,6 +163,14 @@ describe("key files", () => {
 		expect(key.publicKey).toBe(file.publicKey);
 		expect(JSON.parse(readFileSync(join(dir, "k.key"), "utf8"))).toMatchObject({ v: 2, kind: "typetorch-signing-key", role: "main", alg: "Ed25519" });
 		if (process.platform !== "win32") expect(statSync(join(dir, "k.key")).mode & 0o777).toBe(0o600);
+		// A key file others can read gets a warning naming chmod 600 (audit S5); never on Windows.
+		expect(looseKeyFileWarning(join(dir, "k.key"))).toBeUndefined();
+		if (process.platform !== "win32") {
+			chmodSync(join(dir, "k.key"), 0o644);
+			expect(looseKeyFileWarning(join(dir, "k.key"))).toContain("chmod 600");
+			chmodSync(join(dir, "k.key"), 0o600);
+		}
+		expect(looseKeyFileWarning(join(dir, "k.key"), "win32")).toBeUndefined();
 		expect(() => writeKeyFile(join(dir, "k.key"), newKeyFile("main", 42))).toThrow(/already exists/);
 		expect(defaultKeyFile(42, "main")).toBe(join(FAKE_HOME, ".config", "typetorch", "keys", "42.key"));
 		expect(defaultKeyFile(42, "fallback")).toBe(join(FAKE_HOME, ".config", "typetorch", "keys", "42.fallback.key"));
@@ -335,8 +354,12 @@ describe("keys init --fallback", () => {
 	});
 });
 
-describe("keys rotate re-signs the current prod heads; keys resign", () => {
-	const head = (branch: string, seq: number, channel: "prod" | "dev" = "prod") => ({
+describe("keys rotate (two phases) and keys resign: from the LIVE heads and settings", () => {
+	const dual = (main: { seed: string }, fallback: { seed: string }) => ({ main: parseSigningKey(main.seed), fallback: parseSigningKey(fallback.seed) });
+	/** A head as the kernel stores it, signed like a CLI release (or not). */
+	const liveHead = (branch: string, seq: number, signer?: ReturnType<typeof dual>, patch: Record<string, unknown> = {}) =>
+		({ ...kernelHead(deployMessage({ b: branch, a: 900000000 + seq, i: `12b63b9-00000${seq}`, s: seq, c: "12b63b9", ch: "prod" }, signer)), ...patch }) as Record<string, unknown>;
+	const logRow = (branch: string, seq: number, channel: "prod" | "dev" = "prod") => ({
 		seq,
 		at: `2026-10-04T12:00:0${seq}.000Z`,
 		action: "deploy" as const,
@@ -350,51 +373,172 @@ describe("keys rotate re-signs the current prod heads; keys resign", () => {
 		by: "me",
 		universeId: 42,
 	});
-	function withHeads(approval: "none" | "all") {
+	function setup(approval: "none" | "all" = "none") {
 		const dir = keyDir();
 		const main = newKeyFile("main", 42);
 		const fallback = newKeyFile("fallback", 42);
 		writeKeyFile(paths(dir).main, main);
 		writeKeyFile(paths(dir).fallback, fallback);
+		const signer = dual(main, fallback);
 		const proj = project({ signingPublicKeys: [main.publicKey], fallbackPublicKey: fallback.publicKey, keyAssetId: 555, approval, channels: { prod: "prod", staging: "prod" } });
 		const state = join(proj.root, ".typetorch");
-		appendLocalLog(state, head("prod", 1));
-		appendLocalLog(state, head("staging", 2));
-		appendLocalLog(state, head("dev", 3, "dev"));
-		appendLocalLog(state, head("prod", 4));
-		return { dir, main, fallback, proj, state };
+		appendLocalLog(state, logRow("prod", 1));
+		appendLocalLog(state, logRow("staging", 2));
+		appendLocalLog(state, logRow("dev", 3, "dev"));
+		appendLocalLog(state, logRow("prod", 4));
+		const ds = fakeDataStore({
+			heads: { prod: liveHead("prod", 4, signer), staging: liveHead("staging", 2, signer), dev: { ...liveHead("dev", 3), channel: "dev" } },
+			seq: 4,
+			settings: signSettings(signer, 3, "2026-12-01T00:00:00.000Z", { defaultBranch: "prod" }),
+		});
+		return { dir, main, fallback, signer, proj, state, ds };
 	}
-	const deployMessages = (calls: Call[]) => calls.filter((c) => c.json?.topic === "TypeTorch/deploy").map((c) => JSON.parse(c.json.message));
+	const deployMessages = (calls: Call[]) => calls.filter((c) => c.json?.topic === "TypeTorch/deploy").map((c) => JSON.parse(c.json.message)).filter((m) => m.k === undefined);
 	const keyFlags = (dir: string) => ["--key-file", paths(dir).main, "--fallback-key-file", paths(dir).fallback];
+	const patches = (calls: Call[]) => calls.filter((c) => c.method === "PATCH").map((c) => readKeyAssetRbxm(c.rbxm!));
+	const settingsSig = (ds: ReturnType<typeof fakeDataStore>, key: string) => {
+		const record = ds.values.settings as { seq: number; at: string; body: string; sig: string };
+		return verifyCanonical(key, `tt1settings\n${record.seq}\n${record.at}\n${record.body}`, record.sig);
+	};
 
-	test("approval none: each prod-channel head goes out again: same artifact and asset, new seq, r = resign, signed with the NEW key", async () => {
-		const { dir, main, proj, state } = withHeads("none");
-		const calls = mockOpenCloud();
-		await captureOutput(() => keys(proj, ["rotate", "--yes", ...keyFlags(dir)]));
-		const fresh = reload(proj).config.signingPublicKeys![0];
+	test("phase 1: the key asset trusts old AND new (nothing revoked), waits, then the live prod heads and the settings are re-signed with the new key", async () => {
+		const { dir, main, proj, ds } = setup();
+		const calls = mockOpenCloud({ ds });
+		const waits: number[] = [];
+		await captureOutput(() => keys(proj, ["rotate", "--yes", ...keyFlags(dir)], undefined, { sleep: async (ms) => void waits.push(ms) }));
+		const config = reload(proj).config;
+		const fresh = readKeyFile(paths(dir).main, { role: "main", universeId: 42 }).info.publicKey;
+		expect(config.signingPublicKeys).toEqual([main.publicKey, fresh]);
+		expect(config.revokedKeys ?? []).toEqual([]);
+		expect(patches(calls)).toEqual([{ publicKeys: [main.publicKey, fresh], revokedKeys: [] }]);
+		expect(waits).toEqual([60_000]); // PROPAGATION_SECONDS, before anything is signed with the new key
 		const messages = deployMessages(calls);
 		expect(messages.map((m) => [m.b, m.a, m.i, m.s, m.r])).toEqual([
 			["prod", 900000004, "12b63b9-000004", 5, "resign"],
 			["staging", 900000002, "12b63b9-000002", 6, "resign"],
 		]);
-		const trust = { assetLoaded: true, publicKeys: [fresh], revokedKeys: [main.publicKey] };
-		for (const m of messages) expect(verifySigned(trust, m, m)).toBe("sig");
-		// the dev-channel head is left alone; the old prod head no longer verifies under the rotated key set
-		expect(messages.some((m) => m.b === "dev")).toBe(false);
-		const log = readLocalLog(state, 42);
-		expect(log.filter((e) => e.action === "resign").map((e) => [e.branch, e.seq, e.fromArtifactId, e.r])).toEqual([
-			["prod", 5, "12b63b9-000004", "resign"],
-			["staging", 6, "12b63b9-000002", "resign"],
-		]);
-		// the order: PATCH the key asset, the rekey hint, then the re-signed heads
+		// Servers on the overlap key asset accept the new signature; servers still on the old one accept the old heads.
+		for (const m of messages) expect(verifySigned({ assetLoaded: true, publicKeys: [main.publicKey, fresh], revokedKeys: [] }, m, m)).toBe("sig");
+		for (const m of messages) expect(verifySigned({ assetLoaded: true, publicKeys: [fresh], revokedKeys: [main.publicKey] }, m, m)).toBe("sig");
+		expect(settingsSig(ds, fresh)).toBe(true);
+		expect((ds.values.settings as { seq: number }).seq).toBe(4);
+		// the order: PATCH, the rekey hint, the re-signed heads (then the settings ping)
 		const order = calls.map((c) => (c.method === "PATCH" ? "patch" : c.json?.topic)).filter(Boolean);
-		expect(order).toEqual(["patch", "TypeTorch/rekey", "TypeTorch/deploy", "TypeTorch/deploy"]);
+		expect(order.slice(0, 4)).toEqual(["patch", "TypeTorch/rekey", "TypeTorch/deploy", "TypeTorch/deploy"]);
+		expect(pendingRotation(config, fresh)).toEqual({ fresh, old: [main.publicKey] });
+		// running it again while both keys are trusted points at --finish
+		await expect(keys(reload(proj), ["rotate", "--yes", "--propagation-wait", "0", ...keyFlags(dir)])).rejects.toThrow(/--finish/);
 	});
-	test("approval all, nobody at a terminal: the re-signs become proposals; approve publishes them signed", async () => {
-		const { dir, proj, state } = withHeads("all");
-		const calls = mockOpenCloud();
-		await captureOutput(() => keys(proj, ["rotate", "--yes", ...keyFlags(dir)]));
+
+	test("phase 1 with the key asset not Approved: the old key file keeps signing; running it again goes on with the same new key", async () => {
+		const { dir, main, proj, ds } = setup();
+		const stuck = mockOpenCloud({ ds, moderation: "Rejected", patchModeration: "Rejected" });
+		const before = readFileSync(proj.configPath, "utf8");
+		await expect(captureOutput(() => keys(proj, ["rotate", "--yes", "--propagation-wait", "0", ...keyFlags(dir)]))).rejects.toThrow(/moderation is Rejected/);
+		expect(readKeyFile(paths(dir).main, { role: "main" }).info.publicKey).toBe(main.publicKey);
+		expect(readFileSync(proj.configPath, "utf8")).toBe(before);
+		expect(stuck.some((c) => c.path.endsWith(":publishMessage"))).toBe(false);
+		const waiting = readKeyFile(`${paths(dir).main}.new`, { role: "main" }).info.publicKey;
+		mockOpenCloud({ ds });
+		await captureOutput(() => keys(reload(proj), ["rotate", "--yes", "--propagation-wait", "0", ...keyFlags(dir)]));
+		expect(readKeyFile(paths(dir).main, { role: "main" }).info.publicKey).toBe(waiting);
+		expect(reload(proj).config.signingPublicKeys).toEqual([main.publicKey, waiting]);
+	});
+
+	test("--finish: nothing left to re-sign (current), the live records verify with the new key: trust only it, revoke the old one", async () => {
+		const { dir, main, proj, ds } = setup();
+		const calls = mockOpenCloud({ ds });
+		await captureOutput(() => keys(proj, ["rotate", "--yes", "--propagation-wait", "0", ...keyFlags(dir)]));
+		const fresh = readKeyFile(paths(dir).main, { role: "main", universeId: 42 }).info.publicKey;
+		const before = deployMessages(calls).length;
+		const { output } = await captureOutput(() => keys(reload(proj), ["rotate", "--finish", "--yes", ...keyFlags(dir)]));
+		expect(deployMessages(calls).length).toBe(before); // heads and settings already carry the new key
+		expect(output).toContain("already signed with the current key");
+		expect(patches(calls).at(-1)).toEqual({ publicKeys: [fresh], revokedKeys: [main.publicKey] });
+		const config = reload(proj).config;
+		expect(config.signingPublicKeys).toEqual([fresh]);
+		expect(config.revokedKeys).toEqual([main.publicKey]);
+		expect(calls.filter((c) => c.json?.topic === "TypeTorch/rekey").length).toBe(2);
+		// again: nothing to finish
+		const again = await captureOutput(() => keys(reload(proj), ["rotate", "--finish", "--yes", ...keyFlags(dir)]));
+		expect(again.output).toContain("no rotation to finish");
+	});
+
+	test("--finish refuses to revoke while a live record is still signed with the old key; both keys stay trusted", async () => {
+		const { dir, main, proj, ds, state } = setup("all");
+		const calls = mockOpenCloud({ ds });
+		// approval "all" and nobody at a terminal: the head re-signs become proposals (not live)
+		await captureOutput(() => keys(proj, ["rotate", "--yes", "--propagation-wait", "0", ...keyFlags(dir)]));
 		expect(deployMessages(calls)).toEqual([]);
+		expect(readProposals(state).filter((p) => p.status === "pending").length).toBe(2);
+		await expect(captureOutput(() => keys(reload(proj), ["rotate", "--finish", "--yes", ...keyFlags(dir)]))).rejects.toThrow(/not revoking yet: 2 live record/);
+		expect(patches(calls).length).toBe(1);
+		expect(reload(proj).config.signingPublicKeys!.length).toBe(2);
+		expect(reload(proj).config.revokedKeys ?? []).not.toContain(main.publicKey);
+	});
+
+	test("--finish waits for the overlap key asset's moderation: not Approved, nothing is re-signed or revoked", async () => {
+		const { dir, proj, ds } = setup();
+		mockOpenCloud({ ds });
+		await captureOutput(() => keys(proj, ["rotate", "--yes", "--propagation-wait", "0", ...keyFlags(dir)]));
+		const calls = mockOpenCloud({ ds, moderation: "Rejected" });
+		await expect(captureOutput(() => keys(reload(proj), ["rotate", "--finish", "--yes", ...keyFlags(dir)]))).rejects.toThrow(/moderation is Rejected/);
+		expect(calls.some((c) => c.method === "PATCH" || c.path.endsWith(":publishMessage"))).toBe(false);
+	});
+
+	test("a live head newer than this machine's log is the one re-signed, never the log's older head (audit C1)", async () => {
+		const { dir, signer, proj, ds } = setup();
+		(ds.values.heads as Record<string, unknown>).prod = liveHead("prod", 7, signer); // deployed from another machine
+		ds.values.seq = 7;
+		const calls = mockOpenCloud({ ds });
+		await captureOutput(() => keys(proj, ["resign", ...keyFlags(dir)]));
+		// the current key already signed both: nothing to do
+		expect(deployMessages(calls)).toEqual([]);
+		await captureOutput(() => keys(proj, ["rotate", "--yes", "--propagation-wait", "0", ...keyFlags(dir)]));
+		expect(deployMessages(calls).map((m) => [m.b, m.a, m.s])).toEqual([
+			["prod", 900000007, 8],
+			["staging", 900000002, 9],
+		]);
+	});
+
+	test("forged, unsigned or junk live heads are skipped with a warning and never block the rotation; a forged head falls back to its signed prev", async () => {
+		const { dir, signer, proj, ds } = setup();
+		const attacker = dual(newKeyFile("main", 42), newKeyFile("fallback", 42));
+		const real = liveHead("prod", 4, signer);
+		(ds.values.heads as Record<string, unknown>).prod = { ...liveHead("prod", 9, attacker), prev: [real] };
+		(ds.values.heads as Record<string, unknown>).staging = liveHead("staging", 2); // unsigned, and this log's staging line is unsigned too
+		(ds.values.heads as Record<string, unknown>).hotfix = { ...liveHead("hotfix", 5, signer), seq: 2 ** 50 }; // absurd
+		writeFileSync(proj.configPath, JSON.stringify({ ...JSON.parse(readFileSync(proj.configPath, "utf8")), channels: { prod: "prod", staging: "prod", hotfix: "prod" } }));
+		const calls = mockOpenCloud({ ds });
+		const { output } = await captureOutput(() => keys(reload(proj), ["rotate", "--yes", "--propagation-wait", "0", ...keyFlags(dir)]));
+		expect(deployMessages(calls).map((m) => [m.b, m.a])).toEqual([["prod", 900000004]]);
+		expect(output).toContain("#9 (the live head) isn't signed by your keys");
+		expect(output).toContain("not re-signing staging");
+		expect(output).toContain("not re-signing hotfix");
+		// --finish isn't blocked by them either
+		await captureOutput(() => keys(reload(proj), ["rotate", "--finish", "--yes", ...keyFlags(dir)]));
+		expect(reload(proj).config.signingPublicKeys!.length).toBe(1);
+	});
+
+	test("--revoke-now (a leaked key): one step, the old key revoked first, then the heads both keys signed are re-signed; a head with only the leaked key's sig is not", async () => {
+		const { dir, main, fallback, signer, proj, ds } = setup();
+		const leaked = { main: signer.main, fallback: parseSigningKey(newKeyFile("fallback", 42).seed) }; // the attacker has the main key only
+		(ds.values.heads as Record<string, unknown>).staging = liveHead("staging", 6, leaked);
+		const calls = mockOpenCloud({ ds });
+		const { output } = await captureOutput(() => keys(proj, ["rotate", "--revoke-now", "--yes", ...keyFlags(dir)]));
+		const fresh = readKeyFile(paths(dir).main, { role: "main", universeId: 42 }).info.publicKey;
+		expect(output).toContain("--revoke-now: the old key is revoked BEFORE");
+		expect(patches(calls)).toEqual([{ publicKeys: [fresh], revokedKeys: [main.publicKey] }]);
+		expect(reload(proj).config.fallbackPublicKey).toBe(fallback.publicKey); // the fallback is never revoked by a rotation
+		// staging's live head is the leaked key's: skipped (this machine's staging line is unsigned, so nothing to fall back to)
+		expect(deployMessages(calls).map((m) => [m.b, m.a])).toEqual([["prod", 900000004]]);
+		expect(settingsSig(ds, fresh)).toBe(true);
+	});
+
+	test("approval all: the re-signs become proposals; approve publishes them signed with the new key", async () => {
+		const { dir, proj, state, ds } = setup("all");
+		mockOpenCloud({ ds });
+		await captureOutput(() => keys(proj, ["rotate", "--yes", "--propagation-wait", "0", ...keyFlags(dir)]));
 		const pending = readProposals(state).filter((p) => p.status === "pending");
 		expect(pending.map((p) => [p.proposal.kind, p.proposal.branch, p.proposal.artifact.assetId])).toEqual([
 			["resign", "prod", 900000004],
@@ -406,31 +550,65 @@ describe("keys rotate re-signs the current prod heads; keys resign", () => {
 		await captureOutput(() => approveProposal(fresh, pending[0], { io: scriptedInteraction({ answers: ["y"] }), oc, keyPaths: paths(dir) }));
 		const message = JSON.parse(published[0]);
 		expect(message).toMatchObject({ b: "prod", a: 900000004, r: "resign", s: 5 });
-		expect(verifySigned({ assetLoaded: true, publicKeys: fresh.config.signingPublicKeys!, revokedKeys: fresh.config.revokedKeys! }, message, message)).toBe("sig");
+		expect(verifySigned({ assetLoaded: true, publicKeys: [fresh.config.signingPublicKeys!.at(-1)!], revokedKeys: [] }, message, message)).toBe("sig");
 	});
-	test("a re-sign proposal whose branch moved since is refused", async () => {
-		const { dir, proj, state } = withHeads("all");
-		mockOpenCloud();
-		await captureOutput(() => keys(proj, ["resign", ...keyFlags(dir)]));
+
+	test("a re-sign proposal whose branch moved since is refused (the live head when readable, else this machine's log)", async () => {
+		const { dir, signer, proj, state, ds } = setup("all");
+		writeKeyFile(paths(dir).main, newKeyFile("main", 42), { replace: true }); // not the key the heads carry: they need a re-sign
+		writeFileSync(proj.configPath, JSON.stringify({ ...JSON.parse(readFileSync(proj.configPath, "utf8")), signingPublicKeys: [...reload(proj).config.signingPublicKeys!, readKeyFile(paths(dir).main, { role: "main" }).info.publicKey] }));
+		mockOpenCloud({ ds });
+		await captureOutput(() => keys(reload(proj), ["resign", ...keyFlags(dir)]));
 		const pending = readProposals(state).find((p) => p.status === "pending" && p.proposal.branch === "prod")!;
-		appendLocalLog(state, head("prod", 9));
-		const oc = { publishMessage: async () => {} } as unknown as OpenCloud;
-		await expect(approveProposal(reload(proj), pending, { io: scriptedInteraction({ answers: ["y"] }), oc, keyPaths: paths(dir) })).rejects.toThrow(/moved since/);
+		expect(pending).toBeDefined();
+		appendLocalLog(state, logRow("prod", 9));
+		const local = { publishMessage: async () => {} } as unknown as OpenCloud;
+		await expect(approveProposal(reload(proj), pending, { io: scriptedInteraction({ answers: ["y"] }), oc: local, keyPaths: paths(dir) })).rejects.toThrow(/moved since/);
+		// with a deploy key that reads the DataStore, the live head decides
+		(ds.values.heads as Record<string, unknown>).prod = liveHead("prod", 10, signer);
+		const live = new OpenCloudClient(FAKE_API_KEY);
+		await expect(approveProposal(reload(proj), pending, { io: scriptedInteraction({ answers: ["y"] }), oc: live, keyPaths: paths(dir) })).rejects.toThrow(/runs 12b63b9-0000010, asset 900000010/);
+		// a forged head naming the proposal's old build doesn't pass for what is live
+		const signed = liveHead("prod", 10, signer);
+		(ds.values.heads as Record<string, unknown>).prod = { ...liveHead("prod", 11), assetId: pending.proposal.artifact.assetId, prev: [signed] };
+		await expect(approveProposal(reload(proj), pending, { io: scriptedInteraction({ answers: ["y"] }), oc: live, keyPaths: paths(dir) })).rejects.toThrow(/runs 12b63b9-0000010, asset 900000010/);
 	});
-	test("keys resign alone re-signs the live prod heads with the current keys", async () => {
-		const { dir, main, proj } = withHeads("none");
-		const calls = mockOpenCloud();
+
+	test("keys resign: heads already signed with the current key are left alone; a failure exits 1", async () => {
+		const { dir, proj, ds } = setup();
+		const calls = mockOpenCloud({ ds });
+		const { output } = await captureOutput(() => keys(proj, ["resign", ...keyFlags(dir)]));
+		expect(deployMessages(calls)).toEqual([]);
+		expect(output).toContain("prod: #4 is already signed with the current key");
+		expect(process.exitCode ?? 0).toBe(0);
+		ds.fail = { heads: 500, deployments: 500, seq: 500 };
 		await captureOutput(() => keys(proj, ["resign", ...keyFlags(dir)]));
-		const messages = deployMessages(calls);
-		expect(messages.map((m) => [m.b, m.s, m.r])).toEqual([
-			["prod", 5, "resign"],
-			["staging", 6, "resign"],
-		]);
-		expect(verifySigned({ assetLoaded: true, publicKeys: [main.publicKey], revokedKeys: [] }, messages[0], messages[0])).toBe("sig");
+		expect(process.exitCode).toBe(1);
+		process.exitCode = 0;
+	});
+
+	test("signedByProject / newestSigned / asSignedHead", () => {
+		const main = newKeyFile("main", 42);
+		const fallback = newKeyFile("fallback", 42);
+		const signer = dual(main, fallback);
+		const head = asSignedHead(liveHead("prod", 4, signer))!;
+		expect(signedByProject("prod", head, [main.publicKey], fallback.publicKey)).toBe(true);
+		expect(signedByProject("staging", head, [main.publicKey], fallback.publicKey)).toBe(false); // the branch is signed too
+		expect(signedByProject("prod", head, [fallback.publicKey], fallback.publicKey)).toBe(false);
+		expect(signedByProject("prod", head, [main.publicKey], main.publicKey)).toBe(false);
+		expect(signedByProject("prod", asSignedHead(liveHead("prod", 4))!, [main.publicKey], fallback.publicKey)).toBe(false);
+		expect(asSignedHead({ ...liveHead("prod", 4, signer), seq: 2 ** 50 })).toBeUndefined();
+		expect(asSignedHead({ ...liveHead("prod", 4, signer), artifactId: 5 })).toBeUndefined();
+		expect(asSignedHead("x")).toBeUndefined();
+		const older = liveHead("prod", 3, signer);
+		expect(newestSigned("prod", { ...liveHead("prod", 4, signer), prev: [older] }, undefined, [main.publicKey], fallback.publicKey)).toMatchObject({ source: "live", head: { seq: 4 } });
+		expect(newestSigned("prod", { ...liveHead("prod", 9), prev: [older] }, undefined, [main.publicKey], fallback.publicKey)).toMatchObject({ source: "prev", head: { seq: 3 } });
+		expect(newestSigned("prod", undefined, older as never, [main.publicKey], fallback.publicKey)).toMatchObject({ source: "log", note: "has no live head in the DataStore" });
+		expect(newestSigned("prod", liveHead("prod", 9), undefined, [main.publicKey], fallback.publicKey).head).toBeUndefined();
 	});
 });
 
-describe("keys rotate", () => {
+describe("keys rotate: the key asset and the key file", () => {
 	function rotated() {
 		const dir = keyDir();
 		const main = newKeyFile("main", 42);
@@ -440,56 +618,54 @@ describe("keys rotate", () => {
 		const proj = project({ signingPublicKeys: [main.publicKey], fallbackPublicKey: fallback.publicKey, keyAssetId: 555 });
 		return { dir, main, fallback, proj };
 	}
-	test("new main key: PATCH (PublicKeys = new, old revoked), key file replaced, typetorch.json updated, TypeTorch/rekey {t}", async () => {
+	const rotate = ["rotate", "--yes", "--propagation-wait", "0"];
+	test("phase 1: PATCH (PublicKeys = old + new), key file replaced, typetorch.json updated, TypeTorch/rekey {t}; prints no seed", async () => {
 		const { dir, main, fallback, proj } = rotated();
 		const calls = mockOpenCloud();
-		const { output } = await captureOutput(() => keys(proj, ["rotate", "--yes", "--key-file", paths(dir).main]));
+		const { output } = await captureOutput(() => keys(proj, [...rotate, "--key-file", paths(dir).main, "--fallback-key-file", paths(dir).fallback]));
 		const config = reload(proj).config;
 		const fresh = readKeyFile(paths(dir).main, { role: "main", universeId: 42 }).info.publicKey;
 		expect(fresh).not.toBe(main.publicKey);
-		expect(config.signingPublicKeys).toEqual([fresh]);
-		expect(config.revokedKeys).toEqual([main.publicKey]);
-		expect(config.fallbackPublicKey).toBe(fallback.publicKey); // the fallback is never revoked by a rotation
+		expect(config.signingPublicKeys).toEqual([main.publicKey, fresh]);
+		expect(config.fallbackPublicKey).toBe(fallback.publicKey);
 		const patch = calls.find((c) => c.method === "PATCH")!;
 		expect(patch.request).toEqual({ assetId: 555 });
-		expect(readKeyAssetRbxm(patch.rbxm!)).toEqual({ publicKeys: [fresh], revokedKeys: [main.publicKey] });
-		const rekey = calls.find((c) => c.path === "/cloud/v2/universes/42:publishMessage")!;
-		expect(rekey.json.topic).toBe("TypeTorch/rekey");
+		expect(readKeyAssetRbxm(patch.rbxm!)).toEqual({ publicKeys: [main.publicKey, fresh], revokedKeys: [] });
+		const rekey = calls.find((c) => c.json?.topic === "TypeTorch/rekey")!;
 		expect(JSON.parse(rekey.json.message).t).toBeNumber();
-		// order: the key asset changes before the hint
 		expect(calls.findIndex((c) => c.method === "PATCH")).toBeLessThan(calls.indexOf(rekey));
 		expect(existsSync(`${paths(dir).main}.new`)).toBe(false);
 		expect(output).not.toContain(seedOf(paths(dir).main));
-		// prod deploys now sign with the new main key (and the same fallback)
-		const signer = loadSigner(reload(proj), paths(dir));
-		expect(signer.main.publicKey).toBe(fresh);
+		// prod deploys now sign with the new main key (and the same fallback), trusted while both are listed
+		expect(loadSigner(reload(proj), paths(dir)).main.publicKey).toBe(fresh);
 	});
-	test("a lost main key: rotate works without the old file", async () => {
-		const { dir, main, proj } = rotated();
+	test("a lost main key: phase 1 works without the old file (the old key stays trusted until --finish)", async () => {
+		const { main, proj } = rotated();
 		const lost = join(keyDir(), "gone.key");
 		mockOpenCloud();
-		await captureOutput(() => keys(proj, ["rotate", "--yes", "--key-file", lost]));
-		expect(reload(proj).config.revokedKeys).toEqual([main.publicKey]);
-		expect(readKeyFile(lost, { role: "main" }).info.publicKey).toBe(reload(proj).config.signingPublicKeys![0]);
-		expect(existsSync(paths(dir).main)).toBe(true);
+		await captureOutput(() => keys(proj, [...rotate, "--key-file", lost]));
+		const config = reload(proj).config;
+		expect(config.signingPublicKeys).toEqual([main.publicKey, readKeyFile(lost, { role: "main" }).info.publicKey]);
 	});
 	test("a failed PATCH changes nothing: same key file, same typetorch.json, no rekey, no leftover", async () => {
 		const { dir, proj } = rotated();
 		const before = { key: readFileSync(paths(dir).main, "utf8"), config: readFileSync(proj.configPath, "utf8") };
 		const calls = mockOpenCloud({ patchFails: true });
-		await expect(captureOutput(() => keys(proj, ["rotate", "--yes", "--key-file", paths(dir).main]))).rejects.toThrow(/nothing changed/);
+		await expect(captureOutput(() => keys(proj, [...rotate, "--key-file", paths(dir).main]))).rejects.toThrow(/nothing changed/);
 		expect(readFileSync(paths(dir).main, "utf8")).toBe(before.key);
 		expect(readFileSync(proj.configPath, "utf8")).toBe(before.config);
 		expect(calls.some((c) => c.path.endsWith(":publishMessage"))).toBe(false);
 		expect(existsSync(`${paths(dir).main}.new`)).toBe(false);
 	});
-	test("asks y/N at a terminal; refuses without --yes when nobody can answer; needs keys init first", async () => {
+	test("asks y/N at a terminal; refuses without --yes when nobody can answer; needs keys init first; flag combinations", async () => {
 		const { dir, proj } = rotated();
 		const calls = mockOpenCloud();
 		await expect(keys(proj, ["rotate", "--key-file", paths(dir).main])).rejects.toThrow(/--yes/);
 		await expect(keys(proj, ["rotate", "--key-file", paths(dir).main], scriptedInteraction({ answers: ["n"] }))).rejects.toThrow(/cancelled/);
 		expect(calls).toEqual([]);
-		await captureOutput(() => keys(proj, ["rotate", "--key-file", paths(dir).main], scriptedInteraction({ answers: ["y"] })));
+		await expect(keys(proj, ["rotate", "--finish", "--revoke-now", "--yes"])).rejects.toThrow(/pick one/);
+		await expect(keys(proj, ["resign", "--finish"])).rejects.toThrow(/belongs to/);
+		await captureOutput(() => keys(proj, ["rotate", "--propagation-wait", "0", "--key-file", paths(dir).main], scriptedInteraction({ answers: ["y"] })));
 		expect(calls.some((c) => c.method === "PATCH")).toBe(true);
 		await expect(keys(project(), ["rotate", "--yes", "--key-file", paths(keyDir()).main])).rejects.toThrow(/keys init/);
 	});

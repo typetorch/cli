@@ -42,6 +42,11 @@ export interface LocalDeployment extends RegistryDeployment {
 	protocolHash?: string;
 	/** An automatic rollback (--wait): why, and the deploy it undid. */
 	autoRollback?: { reason: string; fromSeq: number; fromArtifactId: string };
+	/** A one-way deploy (floor.ts): it wrote the branch's data floor. */
+	oneWay?: { why: string; dataVersion?: number };
+	/** The build's DataVersion and HealthRollback (floor.ts), for a later promote. */
+	dataVersion?: number;
+	healthRollback?: boolean;
 	/** Where the seq came from (seqstore.ts): the DataStore counter, the shared sources read, or this machine only. */
 	seqSource?: "counter" | "read" | "local";
 	/**
@@ -115,6 +120,9 @@ export interface UploadRecord {
 	protocolHash?: string;
 	/** `deploy --reupload`: the asset id these same bytes had before (taken down by moderation, or unavailable). */
 	reuploadOf?: number;
+	/** The payload's DataVersion and whether it rolls back on its own (HealthRollback), floor.ts. */
+	dataVersion?: number;
+	healthRollback?: boolean;
 }
 
 export function readUploads(dir: string, universeId?: number): UploadRecord[] {

@@ -257,6 +257,15 @@ describe("login task", () => {
 		expect(win.files[1].content).toContain(", 0, False");
 		expect(win.install[0][0]).toBe("wscript.exe");
 	});
+	test("paths with % are escaped for systemd and .cmd; line breaks (and quotes on Windows) are refused (audit S6)", () => {
+		const linux = loginTask({ ...base, platform: "linux", gameDir: "/home/u/100%game" });
+		expect(linux.files[0].content).toContain("WorkingDirectory=/home/u/100%%game");
+		expect(linux.files[0].content).toContain("StandardOutput=append:/home/u/100%%game/.typetorch/backend.log");
+		const win = loginTask({ ...base, platform: "win32", home: "C:\\Users\\u", gameDir: "C:\\games\\%TEMP%", bun: "C:\\bun.exe" });
+		expect(win.files[0].content).toContain('cd /d "C:\\games\\%%TEMP%%"');
+		expect(() => loginTask({ ...base, platform: "linux", gameDir: "/home/u/a\nExecStartPre=/bin/x" })).toThrow("line break");
+		expect(() => loginTask({ ...base, platform: "win32", home: "C:\\Users\\u", gameDir: 'C:\\a" & calc & "', bun: "C:\\bun.exe" })).toThrow("double quote");
+	});
 	test("cloudflared's install per OS", () => {
 		expect(cloudflaredInstall("win32", "x64", "/h").cmd?.slice(0, 2)).toEqual(["winget", "install"]);
 		expect(cloudflaredInstall("darwin", "arm64", "/h").cmd).toEqual(["brew", "install", "cloudflared"]);
@@ -274,7 +283,7 @@ describe("ssh helpers", () => {
 		expect(args.slice(0, 3)).toEqual(["ssh", "-p", "2222"]);
 		expect(args).toContain("BatchMode=yes");
 		expect(args).toContain("ControlPath=/h/.ssh/typetorch-%C");
-		expect(args.slice(-2)).toEqual(["root@203.0.113.5", "bash -s"]);
+		expect(args.slice(-3)).toEqual(["--", "root@203.0.113.5", "bash -s"]);
 		const win = sshArgs({ host: "h", user: "u", port: 22 }, "win32", "C:\\h");
 		expect(win.join(" ")).not.toContain("BatchMode");
 		expect(win.join(" ")).not.toContain("ControlMaster");
@@ -568,6 +577,9 @@ describe("backend bless", () => {
 		const { generateSigningKey, parseSigningKey } = await import("../src/signing");
 		const { blessMessage } = await import("../src/backend");
 		const { verify, createPublicKey } = await import("node:crypto");
+		// Output mode is process-wide; this test needs the human (non --json) path whatever ran before it.
+		const { setOutputMode } = await import("../src/log");
+		setOutputMode({ json: false, verbose: false });
 		const dir = gameDir();
 		writeFileSync(join(dir, ".env"), `TYPETORCH_ADMIN_TOKEN=${"a".repeat(64)}\n`);
 		useSettings(new Settings({ gameDir: dir, env: {} }));

@@ -5,11 +5,12 @@
  *   --name value      string
  *   --name=value      string
  *   --name [n]        optional: true alone, or the next argument when it is a whole number (`--wait`, `--wait 60`)
+ *   --name [value]    maybe: true alone (or before another --flag), else the next argument (`--projects`, `--projects a,b`)
  *   --name value ...  list: like string, but repeatable; every value in order (`flagList`), the last in `flags`
  *   --                everything after is positional
  */
 
-export type FlagType = "boolean" | "string" | "optional" | "list";
+export type FlagType = "boolean" | "string" | "optional" | "maybe" | "list";
 export type FlagSpec = Record<string, FlagType>;
 
 export interface ParsedArgs {
@@ -61,6 +62,11 @@ export function parseArgs(argv: string[], spec: FlagSpec): ParsedArgs {
 			if (type === "boolean") {
 				if (value !== undefined) throw new UsageError(`--${name} takes no value`);
 				flags[name] = true;
+				continue;
+			}
+			if (type === "maybe") {
+				if (value === undefined && argv[i + 1] !== undefined && !argv[i + 1].startsWith("-")) value = argv[++i];
+				flags[name] = value === "" ? true : (value ?? true);
 				continue;
 			}
 			if (type === "optional") {

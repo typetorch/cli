@@ -68,6 +68,19 @@ export interface Proposal {
 	test?: TestSummary;
 	/** Dev-channel rollout % for the message (`--rollout`); `typetorch approve --rollout` overrides it. */
 	rollout?: number;
+	/**
+	 * The live branch head when proposed (DataStore heads; null: none). `approve` publishes only while it is still the
+	 * head (compare-and-set): a deploy that landed meanwhile stops the approval. Absent on older proposals (no check).
+	 */
+	expected?: { seq: number; assetId: number; artifactId: string; commit: string; deployedAt?: string } | null;
+	/** A one-way deploy (floor.ts): approving it writes the data floor first. */
+	oneWay?: { why: string; dataVersion?: number };
+	/** --force-data was passed when proposing (a rollback / promote below the data floor). */
+	forceData?: boolean;
+	/** A baseline data floor for a branch without one (floor.ts). */
+	baselineFloor?: { dataVersion: number };
+	/** The build's DataVersion / HealthRollback (floor.ts). */
+	data?: { dataVersion?: number; healthRollback?: boolean };
 	universeId?: number;
 	project?: string;
 }

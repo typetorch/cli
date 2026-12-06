@@ -19,9 +19,9 @@ import { CompileTracker, stripAnsi } from "./compile.ts";
 import { API_VERSION, ROJO_DEFAULT_PORT, type Hello, type ServeStatus } from "./protocol.ts";
 import { ClaudeBridge } from "./claude.ts";
 import { JobRunner } from "./jobs.ts";
-import { Pairing } from "./pairing.ts";
-import { RemoteGateway } from "./remote.ts";
-import { ensureCloudflared, QuickTunnel } from "./tunnel.ts";
+import { hostDir } from "./devices.ts";
+import type { HubFile, HubTunnel } from "./hub.ts";
+import { ensureHub, HubLink, type HubHandle } from "./hubclient.ts";
 import { ControlServer } from "./server.ts";
 import { Supervisor } from "./supervisor.ts";
 import { PathWatch, watchedPaths } from "./pathwatch.ts";
@@ -52,15 +52,22 @@ export interface ServeOptions {
 	devBranch?: string;
 	/** The jobs' command line (tests). */
 	jobCommand?: (args: string[]) => string[];
-	/** --remote: the gateway's port for a Studio on another machine (remote.ts); absent: local only. */
+	/**
+	 * --remote: the serve hub's public port for Studios on other machines (hub.ts; started when it isn't running, else
+	 * this serve registers with it); absent: local only.
+	 */
 	remotePort?: number;
 	/**
-	 * --remote's public address: "quick" (default) opens a Cloudflare quick tunnel (tunnel.ts) and prints a pairing link
-	 * for it, `{url}` is a tunnel the owner runs (--url), "none" leaves it to them (--no-tunnel).
+	 * --remote's public address, for a hub this serve starts: "quick" (default) a Cloudflare quick tunnel (tunnel.ts),
+	 * `{url}` a tunnel the owner runs (--url), "none" leaves it to them (--no-tunnel).
 	 */
-	remoteTunnel?: "quick" | "none" | { url: string };
-	/** Finds or installs cloudflared (tests). */
-	cloudflared?: () => Promise<string>;
+	remoteTunnel?: HubTunnel;
+	/** Minutes a hub this serve starts waits with no serve registered before it exits. */
+	hubIdleMinutes?: number;
+	/** The hub's config folder (default devices.ts hostDir; tests: a temp folder). */
+	hubDir?: string;
+	/** Finds or starts the hub (tests: an in-process one). */
+	ensureHub?: () => Promise<HubHandle>;
 	/**
 	 * --claude: also runs remote-claude (@typetorch/dev-server) without a tunnel, for the plugin's Claude tab (claude.ts):
 	 * its command line (the dev-server's entry, without arguments), the environment it gets, and --claude-users.
@@ -160,6 +167,7 @@ export async function startServe(options: ServeOptions): Promise<RunningServe> {
 		command: options.jobCommand,
 	});
 	let remoteState: NonNullable<ServeStatus["remote"]> | undefined;
+	let hubLink: HubLink | undefined;
 	let pathWatch: PathWatch | undefined;
 	const control = new ControlServer({
 		hello,
@@ -177,7 +185,7 @@ export async function startServe(options: ServeOptions): Promise<RunningServe> {
 		},
 		jobs,
 		assets: () => assetsSummary(root, options.devBranch ?? "dev"),
-		pairing: options.remotePort !== undefined ? new Pairing(root) : undefined,
+		hubSecret: () => hubLink?.forwardSecret,
 		claude: new ClaudeBridge({ root }),
 	});
 	function log(source: string, level: "info" | "warn" | "error", text: string) {
@@ -196,19 +204,41 @@ export async function startServe(options: ServeOptions): Promise<RunningServe> {
 			.flatMap((c) => (c.pid ? [{ name: c.name, pid: c.pid, program: basename(c.command[0] ?? "").replace(/\.exe$/i, "") }] : []));
 		writeServeFile(root, { port, pid: process.pid, rojoPort, startedAt, root, logFile: options.logFile, children });
 	}
-	let remote: RemoteGateway | undefined;
+	// --remote: register with the PC's serve hub (one gateway and tunnel for every project; hub.ts), starting it if needed.
+	let sharedUrl: string | undefined;
+	const project0 = { project: project.config.project, universeId: project.config.universeId, placeId: project.config.placeId };
+	// One link to share for this project: the hub's address with a one-time code in it (devices.ts); `serve pair` makes more.
+	const share = async (info: HubFile) => {
+		remoteState = { ...remoteState, port: info.port, tunnel: info.tunnel, ...(info.url ? { url: info.url } : {}) };
+		if (!info.url || info.url === sharedUrl || !hubLink) return;
+		if (sharedUrl) log("remote", "warn", "the hub's tunnel has a new address: remote Studios pair again with the new link");
+		sharedUrl = info.url;
+		try {
+			const code = await hubLink.code([project0]);
+			remoteState = { ...remoteState!, url: code.url ?? info.url, link: code.link, linkExpiresAt: code.expiresAt };
+			log("remote", "info", `pairing link for ${project0.project}: ${code.link} (works once, until ${new Date(code.expiresAt).toLocaleTimeString()}; \`typetorch serve pair\` makes another, also for several projects). In Studio: TypeTorch panel > Remote server > paste it > Pair`);
+		} catch (error) {
+			log("remote", "warn", `no pairing link: ${(error as Error).message}`);
+		}
+	};
 	if (options.remotePort !== undefined) {
-		remote = new RemoteGateway({
-			control,
-			pairing: control.pairingStore!,
-			rojoPort: () => hello().rojoPort,
+		const dir = options.hubDir ?? hostDir();
+		const hubPort = options.remotePort;
+		const tunnel = options.remoteTunnel ?? "quick";
+		hubLink = new HubLink({
+			ensure: options.ensureHub ?? (() => ensureHub({ dir, port: hubPort, tunnel, idleMinutes: options.hubIdleMinutes, log: (level, text) => log("remote", level, text) })),
+			registration: () => ({ ...project0, root, controlPort: port, rojoPort: hello().rojoPort, pid: process.pid }),
 			log: (level, text) => log("remote", level, text),
+			onHub: (info) => void share(info),
 		});
 		try {
-			await remote.listen(options.remotePort);
+			const info = await hubLink.start();
+			if (info.tunnel === "none") log("serve", "info", `serve hub on 127.0.0.1:${info.port}: point your tunnel at http://localhost:${info.port}, then \`typetorch serve pair --url <its address>\` for a pairing link`);
+			else log("serve", "info", `serve hub on 127.0.0.1:${info.port}${info.url ? `, behind ${info.url}` : "; its quick tunnel is starting"}`);
 		} catch (error) {
+			await hubLink.stop();
 			await control.close();
-			throw error;
+			throw new Error(`--remote: ${(error as Error).message}`);
 		}
 	}
 	const watchCommand = options.watchCommand ?? (typeof known.watch === "string" ? ["bun", "run", "watch"] : ["bun", "run", "rbxtsc", "-w"]);
@@ -264,55 +294,17 @@ export async function startServe(options: ServeOptions): Promise<RunningServe> {
 	saveServeFile();
 	log("serve", "info", `control API on 127.0.0.1:${port}, Rojo on ${rojoPort} (${projectFile}); the TypeTorch Studio plugin connects by itself`);
 	if (relative(root, options.cwd)) log("serve", "info", `game repo: ${root}`);
-	let tunnel: QuickTunnel | undefined;
-	if (remote) {
-		const gateway = remote;
-		const pairing = control.pairingStore!;
-		const tunnelMode = options.remoteTunnel ?? "quick";
-		remoteState = { port: gateway.port, tunnel: tunnelMode === "quick" ? "quick" : tunnelMode === "none" ? "none" : "own" };
-		// One link to share: the public address with a one-time code in it (pairing.ts); `serve pair` makes another.
-		const share = (url: string) => {
-			const code = pairing.newCode(url);
-			remoteState = { ...remoteState!, url: code.url, link: code.link, linkExpiresAt: code.expiresAt };
-			log("remote", "info", `pairing link: ${code.link} (works once, until ${new Date(code.expiresAt).toLocaleTimeString()}; \`typetorch serve pair\` makes another). In Studio: TypeTorch panel > Remote server > paste it > Pair`);
-		};
-		if (tunnelMode === "none") {
-			log("serve", "info", `remote gateway on 127.0.0.1:${gateway.port}: point your tunnel at http://localhost:${gateway.port}, then \`typetorch serve pair --url <its address>\` for a pairing link`);
-		} else if (tunnelMode !== "quick") {
-			log("serve", "info", `remote gateway on 127.0.0.1:${gateway.port}, behind ${tunnelMode.url}`);
-			share(tunnelMode.url);
-		} else {
-			log("serve", "info", `remote gateway on 127.0.0.1:${gateway.port}; opening a Cloudflare quick tunnel to it`);
-			void (options.cloudflared ?? (() => ensureCloudflared((level, text) => log("remote", level, text))))()
-				.then((exe) => {
-					if (stopping) return;
-					tunnel = new QuickTunnel({
-						exe,
-						port: gateway.port,
-						log: (level, text) => log("remote", level, text),
-						onUrl: (url) => {
-							if (remoteState?.url && remoteState.url !== url) log("remote", "warn", "the tunnel restarted with a new address: remote Studios pair again with the new link");
-							share(url);
-						},
-					});
-					tunnel.start();
-				})
-				.catch((error) => log("remote", "error", `no tunnel: ${(error as Error).message}. Run your own and use \`typetorch serve pair --url <its address>\`, or start serve with --url <it>`));
-		}
-	}
-
 	async function stop() {
 		stopping ??= (async () => {
 			log("serve", "info", "stopping");
 			pathWatch?.stop();
 			await supervisor.stopAll();
-			tunnel?.stop();
-			await remote?.close();
+			await hubLink?.stop();
 			await control.close();
 			removeServeFile(root, process.pid);
 			markStopped();
 		})();
 		return stopping;
 	}
-	return { port, rojoPort, control, remotePort: remote?.port, stop, stopped };
+	return { port, rojoPort, control, remotePort: hubLink?.hub?.info.port, stop, stopped };
 }

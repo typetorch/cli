@@ -3,7 +3,7 @@
  * outside world (PATH lookups, child processes, fetch, the other CLI commands), all injectable so tests run a phase
  * against fakes. Helpers for the files init writes (.env, .gitignore) live here too.
  */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs, type FlagSpec, type ParsedArgs } from "../args.ts";
@@ -118,7 +118,13 @@ export function upsertDotEnv(file: string, values: Record<string, string>): { cr
 		out.push(`${key}=${value}`);
 		changed.push(key);
 	}
-	writeFileSync(file, out.join("\n") + "\n");
+	// The file holds keys and tokens: owner-only on POSIX (audit S5; Windows ignores the mode).
+	writeFileSync(file, out.join("\n") + "\n", { mode: 0o600 });
+	if (process.platform !== "win32") {
+		try {
+			chmodSync(file, 0o600);
+		} catch {}
+	}
 	return { created, changed };
 }
 

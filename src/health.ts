@@ -46,7 +46,7 @@ export interface EffectiveHealth {
 	window: number;
 	rollback: boolean;
 	/** Where the values come from: the kernel defaults, or typetorch.json (at least one value set for the channel). */
-	source: "default" | "typetorch.json";
+	source: "default" | "typetorch.json" | "one-way deploy";
 }
 
 const SETTING_KEYS = ["errors", "window", "rollback"] as const;

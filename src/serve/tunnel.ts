@@ -9,11 +9,11 @@
  * restart) goes to `onUrl` once it answers.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tunnelUrlIn } from "../backendrun.ts";
-import { childEnv } from "../env.ts";
+import { childEnv, inheritedEnv } from "../env.ts";
 import { cloudflaredInstall } from "../init/thispc.ts";
 import { which } from "../runtime.ts";
 
@@ -45,7 +45,7 @@ export async function ensureCloudflared(log: Log): Promise<string> {
 	if (!how.cmd || !which(how.cmd[0])) throw new Error(`cloudflared isn't installed: ${how.show}`);
 	log("info", `cloudflared isn't installed; installing it (${how.show})`);
 	const code = await new Promise<number | null>((done) => {
-		const child = spawn(how.cmd![0], how.cmd!.slice(1), { stdio: "ignore", windowsHide: true });
+		const child = spawn(how.cmd![0], how.cmd!.slice(1), { stdio: "ignore", windowsHide: true, env: inheritedEnv() });
 		child.on("error", () => done(-1));
 		child.on("exit", done);
 	});
@@ -83,8 +83,13 @@ export class QuickTunnel {
 
 	constructor(private readonly options: QuickTunnelOptions) {
 		this.config = join(mkdtempSync(join(tmpdir(), "tt-serve-tunnel-")), "config.yml");
-		writeFileSync(this.config, "# empty: a quick tunnel even when ~/.cloudflared/config.yml exists\n");
 		this.fetch = options.fetch ?? fetch;
+	}
+
+	/** The empty config file (made again after a stop removed its temp folder). */
+	private writeConfig() {
+		mkdirSync(dirname(this.config), { recursive: true });
+		writeFileSync(this.config, "# empty: a quick tunnel even when ~/.cloudflared/config.yml exists\n");
 	}
 
 	start() {
@@ -97,10 +102,13 @@ export class QuickTunnel {
 		this.child?.kill();
 		this.child = undefined;
 		this.url = undefined;
+		// The temp folder with the empty config (audit O3: one was left in the temp dir per serve run).
+		rmSync(dirname(this.config), { recursive: true, force: true });
 	}
 
 	private spawn() {
 		const { exe, port, log } = this.options;
+		this.writeConfig();
 		const child = spawn(exe, ["tunnel", "--config", this.config, "--no-autoupdate", "--url", `http://127.0.0.1:${port}`], {
 			stdio: ["ignore", "pipe", "pipe"],
 			windowsHide: true,

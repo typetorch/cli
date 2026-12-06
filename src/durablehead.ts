@@ -27,7 +27,7 @@
 import { createHash } from "node:crypto";
 import { debug, info, warn } from "./log.ts";
 import type { DeployMessage, OpenCloud } from "./opencloud.ts";
-import { DEPLOYMENTS_KEY, HEADS_KEY, SEQ_DATASTORE } from "./seqstore.ts";
+import { DEPLOYMENTS_KEY, HEADS_KEY, SEQ_DATASTORE, SEQ_SANE_MAX } from "./seqstore.ts";
 
 /** The kernel keeps this many deployments (Constants.DEPLOYMENTS_KEPT). */
 export const DEPLOYMENTS_KEPT = 100;
@@ -111,6 +111,8 @@ const isSigned = (head: Record<string, unknown>) => typeof head.sig === "string"
  */
 export function headReplaces(stored: unknown, head: KernelHead): boolean {
 	if (!isHead(stored)) return true;
+	// A stored seq above SEQ_SANE_MAX is junk (game-written, audit S2), signed-looking or not: it never blocks a head.
+	if (typeof stored.seq === "number" && stored.seq > SEQ_SANE_MAX) return true;
 	if (isSigned(stored) && !isSigned(head as unknown as Record<string, unknown>)) return false;
 	const storedSeq = typeof stored.seq === "number" ? stored.seq : 0;
 	if (head.seq !== storedSeq) return head.seq > storedSeq;
@@ -243,21 +245,57 @@ export async function updateEntry(oc: Requester, universeId: number, key: string
 }
 
 export interface DurableHeadResult {
-	heads: KeyWrite;
+	heads: KeyWrite & {
+		/** The compare-and-set refused: the branch head moved since the command read it (this is what is there now). */
+		moved?: { seq: number; assetId: number; artifactId: string; commit: string; deployedAt?: string };
+	};
 	deployments: KeyWrite;
 	/** Skipped: the client can't make requests (tests' fakes, dry runs). */
 	skipped?: boolean;
 }
 
-/** Writes the message's head and history entry into the DataStore (both keys at once). Never throws. */
-export async function storeDurableHead(oc: Requester | undefined, universeId: number, message: DeployMessage, at = new Date()): Promise<DurableHeadResult> {
+export interface StoreOptions {
+	/**
+	 * Compare-and-set (plans/40 item 1): the branch head the command read when it started (null: none). The head is
+	 * written only while the stored one is still that head; otherwise nothing is written and `heads.moved` says what
+	 * landed. Undefined: no check (the head wasn't readable, or a re-send).
+	 */
+	expected?: { seq: number; assetId: number } | null;
+	/** Which stored heads count for the check (headtrust.ts genuineHead): junk or forged ones never block a deploy. */
+	genuine?: (value: unknown) => boolean;
+	/** headMoved (livehead.ts), injected to keep this module free of the trust rules. */
+	moved?: (current: unknown, expected: { seq: number; assetId: number } | null, writing: { seq: number; assetId: number }, genuine: (value: unknown) => boolean) => boolean;
+}
+
+/**
+ * Writes the message's head and then its history entry into the DataStore. The head first: with `expected`, a branch
+ * that moved meanwhile stops here and the history entry is not added. Never throws.
+ */
+export async function storeDurableHead(oc: Requester | undefined, universeId: number, message: DeployMessage, at = new Date(), options: StoreOptions = {}): Promise<DurableHeadResult> {
 	if (!oc || typeof oc.request !== "function") return { heads: {}, deployments: {}, skipped: true };
 	const head = kernelHead(message, at);
 	const entry = kernelDeployment(message, at);
-	const [heads, deployments] = await Promise.all([
-		updateEntry(oc, universeId, HEADS_KEY, (value) => mergeHeads(value, message.b, head)),
-		updateEntry(oc, universeId, DEPLOYMENTS_KEY, (value) => mergeDeploymentList(value, entry)),
-	]);
+	let moved: DurableHeadResult["heads"]["moved"];
+	const heads: DurableHeadResult["heads"] = await updateEntry(oc, universeId, HEADS_KEY, (value) => {
+		moved = undefined;
+		if (options.expected !== undefined && options.moved) {
+			const current = plainObject(value)?.[message.b];
+			if (options.moved(current, options.expected, { seq: head.seq, assetId: head.assetId }, options.genuine ?? (() => true))) {
+				const c = current as Record<string, unknown>;
+				moved = {
+					seq: c.seq as number,
+					assetId: c.assetId as number,
+					artifactId: String(c.artifactId ?? ""),
+					commit: String(c.commit ?? ""),
+					...(typeof c.deployedAt === "string" ? { deployedAt: c.deployedAt } : {}),
+				};
+				return undefined;
+			}
+		}
+		return mergeHeads(value, message.b, head);
+	});
+	if (moved) return { heads: { ...heads, outcome: undefined, moved }, deployments: {} };
+	const deployments = await updateEntry(oc, universeId, DEPLOYMENTS_KEY, (value) => mergeDeploymentList(value, entry));
 	return { heads, deployments };
 }
 

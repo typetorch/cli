@@ -26,9 +26,11 @@ import type { LiveHead } from "../deployments.ts";
 import { settings } from "../env.ts";
 import { gitInfo } from "../git.ts";
 import { interaction, NotInteractiveError, type Interaction } from "../interact.ts";
-import { bold, dim, emitJson, formatTimings, info, isJson, red, Stopwatch, table, yellow } from "../log.ts";
+import { mergeKeys } from "../keyasset.ts";
+import { bold, dim, emitJson, formatTimings, info, isJson, red, Stopwatch, table, warn, yellow } from "../log.ts";
 import { branchChannel, formatSources, strictest, type Channel } from "../naming.ts";
 import { DEPLOY_TOPIC, type OpenCloud } from "../opencloud.ts";
+import { newestSigned } from "./keys.ts";
 import {
 	age,
 	appendProposal,
@@ -65,6 +67,9 @@ import { autoRefreshBackup } from "./backup.ts";
 import { describeTest, GATE_FLAGS, gateRelease, type TestDeps } from "./test.ts";
 import { gatePolicy, skipReason, type TestSummary } from "../cloudtest.ts";
 import { checkRollout, parseRollout } from "../rollout.ts";
+import { readSharedSeq } from "../seqstore.ts";
+import { describeHead, historyForRelease, readLiveHead, type ExpectedHead } from "../livehead.ts";
+import { checkFloor, checkOneWayBuild, DataFloorError, dataFactsFor, describeFloor, oneWayPlan, planRequest, readFloors, type OneWayPlan } from "../floor.ts";
 
 export const PROPOSED_BY_VAR = "TYPETORCH_PROPOSED_BY";
 
@@ -134,6 +139,14 @@ export function describeProposal(state: ProposalState, head: LiveHead | undefine
 }
 
 /**
+ * The channel a proposal is approved and signed for: the stricter of what it was proposed as and what typetorch.json
+ * says now (a branch moved from dev to prod meanwhile is signed, waited on and rolled back as prod).
+ */
+export function approvalChannel(proj: Pick<Project, "config">, proposal: Pick<Proposal, "branch" | "branchChannel">): Channel {
+	return strictest(branchChannel(proj.config, proposal.branch), undefined, proposal.branchChannel);
+}
+
+/**
  * Approves one pending proposal: details -> y/N -> publish -> "approved" event. Returns undefined when the person says
  * no (the proposal stays pending).
  */
@@ -162,20 +175,71 @@ export async function approveProposal(
 	const dir = projectStateDir(proj);
 	const deployer = options.oc ?? openCloud("deploy")!;
 	const watch = new Stopwatch();
-	const history = await watch.stage("read", () => readHistory(proj));
+	// The live history (livehead.ts) for releases, so the floor check sees builds deployed elsewhere; a re-sign keeps
+	// this machine's log (its own check below reads the DataStore head).
+	const history =
+		p.kind === "resign" ? await watch.stage("read", () => readHistory(proj)) : (await watch.stage("read", () => historyForRelease(proj, deployer, p.branch, warn))).history;
 	const head = history.heads.get(p.branch);
 	for (const line of describeProposal(state, head)) info(line);
+	if (p.forceData) warn(`--force-data: this ${p.kind} may go below ${p.branch}'s data floor (a one-way deploy); old code could read or overwrite migrated player data`);
+	if (p.oneWay) warn(`ONE-WAY deploy ("${p.oneWay.why}"${p.oneWay.dataVersion !== undefined ? `, dataVersion ${p.oneWay.dataVersion}` : ""}): approving writes ${p.branch}'s data floor first; rollback / promote / pin below it need --force-data afterwards`);
 
-	const targetChannel = strictest(branchChannel(proj.config, p.branch), undefined, p.branchChannel);
+	const targetChannel = approvalChannel(proj, p);
 	if (p.kind === "resign") {
-		// Re-signing republishes exactly what is live (keys rotate); it never moves a branch.
-		if (!head || head.assetId !== p.artifact.assetId) {
-			throw new Error(`${p.branch} moved since this re-sign was proposed (it runs ${head ? `${head.artifactId}, asset ${head.assetId}` : "nothing"}); reject it (typetorch reject ${p.id}) and run \`typetorch keys resign\` to re-sign the current heads`);
+		// Re-signing republishes exactly what is live (keys rotate); it never moves a branch. What is live: the kernel's
+		// DataStore heads when the deploy key reads them (keys resign takes its heads from there), else this machine's log.
+		let live: { artifactId: string; assetId: number } | undefined = head;
+		if (typeof deployer.request === "function") {
+			const shared = await readSharedSeq(deployer, proj.config.universeId);
+			// Only a head the project's keys signed counts (game code can write the DataStore): what keys resign picks. A key
+			// --revoke-now just revoked still counts, next to the fallback's sigF.
+			const c = proj.config;
+			const local = history.rows.filter((row) => row.branch === p.branch).at(-1);
+			if (shared.readable) live = newestSigned(p.branch, shared.branches?.[p.branch], local, mergeKeys(c.signingPublicKeys, c.revokedKeys), c.fallbackPublicKey).head ?? head;
+		}
+		if (!live || live.assetId !== p.artifact.assetId) {
+			throw new Error(`${p.branch} moved since this re-sign was proposed (it runs ${live ? `${live.artifactId}, asset ${live.assetId}` : "nothing"}); reject it (typetorch reject ${p.id}) and run \`typetorch keys resign\` to re-sign the current heads`);
 		}
 	} else {
 		if (p.kind === "promote") checkPromoteChannel({ branch: p.branch, branchChannel: targetChannel, artifactId: p.artifact.artifactId, artifactChannel: p.artifact.channel });
 		checkChannelGuard({ branch: p.branch, branchChannel: targetChannel, artifactChannel: p.artifact.channel, dirty: p.artifact.dirty, force: p.force });
 		if (head && head.assetId === p.artifact.assetId) throw new Error(`${p.artifact.artifactId} is already live on ${p.branch}; reject the proposal (typetorch reject ${p.id})`);
+	}
+	// The compare-and-set uses the head as it is NOW (a proposal may wait hours, and approving one moves the branch for
+	// the next); when it moved since the proposal was written, say so loudly before the y/N.
+	let expected = p.expected;
+	if (p.kind !== "resign") {
+		const now = await readLiveHead(deployer, proj, p.branch);
+		if (now.readable) {
+			expected = now.head ?? null;
+			if (now.head?.assetId === p.artifact.assetId) throw new Error(`${p.artifact.artifactId} is already live on ${p.branch}; reject the proposal (typetorch reject ${p.id})`);
+			const moved = p.expected !== undefined && (p.expected === null ? now.head !== undefined : !now.head || now.head.seq !== p.expected.seq || now.head.assetId !== p.expected.assetId);
+			if (moved) {
+				warn(`${p.branch} MOVED since this was proposed: proposed against ${p.expected ? describeHead(p.expected) : "no head"}, it now runs ${now.head ? describeHead(now.head) : "nothing"}. Approving replaces what runs now`);
+			}
+		} else if (p.expected !== undefined) {
+			warn(`the live head couldn't be read (${now.error ?? "unknown"}); the publish is checked against the head read when this was proposed`);
+		}
+	}
+	// The floor as it is NOW: another proposal may have raised it since this one was written.
+	let oneWay = p.oneWay;
+	if ((p.kind === "deploy" || p.kind === "promote") && typeof deployer.request === "function") {
+		const floors = await readFloors(deployer, proj.config.universeId);
+		const dataVersion = p.data?.dataVersion;
+		if (floors.readable && dataVersion !== undefined) {
+			const plan = oneWayPlan({ flag: oneWay !== undefined, why: oneWay?.why, dataVersion, read: floors, branch: p.branch, prod: targetChannel === "prod", forceData: p.forceData ?? false });
+			if (plan.oneWay && !oneWay) {
+				checkOneWayBuild(plan, p.data!, p.kind, p.artifact.artifactId, p.forceData);
+				warn(`ONE-WAY since it was proposed (${plan.oneWay.why}): approving writes ${p.branch}'s data floor first`);
+			}
+			oneWay ??= plan.oneWay;
+		}
+		// A deploy proposed before the branch's one-way deploy is code from before it (release() checks promotes itself).
+		const floor = floors.floors[p.branch];
+		const raises = dataVersion !== undefined && floor?.dataVersion !== undefined && dataVersion > floor.dataVersion;
+		if (p.kind === "deploy" && floor && !floor.baseline && !raises && !p.forceData && Date.parse(floor.at) > Date.parse(p.at)) {
+			throw new DataFloorError(`${p.branch} had a one-way deploy since this was proposed, ${describeFloor(floor)}: ${p.artifact.artifactId} is older code. Reject it (typetorch reject ${p.id}) and deploy again`);
+		}
 	}
 	const rollout = options.rollout ?? p.rollout;
 	checkRollout(p.branch, targetChannel, rollout);
@@ -235,9 +299,14 @@ export async function approveProposal(
 				...(p.changes ? { changes: p.changes } : {}),
 				proposalId: p.id,
 				proposedBy: p.proposedBy,
+				...(p.data ?? {}),
 				...(test ? { test } : {}),
 			},
 			rollout,
+			expected,
+			oneWay,
+			forceData: p.forceData,
+			baselineFloor: p.baselineFloor,
 		});
 	} catch (error) {
 		appendProposalEvent(dir, { event: "failed", id: p.id, by: approver, error: (error as Error).message.slice(0, 300) });
@@ -261,6 +330,16 @@ export interface ReleaseRequest {
 	test?: TestSummary;
 	/** Dev-channel rollout % (`--rollout`). */
 	rollout?: number;
+	/** The live branch head the command read (compare-and-set, release.ts); undefined: not read. */
+	expected?: ExpectedHead | null;
+	/** A one-way deploy (floor.ts). */
+	oneWay?: { why: string; dataVersion?: number };
+	/** --force-data (rollback / promote below the data floor). */
+	forceData?: boolean;
+	/** A baseline data floor for a branch without one (floor.ts). */
+	baselineFloor?: { dataVersion: number };
+	/** The build's DataVersion / HealthRollback, recorded on the deployment line. */
+	data?: { dataVersion?: number; healthRollback?: boolean };
 }
 
 /** Writes a proposal for a request (nothing is published). */
@@ -278,6 +357,11 @@ export function propose(proj: Project, request: ReleaseRequest, proposer: Propos
 		...(request.from ? { from: { artifactId: request.from.artifactId, assetId: request.from.assetId, seq: request.from.seq } } : {}),
 		...(request.test ? { test: request.test } : {}),
 		...(request.rollout !== undefined ? { rollout: request.rollout } : {}),
+		...(request.expected !== undefined ? { expected: request.expected } : {}),
+		...(request.oneWay ? { oneWay: request.oneWay } : {}),
+		...(request.forceData ? { forceData: true } : {}),
+		...(request.baselineFloor ? { baselineFloor: request.baselineFloor } : {}),
+		...(request.data ? { data: request.data } : {}),
 		universeId: proj.config.universeId,
 		project: proj.config.project,
 	});
@@ -346,7 +430,11 @@ export async function finishRelease(input: {
 		branchChannel: request.branchChannel,
 		signer,
 		rollout: request.rollout,
-		extra: { ...(request.changes ? { changes: request.changes } : {}), proposedBy: input.proposer.name, ...(request.test ? { test: request.test } : {}), ...input.extra },
+		expected: request.expected,
+		oneWay: request.oneWay,
+		forceData: request.forceData,
+		baselineFloor: request.baselineFloor,
+		extra: { ...(request.changes ? { changes: request.changes } : {}), proposedBy: input.proposer.name, ...(request.test ? { test: request.test } : {}), ...(request.oneWay ? { oneWay: request.oneWay } : {}), ...(request.data ?? {}), ...input.extra },
 	});
 	return { kind: "published", result };
 }
@@ -370,8 +458,39 @@ export async function releaseExisting(input: {
 	by: string;
 	summary: string;
 	dryRun: boolean;
+	/** The live branch head the command read (compare-and-set, release.ts). */
+	expected?: ExpectedHead | null;
 }) {
 	const { proj, args, kind, branch, history } = input;
+	const forceData = flagBool(args, "force-data");
+	const facts = dataFactsFor(history, input.artifact.artifactId);
+	let plan: OneWayPlan = { notes: [] };
+	// The data floor (floor.ts), checked now so a refused target never becomes a proposal; release() checks it again.
+	if (typeof input.oc?.request === "function") {
+		const read = await readFloors(input.oc, proj.config.universeId);
+		const prod = input.branchChannel === "prod";
+		// A promote can be one-way, like a deploy: --one-way, or a build whose dataVersion is above the branch's floor.
+		if (kind === "promote") {
+			const oneWayFlag = flagBool(args, "one-way");
+			if (facts.dataVersion === undefined && proj.config.dataVersion !== undefined && !oneWayFlag) {
+				warn(`the dataVersion of ${input.artifact.artifactId} isn't known on this machine, so it isn't compared with ${branch}'s data floor; pass --one-way if it migrates player data`);
+			}
+			plan = oneWayPlan({ flag: oneWayFlag, why: flagString(args, "message"), dataVersion: facts.dataVersion, read, branch, prod, forceData });
+			for (const line of plan.notes) warn(line);
+			checkOneWayBuild(plan, facts, kind, input.artifact.artifactId, forceData);
+			if (plan.oneWay) info(yellow(`  one-way     ${plan.oneWay.why}: the data floor is written before it goes live`));
+		}
+		checkFloor({
+			read,
+			branch,
+			prod,
+			target: { ...input.artifact, ...(facts.dataVersion !== undefined ? { dataVersion: facts.dataVersion } : {}) },
+			rows: history.rows,
+			uploads: history.uploads,
+			forceData,
+			what: kind,
+		});
+	}
 	const note = flagString(args, "message");
 	const head = history.heads.get(branch);
 	const keyPaths = signingKeyPaths(proj, args);
@@ -387,7 +506,7 @@ export async function releaseExisting(input: {
 		const data = messageFor(entry, undefined, { placeholders: input.branchChannel === "prod", rollout });
 		const signing = signingStatus(proj, input.branchChannel, keyPaths);
 		const test = gatePolicy({ kind, branchChannel: input.branchChannel, test: testFlag, skipTest });
-		const plan = {
+		const dry = {
 			dryRun: true,
 			branch,
 			from: head ?? null,
@@ -396,16 +515,17 @@ export async function releaseExisting(input: {
 			approval: { policy: proj.config.approval, ending },
 			test,
 			wait: wait ?? null,
-			autoRollback: wait !== undefined && kind !== "rollback" ? { failedPct: rollback.threshold ?? null, source: rollback.source } : null,
+			autoRollback: wait !== undefined && kind !== "rollback" && !plan.oneWay ? { failedPct: rollback.threshold ?? null, source: rollback.source } : null,
 			signing,
+			oneWay: plan.oneWay ?? null,
 			message: { topic: DEPLOY_TOPIC, data },
 		};
-		if (isJson()) return emitJson(plan);
+		if (isJson()) return emitJson(dry);
 		info(bold(`dry run: would ${kind === "rollback" ? "roll back" : "promote"} ${input.summary} as #${entry.seq}`));
 		info(`  approval  policy "${proj.config.approval}": ${ending}`);
 		info(`  test      ${describeTest(undefined, test)}`);
 		info(`  wait      ${wait !== undefined ? `up to ${wait} s for the servers' reports` : "no (--wait)"}`);
-		if (plan.autoRollback) info(`  rollback  ${describeRollbackSetting(rollback)}`);
+		if (dry.autoRollback) info(`  rollback  ${describeRollbackSetting(rollback)}`);
 		info(`  signing   ${describeSigning(signing)}`);
 		info(`  message   ${DEPLOY_TOPIC} ${JSON.stringify(data)}`);
 		return;
@@ -418,7 +538,22 @@ export async function releaseExisting(input: {
 		proj,
 		mode,
 		proposer,
-		request: { kind, branch, branchChannel: input.branchChannel, artifact: input.artifact, message: note, changes: input.changes, force: input.force, by: input.by, from: head, test, rollout },
+		request: {
+			kind,
+			branch,
+			branchChannel: input.branchChannel,
+			artifact: input.artifact,
+			message: note,
+			changes: input.changes,
+			force: input.force,
+			by: input.by,
+			from: head,
+			test,
+			rollout,
+			...(input.expected !== undefined ? { expected: input.expected } : {}),
+			...(forceData ? { forceData } : {}),
+			...planRequest(plan, facts),
+		},
 		oc: input.oc,
 		history,
 		watch: input.watch,
@@ -439,8 +574,13 @@ export async function releaseExisting(input: {
 	}
 	const fleet = await waitAfterRelease(proj, result, { seconds: wait, oc: input.oc, branchChannel: input.branchChannel, threshold: rollback.threshold, thresholdSource: rollback.source, keyPaths });
 	// Fresh backups (promotes; rollbacks never move the backup): the replaced build, once proven healthy.
-	const backup = fleet?.autoRollback?.rolledBack ? undefined : await autoRefreshBackup({ proj, action: kind, branch, branchChannel: input.branchChannel, previous: head });
+	const backup = fleet?.autoRollback?.rolledBack ? undefined : await autoRefreshBackup({ proj, action: kind, branch, branchChannel: input.branchChannel, previous: replacedHead(result, head) });
 	if (isJson()) return emitJson({ deployment: result.entry, message: result.message, registry: result.registry, timings, ...(fleet ? { fleet } : {}), ...(backup ? { backup } : {}) });
+}
+
+/** The build a release replaced, for the backup refresh: the live head when it was read, else `fallback` (already warned). */
+export function replacedHead<T>(result: Pick<ReleaseResult, "replaced">, fallback: T | undefined): ExpectedHead | T | undefined {
+	return result.replaced === undefined ? fallback : (result.replaced ?? undefined);
 }
 
 /** `--wait` after a published release: the servers' reports for its seq (see fleet.ts). */
@@ -460,6 +600,12 @@ export async function waitAfterRelease(
 	},
 ): Promise<WaitResult | undefined> {
 	if (options.seconds === undefined) return undefined;
+	let threshold = options.threshold;
+	if (result.entry.oneWay && threshold !== undefined) {
+		// A one-way deploy is never rolled back by itself (floor.ts): the wait reports, a failure alerts.
+		info(dim("  auto-rollback off: a one-way deploy is never rolled back automatically (typetorch rollback --force-data, by a person)"));
+		threshold = undefined;
+	}
 	const setup = fleetFor(proj, options.deps);
 	if (!setup.client) {
 		info(dim(`  not waiting for the servers' reports: ${setup.missing}`));
@@ -467,7 +613,7 @@ export async function waitAfterRelease(
 	}
 	// The threshold in use and where it comes from (--rollback-at, typetorch.json autoRollback.failedPct, the default).
 	if (result.entry.action !== "rollback") {
-		info(dim(`  ${describeRollbackSetting({ threshold: options.threshold, source: options.thresholdSource ?? (options.threshold === undefined ? "--no-auto-rollback" : "default") })}`));
+		info(dim(`  ${describeRollbackSetting({ threshold, source: options.thresholdSource ?? (threshold === undefined ? "--no-auto-rollback" : "default") })}`));
 	}
 	const fleet = setup.client;
 	const oc = options.oc ?? openCloud("deploy")!;
@@ -483,7 +629,7 @@ export async function waitAfterRelease(
 		// The same message (same seq and signature): kernels that applied it ignore it.
 		resend: () => oc.publishMessage(proj.config.universeId, DEPLOY_TOPIC, text),
 		autoRollback:
-			options.threshold === undefined || result.entry.action === "rollback"
+			threshold === undefined || result.entry.action === "rollback"
 				? undefined
 				: autoRollbackHook(
 						{
@@ -498,7 +644,7 @@ export async function waitAfterRelease(
 							waitAfter: (rollback) =>
 								waitForFleet({ fleet, branch: rollback.entry.branch, seq: rollback.entry.seq, artifactId: rollback.entry.artifactId, seconds, deps: options.deps }),
 						},
-						options.threshold,
+						threshold,
 					),
 		deps: options.deps,
 	});
@@ -545,7 +691,10 @@ export async function approveCommand(args: ParsedArgs) {
 	}
 	const rollout = parseRollout(flagString(args, "rollout"));
 	const skipTest = skipReason(flagString(args, "skip-test"));
-	const wait = waitSeconds(args, state.proposal.branchChannel);
+	// The channel approveProposal signs for: typetorch.json may have moved the branch to prod since the proposal was made,
+	// and --wait, auto-rollback and the backup refresh must follow it (audit 2026-12-05, C3).
+	const channel = approvalChannel(proj, state.proposal);
+	const wait = waitSeconds(args, channel);
 	const rollback = rollbackSetting(args, proj.config);
 	const result = await approveProposal(proj, state, {
 		io,
@@ -559,11 +708,11 @@ export async function approveCommand(args: ParsedArgs) {
 		info(bold(`approved ${state.proposal.id}: #${result.entry.seq} ${state.proposal.branch} -> ${result.entry.artifactId} (asset ${result.entry.assetId})${result.entry.rollout ? ` to ${result.entry.rollout}% of servers` : ""}`));
 		if (result.entry.timings) info(dim(`  ${formatTimings(result.entry.timings)}`));
 	}
-	const fleet = await waitAfterRelease(proj, result, { seconds: wait, branchChannel: state.proposal.branchChannel, threshold: rollback.threshold, thresholdSource: rollback.source, keyPaths: signingKeyPaths(proj, args) });
+	const fleet = await waitAfterRelease(proj, result, { seconds: wait, branchChannel: channel, threshold: rollback.threshold, thresholdSource: rollback.source, keyPaths: signingKeyPaths(proj, args) });
 	// Fresh backups: the replaced build becomes the place's backup when proven healthy (never fails the approval).
 	const backup = fleet?.autoRollback?.rolledBack
 		? undefined
-		: await autoRefreshBackup({ proj, action: state.proposal.kind, branch: state.proposal.branch, branchChannel: state.proposal.branchChannel, previous: state.proposal.from, interactive: true });
+		: await autoRefreshBackup({ proj, action: state.proposal.kind, branch: state.proposal.branch, branchChannel: channel, previous: replacedHead(result, state.proposal.from), interactive: true });
 	if (isJson()) return emitJson({ proposal: state.proposal.id, deployment: result.entry, message: result.message, registry: result.registry, ...(fleet ? { fleet } : {}), ...(backup ? { backup } : {}) });
 }
 

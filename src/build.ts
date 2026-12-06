@@ -14,7 +14,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import type { Project } from "./config.ts";
 import { debugMacroModule, debugMacrosFor, needsStripTransformer, prodTsconfig, PROD_TSCONFIG, readTsconfig, STRIP_TRANSFORMER_FILE, STRIP_TRANSFORMER_SOURCE } from "./debug-macros.ts";
 import { compilerVersion, pluginsIgnoredByGoblox, resolveCompiler, scriptCompiler, scriptEndsWith, type CompilerName, type ResolvedCompiler, type ResolveOptions } from "./compiler.ts";
-import { settings } from "./env.ts";
+import { childEnv, settings } from "./env.ts";
 import { gitInfo, isGeneratedPath, porcelainPaths, type GitInfo } from "./git.ts";
 import { isRecord, parseJsonc } from "./json.ts";
 import { debug, Stopwatch, warn } from "./log.ts";
@@ -38,6 +38,7 @@ import { payloadNotes, sourceChanges } from "./changes.ts";
 import { liveHeads, readLocalLog } from "./deployments.ts";
 import { stateDir } from "./state.ts";
 import { compatNote, PROTOCOL_ATTRIBUTE, protocolHash, protocolStatus, type ProtocolStatus } from "./protocol.ts";
+import { DATA_VERSION_ATTRIBUTE } from "./floor.ts";
 import { effectiveHealth, healthAttributes, type EffectiveHealth } from "./health.ts";
 import { buildCacheEnabled, cacheUnsupported, removeStrayBuildInfo, restoreBuildCache, saveBuildCache, withFullInvalidation } from "./build-cache.ts";
 
@@ -87,6 +88,8 @@ export interface PayloadMeta {
 	protocol?: { status: ProtocolStatus; since?: number; networks: number; files: string[] };
 	/** The health window stamped as HealthErrors / HealthWindow / HealthRollback (typetorch.json "health", health.ts). */
 	health?: EffectiveHealth;
+	/** typetorch.json "dataVersion" at build time, stamped as DataVersion (floor.ts: promote and --reupload read it). */
+	dataVersion?: number;
 }
 
 export interface BuildTarget {
@@ -252,7 +255,7 @@ export function darkluaBinary(): string {
 /** The installed darklua's version line, or undefined when it can't run. */
 export function darkluaVersion(): string | undefined {
 	try {
-		return execFileSync(darkluaBinary(), ["--version"], { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+		return execFileSync(darkluaBinary(), ["--version"], { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"], env: childEnv() }).trim();
 	} catch {
 		return undefined;
 	}
@@ -413,6 +416,11 @@ export interface BuildOptions {
 	 * read started with the build has usually finished). Default: no message, the previous head from the local log.
 	 */
 	notes?: (branch: string) => Promise<NotesInput> | NotesInput;
+	/**
+	 * A one-way deploy (floor.ts): true stamps HealthRollback = false, so no server rolls the build back by itself.
+	 * Called with `notes` (after rbxtsc), so the data floor read started with the build has usually finished.
+	 */
+	oneWay?: (branch: string) => Promise<boolean> | boolean;
 }
 
 export interface NotesInput {
@@ -578,7 +586,8 @@ export async function buildPayload(project: Project, options: BuildOptions = {})
 	const payloadPath = join(root, PAYLOAD_FILE);
 	// The health window (kernel 0.3.7, plans/17 blocker 5): typetorch.json "health" for this build's channel, always
 	// stamped (the defaults without settings), so the build carries its own thresholds wherever it is promoted.
-	const health = effectiveHealth(project.config.health, target.channel);
+	const configured = effectiveHealth(project.config.health, target.channel);
+	const health: EffectiveHealth = options.oneWay && (await options.oneWay(target.branch)) ? { ...configured, rollback: false, source: "one-way deploy" } : configured;
 	const attributes = (id: string): Record<string, string | number | boolean> => {
 		const stamped: Record<string, string | number | boolean> = {
 			ArtifactId: id,
@@ -593,12 +602,13 @@ export async function buildPayload(project: Project, options: BuildOptions = {})
 		stamped.Notes = notes;
 		if (protocol.hash) stamped[PROTOCOL_ATTRIBUTE] = protocol.hash;
 		stamped[ASSETS_PAYLOAD_ATTRIBUTE] = assetsJson;
+		if (project.config.dataVersion !== undefined) stamped[DATA_VERSION_ATTRIBUTE] = project.config.dataVersion;
 		Object.assign(stamped, healthAttributes(health));
 		return stamped;
 	};
 	// The production stages (pack.ts): rojo packs a transformed copy, so the id and the signature cover the final bytes.
 	let packed: PackResult | undefined;
-	if (options.minify !== false && (project.config as { minify?: boolean }).minify !== false) {
+	if (options.minify !== false && project.config.minify !== false) {
 		const version = darkluaVersion();
 		if (!version) {
 			warn(`darklua not found: this payload isn't minified. Add it with \`rokit add seaofvoices/darklua\`, or set "minify": false in typetorch.json to silence this`);
@@ -662,6 +672,7 @@ export async function buildPayload(project: Project, options: BuildOptions = {})
 		...(protocol.hash ? { protocolHash: protocol.hash } : {}),
 		protocol: { status: protocolState, ...(previous?.seq !== undefined ? { since: previous.seq } : {}), networks: protocol.networks, files: protocol.files },
 		health,
+		...(project.config.dataVersion !== undefined ? { dataVersion: project.config.dataVersion } : {}),
 	};
 	writeFileSync(join(root, PAYLOAD_META), JSON.stringify(meta, null, "\t") + "\n");
 	return { compiler: compilerKey, meta, timings: watch.total(), target };

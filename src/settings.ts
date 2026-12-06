@@ -24,11 +24,18 @@
  * on TypeTorch/deploy, `{"k":"settings","s":seq}`, makes 0.3.8 servers read it within seconds (older kernels ignore a
  * message without a branch). Game code can write the DataStore but can't sign, so servers refuse anything else.
  * Server-only: the record holds tokens (fleet, analytics); nothing here prints them (`maskSecrets`).
+ *
+ * Secrets store (`typetorch settings secrets`, commands/secrets.ts): `secrets` = { [path]: name } names an entry of the
+ * experience's Roblox Secrets Store (HttpService:GetSecret) for a token at `path` (SECRET_PATHS). New kernels and
+ * frameworks prefer the named Secret and fall back to the inline value, so both can sit side by side during a rollout;
+ * once every server reads the map, `settings secrets inline off` drops the inline values and later writes (backend setup)
+ * keep them out: a DataStore reader (a leaked Open Cloud key with datastore read) no longer gets the tokens. Each value is
+ * opaque: only where it is stored changes. The notify HMAC keys stay inline (a Secret can't feed an HMAC).
  */
 import { updateEntry, type KeyWrite } from "./durablehead.ts";
 import type { OpenCloud } from "./opencloud.ts";
 import { DEPLOY_TOPIC } from "./opencloud.ts";
-import { SEQ_DATASTORE } from "./seqstore.ts";
+import { SEQ_DATASTORE, SEQ_SANE_MAX } from "./seqstore.ts";
 import { describeOverride, experimentsDiffer, experimentsOf, experimentsProblems, type Experiments } from "./experiments.ts";
 import { describeExtended, extendedDiffer, extendedOf, extendedProblems, type ExtendedDials } from "./extended.ts";
 import { signCanonical, verifyCanonical, type DualSigner } from "./signing.ts";
@@ -70,8 +77,11 @@ export interface BackendAnalytics {
 /** The backend section (CLI 0.9): one URL and the game key for heartbeats, reports, alerts, events and errors. */
 export interface BackendSection {
 	url: string;
-	/** The backend's write-only game key (TYPETORCH_API_KEY). Never the admin token. */
-	key: string;
+	/**
+	 * The backend's write-only game key (TYPETORCH_API_KEY). Never the admin token. Missing from a stored record after
+	 * `settings secrets inline off` (then `secrets["backend.key"]` names it); always given to withBackend.
+	 */
+	key?: string;
 	analytics?: BackendAnalytics;
 	/**
 	 * Optional separate ingest servers (plans/35 C, CLI 0.19): framework 0.7.2 posts events to `<ingest>/v1/ingest` with
@@ -102,10 +112,77 @@ export interface SettingsBody {
 	access?: AccessLists;
 	backend?: BackendSection;
 	/** Before kernel 0.4: what the kernel's Fleet module reads. CLI 0.9 derives it from `backend`. */
-	fleet?: { url: string; token: string };
+	fleet?: { url: string; token?: string };
 	/** Before framework 0.4: the analytics sink settings. CLI 0.9 derives it from `backend` (other fields kept). */
 	analytics?: Record<string, unknown>;
 	game?: Record<string, unknown>;
+	/** Secrets store: { [path]: Secrets Store name } (SECRET_PATHS). Names only, never values. */
+	secrets?: Record<string, string>;
+}
+
+/** The token paths a `secrets` entry may name (the kernel reads backend.key / fleet.token, the framework all four). */
+export const SECRET_PATHS = ["backend.key", "fleet.token", "analytics.token", "analytics.identityToken"] as const;
+export type SecretPath = (typeof SECRET_PATHS)[number];
+/** What Roblox accepts as a secret id: alphanumeric or underscore, 1-64 characters, not starting with a digit. */
+export const SECRET_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+export function isSecretPath(path: string): path is SecretPath {
+	return (SECRET_PATHS as readonly string[]).includes(path);
+}
+
+/** The inline value at a token path ("backend.key" -> body.backend.key), or undefined. */
+export function inlineSecret(body: SettingsBody, path: SecretPath): unknown {
+	const [section, field] = path.split(".") as [string, string];
+	return plainObject((body as Record<string, unknown>)[section])?.[field];
+}
+
+/** `secrets`'s problems (never a value), or []. */
+export function secretsProblems(value: unknown): string[] {
+	const map = plainObject(value);
+	if (!map) return ["secrets must be { [path]: secret name }"];
+	const problems: string[] = [];
+	for (const [path, name] of Object.entries(map)) {
+		if (!isSecretPath(path)) problems.push(`secrets.${path}: not a token path (${SECRET_PATHS.join(", ")})`);
+		else if (typeof name !== "string" || !SECRET_NAME_PATTERN.test(name)) problems.push(`secrets.${path} must be a secret name (letters, digits, _; 1-64; not starting with a digit)`);
+	}
+	return problems;
+}
+
+/**
+ * The token paths whose inline value was dropped (`settings secrets inline off`): named in `secrets`, the section is
+ * there, the value isn't. Later writes keep them out (withBackend).
+ */
+export function inlineDropped(body: SettingsBody): SecretPath[] {
+	const map = plainObject(body.secrets) ?? {};
+	return SECRET_PATHS.filter((path) => {
+		if (typeof map[path] !== "string") return false;
+		const section = plainObject((body as Record<string, unknown>)[path.split(".")[0]!]);
+		return section !== undefined && inlineSecret(body, path) === undefined;
+	});
+}
+
+/** A copy without the inline values at `paths` (the sections stay). */
+export function withoutInline(body: SettingsBody, paths: readonly SecretPath[]): SettingsBody {
+	const next = JSON.parse(JSON.stringify(body)) as Record<string, Record<string, unknown> | undefined>;
+	for (const path of paths) {
+		const [section, field] = path.split(".") as [string, string];
+		const value = plainObject(next[section]);
+		if (value) delete value[field];
+	}
+	return next as SettingsBody;
+}
+
+/**
+ * The paths that hold the same value as `backend.key` because the CLI copies it there (`fleet.token` always,
+ * `analytics.token` with the DuckDB sink): the same secret serves them (the value is the same string, not reinterpreted).
+ */
+export function copiesOfBackendKey(body: SettingsBody): SecretPath[] {
+	const key = body.backend?.key;
+	const copies: SecretPath[] = [];
+	if (body.fleet && (key === undefined ? body.fleet.token === undefined : body.fleet.token === key)) copies.push("fleet.token");
+	const analytics = plainObject(body.analytics);
+	if (analytics && analytics.backend === "duckdb" && (key === undefined ? analytics.token === undefined : analytics.token === key)) copies.push("analytics.token");
+	return copies;
 }
 
 /** The fields of the old `analytics` section that name where events go (the sink); the rest are dials. */
@@ -138,6 +215,8 @@ export interface WithBackendOptions {
 	sink?: "duckdb" | BasinSink;
 	/** `backend.ingest`: a URL sets it, null removes it, undefined keeps the record's. */
 	ingest?: string | null;
+	/** Secrets store: write every token inline even where `settings secrets inline off` dropped it (backend setup --inline-secrets). */
+	inlineSecrets?: boolean;
 }
 
 /**
@@ -162,21 +241,45 @@ export function withBackend(body: SettingsBody, backend: BackendSection, options
 	for (const sink of SINK_FIELDS) delete previous[sink];
 	const sink: Record<string, unknown> =
 		options.sink && options.sink !== "duckdb" ? JSON.parse(JSON.stringify(options.sink)) : { backend: "duckdb", events: `${url}${INGEST_PATH}`, token: backend.key };
-	return {
+	const next: SettingsBody = {
 		...body,
 		backend: section,
 		fleet: { url, token: backend.key },
 		analytics: { ...previous, ...sink, ...(section.analytics ?? {}) },
 	};
+	return keepSecretsMode(body, next, options.inlineSecrets === true);
+}
+
+/**
+ * Secrets store: after a rewrite of backend / fleet / analytics, the `secrets` map follows the copies of backend.key
+ * (a Basin sink's own token is not one), and values dropped by `settings secrets inline off` stay dropped.
+ */
+function keepSecretsMode(before: SettingsBody, next: SettingsBody, inline: boolean): SettingsBody {
+	const map = plainObject(before.secrets);
+	if (!map) return next;
+	const secrets: Record<string, string> = { ...(map as Record<string, string>) };
+	const keyName = secrets["backend.key"];
+	const copies = copiesOfBackendKey(next);
+	for (const path of ["fleet.token", "analytics.token"] as const) {
+		if (keyName !== undefined && copies.includes(path)) secrets[path] = keyName;
+		else if (keyName !== undefined && secrets[path] === keyName) delete secrets[path];
+	}
+	const dropped = new Set(inline ? [] : inlineDropped(before));
+	if (dropped.has("backend.key")) for (const path of copies) dropped.add(path);
+	return withoutInline({ ...next, secrets }, [...dropped].filter((path) => typeof secrets[path] === "string"));
 }
 
 /** The backend section's problems (shape and the kernel's rules), or []. */
-export function backendProblems(value: unknown): string[] {
+export function backendProblems(value: unknown, secrets?: unknown): string[] {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return ["backend must be { url, key, analytics? }"];
 	const raw = value as Record<string, unknown>;
 	const problems: string[] = [];
 	if (typeof raw.url !== "string" || !/^https:\/\/[A-Za-z0-9.-]+[A-Za-z0-9:\-./_]*$/.test(raw.url) || raw.url.length > 300) problems.push("backend.url must be the backend's https base address");
-	if (typeof raw.key !== "string" || raw.key.length < BACKEND_KEY_MIN || raw.key.length > BACKEND_KEY_MAX || /[\s\u0000-\u001f]/.test(raw.key)) {
+	// Secrets store: no inline key is fine when `secrets["backend.key"]` names a Secrets Store entry.
+	const named = typeof plainObject(secrets)?.["backend.key"] === "string";
+	if (raw.key === undefined && named) {
+		// the key lives in the Secrets Store
+	} else if (typeof raw.key !== "string" || raw.key.length < BACKEND_KEY_MIN || raw.key.length > BACKEND_KEY_MAX || /[\s\u0000-\u001f]/.test(raw.key)) {
 		problems.push(`backend.key must be ${BACKEND_KEY_MIN}-${BACKEND_KEY_MAX} visible characters`);
 	}
 	if (raw.analytics !== undefined) {
@@ -256,7 +359,8 @@ export function bodyProblems(body: SettingsBody): string[] {
 	if (body.channels !== undefined) {
 		for (const [branch, channel] of Object.entries(body.channels)) if (channel !== "prod" && channel !== "dev") problems.push(`channels.${branch} must be prod or dev`);
 	}
-	if (body.backend !== undefined) problems.push(...backendProblems(body.backend));
+	if (body.backend !== undefined) problems.push(...backendProblems(body.backend, body.secrets));
+	if (body.secrets !== undefined) problems.push(...secretsProblems(body.secrets));
 	const oldExtended = plainObject(body.analytics)?.extended;
 	if (oldExtended !== undefined) problems.push(...extendedProblems(oldExtended, "analytics.extended"));
 	if (body.game !== undefined) {
@@ -306,12 +410,52 @@ export function verifySettingsRecord(record: SettingsRecord, keys: { main?: stri
 	return undefined;
 }
 
+/**
+ * The public keys a stored record is trusted under (audit 2026-12-05, S1): typetorch.json `signingPublicKeys` (minus
+ * `revokedKeys`) and `fallbackPublicKey`, the keys the kernel trusts, plus the local key files' when they loaded. Game
+ * code can write the DataStore entry, so any URL in an unverified record may be anyone's: nothing that sends one of
+ * our secrets (admin token, game key, Basin token) may take an address from it.
+ */
+export interface SettingsTrust {
+	main: string[];
+	fallback: string[];
+}
+
+export function settingsTrust(
+	config: { signingPublicKeys?: string[]; revokedKeys?: string[]; fallbackPublicKey?: string },
+	signer?: { main: { publicKey: string }; fallback: { publicKey: string } },
+): SettingsTrust {
+	const revoked = new Set(config.revokedKeys ?? []);
+	const main = [...(config.signingPublicKeys ?? []), ...(signer ? [signer.main.publicKey] : [])].filter((key) => key && !revoked.has(key));
+	const fallback = [...(config.fallbackPublicKey ? [config.fallbackPublicKey] : []), ...(signer ? [signer.fallback.publicKey] : [])].filter((key) => key && !revoked.has(key));
+	return { main: [...new Set(main)], fallback: [...new Set(fallback)] };
+}
+
+/** Which trusted key signed the record ("sig": a main key, "sigF": a fallback key), or undefined. */
+export function verifySettingsTrusted(record: SettingsRecord, trust: SettingsTrust): "sig" | "sigF" | undefined {
+	for (const main of trust.main) if (verifySettingsRecord(record, { main }) === "sig") return "sig";
+	for (const fallback of trust.fallback) if (verifySettingsRecord(record, { fallback }) === "sigF") return "sigF";
+	return undefined;
+}
+
+/**
+ * The body of a read record when it is safe to take addresses from: the record verifies under `trust`, or there is no
+ * record yet ({}). Undefined when it was stored but doesn't verify (or isn't a record), or couldn't be read.
+ */
+export function trustedBody(read: SettingsRead, trust: SettingsTrust): SettingsBody | undefined {
+	if (read.missing) return {};
+	if (!read.record || !read.body) return undefined;
+	return verifySettingsTrusted(read.record, trust) ? read.body : undefined;
+}
+
 const SECRET_KEY = /token|secret|password|apikey|api_key|key$/i;
 
 /** A copy with every token-like value replaced by a short note (never the value). */
 export function maskSecrets(value: unknown, key = ""): unknown {
 	if (Array.isArray(value)) return value.map((item) => maskSecrets(item));
 	const object = plainObject(value);
+	// Secrets store: the `secrets` map holds names, never values (its keys end in "key" / "token").
+	if (object && key === "secrets") return { ...object };
 	if (object) {
 		const out: Record<string, unknown> = {};
 		for (const [name, inner] of Object.entries(object)) {
@@ -349,7 +493,8 @@ export function describeFields(body: SettingsBody): string[] {
 			dials?.flushSeconds !== undefined ? `flush ${dials.flushSeconds} s` : undefined,
 			dials?.recordShare !== undefined ? `record ${Math.round(dials.recordShare * 100)}%` : undefined,
 		].filter(Boolean);
-		lines.push(`backend        ${hostOf(body.backend.url)} (key hidden)${extra.length ? `, analytics ${extra.join(", ")}` : ""}`);
+		const keyWhere = body.backend.key !== undefined ? "key hidden" : body.secrets?.["backend.key"] ? `key in secret ${body.secrets["backend.key"]}` : "NO KEY";
+		lines.push(`backend        ${hostOf(body.backend.url)} (${keyWhere})${extra.length ? `, analytics ${extra.join(", ")}` : ""}`);
 		if (body.backend.ingest !== undefined) lines.push(`ingest         ${hostOf(body.backend.ingest)} (events; the rest goes to the backend)`);
 		const keys = body.backend.notify?.keys;
 		if (keys) lines.push(`notify keys    set (hidden) since ${typeof keys.since === "number" ? new Date(keys.since * 1000).toISOString() : "?"}${keys.previous ? ", previous kept" : ""}`);
@@ -376,6 +521,10 @@ export function describeFields(body: SettingsBody): string[] {
 	if (Object.keys(extended).length) {
 		const differ = extendedDiffer(body) ? " (the two analytics sections differ: `typetorch analytics extended set` rewrites both)" : "";
 		lines.push(`extended rec.  ${describeExtended(extended)}${differ}`);
+	}
+	if (body.secrets && Object.keys(body.secrets).length) {
+		const dropped = new Set(inlineDropped(body));
+		lines.push(`secrets        ${Object.entries(body.secrets).map(([path, name]) => `${path}=${name}${dropped.has(path as SecretPath) ? " (secret only)" : " (+ inline)"}`).join(", ")}`);
 	}
 	if (body.game) {
 		const keys = Object.keys(body.game);
@@ -477,7 +626,9 @@ export async function writeSettings(
 					result.untrusted = true;
 					result.dropped = Object.keys(parsed.body).sort();
 				}
-				seq = parsed.record.seq;
+				// --force over an untrusted record: its seq may be junk near MAX_SAFE_INTEGER (audit S2), so it is
+				// capped; the next seq still stays above any real one.
+				seq = by ? parsed.record.seq : Math.min(parsed.record.seq, SEQ_SANE_MAX);
 			} else if (!options.force) {
 				refusal = `the stored settings entry isn't a usable record (${parsed.problem}); run again with --force to replace it`;
 				result.untrusted = true;

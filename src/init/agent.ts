@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadProject, type ProjectConfig } from "../config.ts";
+import { inheritedEnv } from "../env.ts";
 import { DOCS } from "../tui.ts";
 import type { InitContext } from "./common.ts";
 
@@ -92,12 +93,13 @@ export async function agentPhase(ctx: InitContext): Promise<void> {
 	if (claude && tui.interactive && (await tui.confirm("Claude Code is installed. Start it here with this prompt?", true))) {
 		tui.note("adding the typetorch plugin marketplace, then starting Claude Code (Ctrl+C returns here)");
 		await new Promise<void>((resolve) => {
-			const add = spawn(claude, ["plugin", "marketplace", "add", "typetorch/claude-plugin"], { cwd: ctx.dir, stdio: "inherit" });
+			const add = spawn(claude, ["plugin", "marketplace", "add", "typetorch/claude-plugin"], { cwd: ctx.dir, stdio: "inherit", env: inheritedEnv() });
 			add.on("exit", () => resolve());
 			add.on("error", () => resolve());
 		});
 		await new Promise<void>((resolve) => {
-			const child = spawn(claude, [text], { cwd: ctx.dir, stdio: "inherit" });
+			// The user's environment (Claude Code's own login and settings) without our keys and tokens (audit S3).
+			const child = spawn(claude, [text], { cwd: ctx.dir, stdio: "inherit", env: inheritedEnv() });
 			child.on("exit", () => resolve());
 			child.on("error", () => resolve());
 		});
