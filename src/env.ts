@@ -75,7 +75,7 @@ export const BACKEND_KEY_VAR = "TYPETORCH_API_KEY";
  * alias of TYPETORCH_API_KEY; the CLI keeps writing TYPETORCH_API_KEY (an older backend reads only that name).
  */
 export const FLEET_KEY_VAR = "TYPETORCH_FLEET_KEY";
-/** The TypeTorch backend's admin token (reads, the owner list). */
+/** The TypeTorch backend's admin key (reads, API keys, roles, users, the owner sync). */
 export const ADMIN_TOKEN_VAR = "TYPETORCH_ADMIN_TOKEN";
 /** CLI 0.7-0.8 names of the backend's two secrets: still read in CLI 0.9 (one release), with a warning. */
 export const LEGACY_BACKEND_VARS: Readonly<Record<string, typeof BACKEND_KEY_VAR | typeof ADMIN_TOKEN_VAR>> = {

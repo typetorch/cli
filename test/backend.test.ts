@@ -168,13 +168,13 @@ describe("the owner list (PUT /v1/access after every settings write)", () => {
 		const pushed = await run(proj, () => accessCommand(parseArgs(["push"], accessFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
 		expect(pushed.error).toBeUndefined();
 		expect(server.puts).toEqual([{ seq: 1, owners: [7, 15] }]);
-		expect(pushed.out).toContain("backend owner list: 2 owners at settings #1");
+		expect(pushed.out).toContain("backend users: the record's 2 owners sent with settings #1 (they get the admin role)");
 		await run(proj, () => settingsCommand(parseArgs(["set", "game.coins", "5"], settingsFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
 		expect(server.puts.at(-1)).toEqual({ seq: 2, owners: [7, 15] });
 		// Nothing changed: the record isn't written, the backend gets the same seq and list (idempotent there).
 		const again = await run(proj, () => accessCommand(parseArgs(["push"], accessFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
 		expect(again.out).toContain("already set");
-		expect(again.out).toContain("backend owner list: already at settings #2");
+		expect(again.out).toContain("backend users: the record's owners were already sent with settings #2");
 		expect(server.access).toMatchObject({ seq: 2, owners: [7, 15] });
 		expect(JSON.stringify(server.puts)).not.toContain(ADMIN);
 	});
@@ -187,11 +187,11 @@ describe("the owner list (PUT /v1/access after every settings write)", () => {
 		const written = await run(proj, () => settingsCommand(parseArgs(["set", "game.a", "1"], settingsFlags), { oc: cloud.oc, signer, fetch: down.fetch }));
 		expect(written.error).toBeUndefined();
 		expect(written.out).toContain("written as settings #1");
-		expect(written.out).toContain("the backend's owner list wasn't updated");
+		expect(written.out).toContain("the record's owners weren't sent to the backend");
 		const ahead = fakeServer({ access: { seq: 9, owners: [15] } });
 		const conflict = await run(proj, () => settingsCommand(parseArgs(["set", "game.a", "2"], settingsFlags), { oc: cloud.oc, signer, fetch: ahead.fetch }));
 		expect(conflict.error).toBeUndefined();
-		expect(conflict.out).toContain("the backend refused the owner list for settings #2");
+		expect(conflict.out).toContain("the backend refused the record's owners for settings #2");
 		expect(conflict.out).toContain("it holds #9");
 		const failing = fakeServer({ accessStatus: 500 });
 		const broken = await run(proj, () => settingsCommand(parseArgs(["set", "game.a", "3"], settingsFlags), { oc: cloud.oc, signer, fetch: failing.fetch }));
@@ -204,11 +204,11 @@ describe("the owner list (PUT /v1/access after every settings write)", () => {
 		const cloud = fakeDataStoreCloud();
 		const server = fakeServer();
 		const quiet = await run(none, () => settingsCommand(parseArgs(["set", "game.a", "1"], settingsFlags), { oc: cloud.oc, signer: newSigner(), fetch: server.fetch }));
-		expect(quiet.out).not.toContain("owner list");
+		expect(quiet.out).not.toContain("the record's owners");
 		expect(server.calls).toEqual([]);
 		const noAdmin = project({ backend: { url: HOST } }, { TYPETORCH_API_KEY: INGEST, OPENCLOUD_API_KEY: "fake-open-cloud-key-0000" });
 		const note = await run(noAdmin, () => settingsCommand(parseArgs(["set", "game.a", "1"], settingsFlags), { oc: fakeDataStoreCloud().oc, signer: newSigner(), fetch: server.fetch }));
-		expect(note.out).toContain("backend owner list not sent: no TYPETORCH_ADMIN_TOKEN");
+		expect(note.out).toContain("the record's owners weren't sent to the backend: no TYPETORCH_ADMIN_TOKEN");
 		expect(server.calls).toEqual([]);
 	});
 
@@ -280,7 +280,7 @@ describe("TYPETORCH_FLEET_KEY (backend plans/38): an alias of TYPETORCH_API_KEY"
 		expect(alias.find((r) => r.name === "TYPETORCH_API_KEY")).toBeUndefined();
 		expect(alias.find((r) => r.name === "TYPETORCH_ADMIN_TOKEN")?.note).toContain("your CLI");
 		const old = rowsFor({ TYPETORCH_API_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN });
-		expect(old.find((r) => r.name === "TYPETORCH_API_KEY")?.note).toContain("fleet key: game servers send data with it (role fleet");
+		expect(old.find((r) => r.name === "TYPETORCH_API_KEY")?.note).toContain("fleet key: game servers send data with it (role fleet)");
 		expect(old.find((r) => r.name === "TYPETORCH_ADMIN_TOKEN")?.note).toContain("admin key: your CLI (role admin)");
 		expect(old.find((r) => r.name === "TYPETORCH_ADMIN_TOKEN")?.note).toContain("an API key with the viewer role");
 		const both = rowsFor({ TYPETORCH_API_KEY: INGEST, TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN });

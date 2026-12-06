@@ -14,7 +14,7 @@
  * sink is kept (CLI 0.18 replaced a Basin sink). `--ingest <url>` / `--ingest none` sets / removes `backend.ingest`
  * (separate ingest servers, plans/35 C; checked: /healthz and the game key there); without it, it is kept.
  * `backend migrate` (commands/migrate-backend.ts) moves history between servers and Basin.
- * with both prod keys, pings servers, sends the owner list to the backend (PUT /v1/access) and sets typetorch.json
+ * with both prod keys, pings servers, sends the record's owners to the backend (PUT /v1/access) and sets typetorch.json
  * `backend.url` (dropping CLI 0.8's `fleet`). The key is TYPETORCH_API_KEY and the admin token TYPETORCH_ADMIN_TOKEN,
  * from the environment or the game repo's .env (backend.ts); neither is printed or passed on a command line.
  *
@@ -85,11 +85,12 @@ export const BACKEND_USAGE = `typetorch backend setup [--url <https url>] [--ana
              analytics parts run (just fleet when analytics goes to Basin)
     ingest   with --ingest (or one in the record): <ingest>/healthz, and the game key says role "game" there
     basin    with a Basin sink: both stream URLs answer and don't refuse ${BASIN_SEND_TOKEN_VAR}
-    admin    GET <url>/v1/auth/check with ${ADMIN_TOKEN_VAR} says role "admin" (the CLI's reads, the owner list)
+    admin    GET <url>/v1/auth/check with ${ADMIN_TOKEN_VAR} says role "admin" (the CLI's reads, the owner sync)
   A failure prints what is wrong and how to fix it, writes nothing and exits 1; --force writes it anyway (the failures
   print as warnings). Then it writes the signed settings record's backend = {url, key, analytics?} and, for kernels
   before 0.4, the fleet and analytics sections derived from it (experiment overrides are kept, in both sections),
-  pings servers, sends the owner list to the backend (PUT /v1/access) and sets typetorch.json backend.url.
+  pings servers, sends the record's owners to the backend (PUT /v1/access: they get the admin role as backend users)
+  and sets typetorch.json backend.url.
   --url            the backend's public https address (default: typetorch.json backend.url)
   --analytics      where analytics goes. basin: the record's analytics = {backend: "basin", events, recordings, token}
                    with the send token from ${BASIN_SEND_TOKEN_VAR} (env / .env, never on the command line); the
@@ -239,7 +240,7 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 		if (isJson()) {
 			return emitJson({ dryRun: true, url, changed, analytics: plan.sink === "duckdb" ? "duckdb" : "basin", ingest: ingest ?? null, seq: read.record ? read.record.seq + (changed ? 1 : 0) : 1, after: maskSecrets(next), checks: reportsJson(reports) });
 		}
-		info(bold(`dry run: ${changed ? `would write settings #${read.record ? read.record.seq + 1 : 1} (backend ${new URL(url).host}, key from ${creds.key.name})` : "the record already holds this backend"}; then ping servers, send the owner list, set typetorch.json backend.url`));
+		info(bold(`dry run: ${changed ? `would write settings #${read.record ? read.record.seq + 1 : 1} (backend ${new URL(url).host}, key from ${creds.key.name})` : "the record already holds this backend"}; then ping servers, send the record's owners, set typetorch.json backend.url`));
 		info(dim(`  ${sinkLine}${ingestLine ? `; ${ingestLine}` : ""}`));
 		for (const line of describeFields(next)) info(`  ${line}`);
 		return;

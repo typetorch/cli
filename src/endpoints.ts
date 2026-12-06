@@ -398,7 +398,7 @@ export async function checkBackendEndpoint(input: BackendEndpointInput): Promise
 			steps.push(await tokenStep(doFetch, base, host, key, { parts, target: "backend", step: "key", note }, timeoutMs));
 		}
 	}
-	if (!admin) steps.push(input.requireAdmin ? fail("admin", `no ${ADMIN_TOKEN_VAR} (the backend's admin token)`, `put it in the game repo's .env: the CLI reads servers, reports and alerts with it and sends the owner list (PUT /v1/access)`) : skip("admin", `no ${ADMIN_TOKEN_VAR}`));
+	if (!admin) steps.push(input.requireAdmin ? fail("admin", `no ${ADMIN_TOKEN_VAR} (the backend's admin token)`, `put it in the game repo's .env: the CLI reads servers, reports and alerts with it and sends the record's owners (PUT /v1/access)`) : skip("admin", `no ${ADMIN_TOKEN_VAR}`));
 	else if (admin === key) steps.push(skip("admin", "not checked: the same value as the game key"));
 	else steps.push(await adminStep(doFetch, base, host, admin, timeoutMs));
 	return reportOf("backend", steps, host);

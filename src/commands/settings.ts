@@ -47,8 +47,8 @@ typetorch settings push                            (defaultBranch, channels and 
   --force     replace a record your keys didn't sign (lost both keys, or game code wrote junk); its fields are
               dropped, never re-signed, so write them again afterwards
   --no-ping   don't ping servers (they still read it within about a minute)
-  After every write the record's owners go to the backend (PUT /v1/access with TYPETORCH_ADMIN_TOKEN; only owners may
-  Sign in with Roblox). A failure there is a warning: the record is written anyway.
+  After every write the record's owners go to the backend (PUT /v1/access with TYPETORCH_ADMIN_TOKEN): they get the
+  admin role as backend users (typetorch users). A failure there is a warning: the record is written anyway.
   Needs both signing keys (\`typetorch keys init\`, \`typetorch keys init --fallback\`) and the deploy key's
   ${DS_READ_SCOPE} and ${DS_WRITE_SCOPES}, plus messaging for the ping. The backend's address and key:
   \`typetorch backend setup\` (CLI 0.9 moved \`fleet setup\` and \`settings set analytics\` there). Analytics experiment
@@ -148,7 +148,7 @@ export async function changeSettings(input: ChangeSettingsInput): Promise<Change
 			result.pingError = (error as Error).message;
 		}
 	}
-	// The signed owners to the backend (Sign in with Roblox lets only them in). Also when nothing changed: the same seq and
+	// The signed owners to the backend (they get the admin role as backend users). Also when nothing changed: the same seq and
 	// list again is a no-op there, and it repairs a backend that lost or never got its copy.
 	result.owners = await syncOwnerList({ proj, seq: write.seq, body: write.after, fetch: input.fetch });
 	return result;

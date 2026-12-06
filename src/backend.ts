@@ -6,7 +6,7 @@
  *                          post heartbeats, events and errors with it (it sits in
  *                          the signed settings record, readable by every server script); the CLI posts alerts with it
  *                          (POST /v1/fleet/alert: auto_rollback, server_stuck).
- *   TYPETORCH_ADMIN_TOKEN  the admin token: reads (servers, reports, alerts) and the owner list (PUT /v1/access). It
+ *   TYPETORCH_ADMIN_TOKEN  the admin key: reads (servers, reports, alerts) and the owner sync (PUT /v1/access). It
  *                          never leaves this PC: refused in the settings record.
  *
  * CLI 0.8 names, read for one release with a warning: TYPETORCH_FLEET_TOKEN (the admin token), TYPETORCH_FLEET_INGEST_TOKEN
@@ -208,7 +208,7 @@ export interface AccessListCopy {
 	updatedAt: string | null;
 }
 
-/** GET /v1/access (admin): the backend's copy of the owner list. */
+/** GET /v1/access (admin): the owners the backend last got (and the settings seq they came with). */
 export async function getAccessList(options: BackendRequestOptions): Promise<AccessListCopy> {
 	const reply = await adminRequest(options, "GET", "/v1/access");
 	if (reply.status !== 200 || !reply.json) throw new BackendError(`GET /v1/access answered ${reply.status} ${shortBody(reply.text)}`, reply.status, reply.json);
@@ -271,8 +271,8 @@ export async function putAccessList(options: BackendRequestOptions & { seq: numb
 }
 
 /**
- * After a settings write: the signed record's owners to the backend (PUT /v1/access), so Sign in with Roblox lets
- * exactly them in. `url`: typetorch.json backend.url, else the record's backend.url. Skipped (with the reason) when
+ * After a settings write: the signed record's owners to the backend (PUT /v1/access, deprecated there but kept), which
+ * gives owners new to the list the admin role as backend users and takes it from owners dropped from it. `url`: typetorch.json backend.url, else the record's backend.url. Skipped (with the reason) when
  * there is no backend or no admin token. Never throws.
  */
 export async function syncOwnerList(input: { proj: Pick<Project, "config">; seq: number | undefined; body: SettingsBody | undefined; fetch?: typeof fetch; config?: Settings }): Promise<OwnerSync> {
@@ -288,15 +288,15 @@ export async function syncOwnerList(input: { proj: Pick<Project, "config">; seq:
 export function describeOwnerSync(sync: OwnerSync): { level: "info" | "warn"; text: string } | undefined {
 	switch (sync.state) {
 		case "updated":
-			return { level: "info", text: `backend owner list: ${sync.owners} owner${sync.owners === 1 ? "" : "s"} at settings #${sync.seq}${sync.sessionsEnded ? ` (${sync.sessionsEnded} explorer session${sync.sessionsEnded === 1 ? "" : "s"} ended)` : ""}` };
+			return { level: "info", text: `backend users: the record's ${sync.owners} owner${sync.owners === 1 ? "" : "s"} sent with settings #${sync.seq} (they get the admin role)${sync.sessionsEnded ? ` (${sync.sessionsEnded} explorer session${sync.sessionsEnded === 1 ? "" : "s"} ended)` : ""}` };
 		case "same":
-			return { level: "info", text: `backend owner list: already at settings #${sync.seq}` };
+			return { level: "info", text: `backend users: the record's owners were already sent with settings #${sync.seq}` };
 		case "conflict":
-			return { level: "warn", text: `the backend refused the owner list for settings #${sync.seq} (${sync.message}${sync.backendSeq !== null ? `; it holds #${sync.backendSeq}` : ""}): another machine wrote newer settings, or the backend's copy is ahead; run \`typetorch access push\` again after the next settings write` };
+			return { level: "warn", text: `the backend refused the record's owners for settings #${sync.seq} (${sync.message}${sync.backendSeq !== null ? `; it holds #${sync.backendSeq}` : ""}): another machine wrote newer settings, or the backend's copy is ahead; run \`typetorch access push\` again after the next settings write` };
 		case "failed":
-			return { level: "warn", text: `the backend's owner list wasn't updated (${sync.message}); the settings record is written. Run \`typetorch access push\` once the backend answers` };
+			return { level: "warn", text: `the record's owners weren't sent to the backend (${sync.message}); the settings record is written. Run \`typetorch access push\` once the backend answers` };
 		case "skipped":
-			return sync.reason.startsWith("no backend") ? undefined : { level: "info", text: `backend owner list not sent: ${sync.reason}` };
+			return sync.reason.startsWith("no backend") ? undefined : { level: "info", text: `the record's owners weren't sent to the backend: ${sync.reason}` };
 	}
 }
 

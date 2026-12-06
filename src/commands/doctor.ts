@@ -15,8 +15,8 @@
  *                                                             checks `backend setup` runs before signing); the record's
  *                                                             backend section too when it differs (its own key), or the old
  *                                                             fleet / analytics sections of a record from CLI 0.8
- *   owners       GET /v1/access (admin)                      the owners the backend last got (they have the admin role
- *                                                             as backend users) vs the signed record's owners
+ *   owners       GET /v1/access (admin)                      the owners the backend last got (given the admin role as
+ *                                                             backend users) vs the signed record's owners
  *   datastore    GET DataStore TypeTorch entry "heads"         200/404 = ok, 401/403 = missing universe-datastores.objects:read
  *                                                             (the shared seq; :create/:update are checked by a deploy)
  *   datastore write SET DataStore TypeTorch entry "doctor"     200 = ok (a tiny {doctor, t} value), 401/403 = missing
@@ -238,7 +238,7 @@ export async function backendChecks(input: BackendCheckInput): Promise<Check[]> 
 					checks.push({ name: "owners", status: "warn", detail: `the owners the backend last got (${copy.owners.length}, from settings #${copy.seq}) differ from the signed record's (${signed.length}, #${input.seq ?? "?"}): run typetorch access push (the record's owners get the admin role as backend users)` });
 				} else {
 					const behind = input.seq !== undefined && copy.seq < input.seq ? ` (sent with settings #${copy.seq}; the record is #${input.seq}: same owners)` : "";
-					checks.push({ name: "owners", status: "ok", detail: `the signed record's ${copy.owners.length} owner(s) have the admin role as backend users${behind}` });
+					checks.push({ name: "owners", status: "ok", detail: `the backend got the signed record's ${copy.owners.length} owner(s), given the admin role as backend users (typetorch users list shows what they hold now)${behind}` });
 				}
 			} catch (error) {
 				checks.push({ name: "owners", status: "warn", detail: `GET /v1/access: ${(error as Error).message}` });
@@ -330,7 +330,7 @@ export function configRows(input: { proj?: Project; config: Settings; creds: Bac
 	for (const name of API_KEY_VARS) if (name === "OPENCLOUD_API_KEY" || config.get(name)) secret(name, name === "OPENCLOUD_API_KEY" ? "the shared Open Cloud key" : "alias of OPENCLOUD_API_KEY");
 	for (const job of ["assets", "deploy", "place"] as const) if (config.get(JOB_KEY_VARS[job])) secret(JOB_KEY_VARS[job], `the ${job} job's own Open Cloud key`);
 	// Which key is which, in plain words: the fleet key (role fleet) and the admin key (role admin).
-	const fleetKey = "fleet key: game servers send data with it (role fleet; write-only, backend setup signs it into the settings record)";
+	const fleetKey = "fleet key: game servers send data with it (role fleet); write-only, backend setup signs it into the settings record";
 	if (config.get(FLEET_KEY_VAR) && !config.get(BACKEND_KEY_VAR)) secret(FLEET_KEY_VAR, creds.refused ?? `${fleetKey}; the newer name of ${BACKEND_KEY_VAR}`, creds.refused ? "warn" : undefined);
 	else {
 		secret(BACKEND_KEY_VAR, creds.refused ?? fleetKey, creds.refused ? "warn" : undefined);
