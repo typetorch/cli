@@ -220,7 +220,7 @@ export async function experimentCommand(args: ParsedArgs, deps: Deps = {}) {
 		logged = true;
 	}
 	if (isJson()) {
-		return emitJson({ outcome: result.outcome ?? null, seq: result.seq ?? null, pinged: result.pinged ?? false, experiment: name, ...(player !== undefined ? { player } : {}), action, before: before ?? null, after: after ?? null, state: overrideState(after), logged, owners: result.owners ?? null });
+		return emitJson({ outcome: result.outcome ?? null, seq: result.seq ?? null, pinged: result.pinged ?? false, experiment: name, ...(player !== undefined ? { player } : {}), action, before: before ?? null, after: after ?? null, state: overrideState(after), logged });
 	}
 	reportChange(result, what);
 	info(`  ${name}: ${describeOverride(after)}`);
@@ -242,7 +242,7 @@ async function experimentList(args: ParsedArgs, deps: Deps) {
 	const body = read.body ?? {};
 	const overrides = experimentsOf(body);
 
-	// The variants the game actually uses, from the backend's experiment rows (admin token), when it can answer.
+	// The variants the game actually uses, from the backend's experiment rows (admin API key), when it can answer.
 	let seen: Map<string, SeenVariant[]> | undefined;
 	let seenNote: string | undefined;
 	// Only typetorch.json's address gets the admin token: the record's is game-writable unless verified (audit S1).

@@ -139,6 +139,8 @@ describe("backend run", () => {
 			TYPETORCH_TOKEN_LOGIN: "on",
 			TYPETORCH_TRUST_PROXY: "1",
 		});
+		// No fleet key in .env (new installs): only the admin API key reaches the server.
+		expect(serverEnv({}, { admin: "a".repeat(40), port: 8787, dataDir: "/b/data" }).TYPETORCH_API_KEY).toBeUndefined();
 	});
 
 	test("starts the server and a tunnel, points the game, and re-points it when the tunnel comes back with a new address", async () => {
@@ -375,23 +377,34 @@ describe("coolify", () => {
 // The phase ------------------------------------------------------------------------------------------------------------
 
 describe("backend phase", () => {
-	test("keys: generated once into .env, kept on a rerun, never equal", () => {
+	test("keys: only the admin API key is generated (once, kept on a rerun); no fleet key (backend setup creates it)", () => {
 		const dir = gameDir();
 		const f = fakes([]);
 		const first = ensureBackendKeys(context(dir, f));
-		expect(first.generated).toEqual(["TYPETORCH_API_KEY", "TYPETORCH_ADMIN_TOKEN"]);
-		expect(first.key).toHaveLength(64);
-		expect(first.key).not.toBe(first.admin);
+		expect(first.generated).toEqual(["TYPETORCH_ADMIN_TOKEN"]);
+		expect(first.admin).toHaveLength(64);
+		expect(first.key).toBeUndefined();
+		expect(readFileSync(join(dir, ".env"), "utf8")).not.toContain("TYPETORCH_API_KEY");
 		const second = ensureBackendKeys(context(dir, fakes([])));
 		expect(second.generated).toEqual([]);
-		expect(second.key).toBe(first.key);
+		expect(second.admin).toBe(first.admin);
 	});
 
-	test("keys: a short existing key is never replaced", () => {
+	test("keys: a fleet key already in .env (an older install) is kept and passed on, never equal to the admin key", () => {
 		const dir = gameDir();
-		writeFileSync(join(dir, ".env"), "TYPETORCH_API_KEY=short\n");
+		const fleet = "f".repeat(64);
+		writeFileSync(join(dir, ".env"), `TYPETORCH_API_KEY=${fleet}\nTYPETORCH_ADMIN_TOKEN=${fleet}\n`);
+		const keys = ensureBackendKeys(context(dir, fakes([])));
+		expect(keys.key).toBe(fleet);
+		expect(keys.generated).toEqual(["TYPETORCH_ADMIN_TOKEN"]);
+		expect(keys.admin).not.toBe(fleet);
+	});
+
+	test("keys: a short existing admin key is never replaced", () => {
+		const dir = gameDir();
+		writeFileSync(join(dir, ".env"), "TYPETORCH_ADMIN_TOKEN=short\n");
 		expect(() => ensureBackendKeys(context(dir, fakes([])))).toThrow("shorter than 32");
-		expect(readFileSync(join(dir, ".env"), "utf8")).toBe("TYPETORCH_API_KEY=short\n");
+		expect(readFileSync(join(dir, ".env"), "utf8")).toBe("TYPETORCH_ADMIN_TOKEN=short\n");
 	});
 
 	test("Coolify over SSH with a password, sslip.io, clicked: the env block goes to a private file, then health and setup", async () => {
@@ -420,8 +433,9 @@ describe("backend phase", () => {
 		expect(f.commands).toEqual([{ name: "backend", argv: ["setup", "--url", url, "--config", join(dir, "typetorch.json")] }]);
 		expect(f.scripts[0].cmd.slice(-2)).toEqual(["root@203.0.113.5", "bash -s"]);
 		const dotEnv = readFileSync(join(dir, ".env"), "utf8");
-		const key = /TYPETORCH_API_KEY=(\w+)/.exec(dotEnv)![1];
-		expect(block).toContain(`TYPETORCH_API_KEY=${key}`);
+		const key = /TYPETORCH_ADMIN_TOKEN=(\w+)/.exec(dotEnv)![1];
+		expect(block).toContain(`TYPETORCH_ADMIN_TOKEN=${key}`);
+		expect(block).not.toContain("TYPETORCH_API_KEY");
 		expect(block).toContain(`TYPETORCH_PUBLIC_URL=${url}`);
 		if (process.platform !== "win32") expect(mode).toBe(0o600);
 		expect(existsSync(join(dir, COOLIFY_ENV_FILE))).toBe(false);
@@ -450,15 +464,16 @@ describe("backend phase", () => {
 		const ctx = context(dir, f);
 		await backendPhase(ctx);
 		const url = "https://backend.203-0-113-5.sslip.io";
-		const key = /TYPETORCH_API_KEY=(\w+)/.exec(readFileSync(join(dir, ".env"), "utf8"))![1];
-		const steps = installSteps({ hostname: url.slice(8), key, admin: "x" });
+		const key = /TYPETORCH_ADMIN_TOKEN=(\w+)/.exec(readFileSync(join(dir, ".env"), "utf8"))![1];
+		const steps = installSteps({ hostname: url.slice(8), admin: "x" });
 		// The probe, then one script per step.
 		expect(f.scripts).toHaveLength(1 + steps.length);
 		expect(f.scripts[0].cmd).toContain("BatchMode=yes");
 		expect(f.scripts[0].cmd).toContain(join(FAKE_HOME, ".ssh", "id_ed25519"));
 		for (const [i, step] of steps.entries()) expect(f.scripts[i + 1].input).toContain(step.script.split("\n")[0]);
 		const envScript = f.scripts.find((s) => s.input.includes(ENV_FILE) && s.input.includes("TYPETORCH_ENV"))!;
-		expect(envScript.input).toContain(`TYPETORCH_API_KEY=${key}`);
+		expect(envScript.input).toContain(`TYPETORCH_ADMIN_TOKEN=${key}`);
+		expect(envScript.input).not.toContain("TYPETORCH_API_KEY");
 		expect(envScript.input).toContain(`TYPETORCH_PUBLIC_URL=${url}`);
 		expect(f.scripts.some((s) => s.cmd.join(" ").includes(key))).toBe(false);
 		expect(f.tui.output.join("\n")).not.toContain(key);
@@ -557,48 +572,24 @@ describe("backend phase", () => {
 	});
 });
 
-// backend bless --------------------------------------------------------------------------------------------------------
+// backend bless (removed) --------------------------------------------------------------------------------------------
 
 describe("backend bless", () => {
-	test("sends the public keys when they changed, signs the challenge with the main key, and opens the single-use link", async () => {
-		const { backendCommand, backendFlags } = await import("../src/commands/backend");
+	test("is gone: one line saying roles decide access (sign in with Roblox or use an API key); nothing is sent", async () => {
+		const { backendCommand, backendFlags, BLESS_REMOVED } = await import("../src/commands/backend");
 		const { parseArgs } = await import("../src/args");
-		const { Settings } = await import("../src/env");
-		const { generateSigningKey, parseSigningKey } = await import("../src/signing");
-		const { blessMessage } = await import("../src/backend");
-		const { verify, createPublicKey } = await import("node:crypto");
-		// Output mode is process-wide; this test needs the human (non --json) path whatever ran before it.
-		const { setOutputMode } = await import("../src/log");
-		setOutputMode({ json: false, verbose: false });
-		const dir = gameDir();
-		writeFileSync(join(dir, ".env"), `TYPETORCH_ADMIN_TOKEN=${"a".repeat(64)}\n`);
-		useSettings(new Settings({ gameDir: dir, env: {} }));
-		const signer = { main: parseSigningKey(generateSigningKey().seed), fallback: parseSigningKey(generateSigningKey().seed) };
 		const calls: string[] = [];
-		let stored: string[] = [];
-		const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
-			const url = new URL(String(input));
-			calls.push(`${init?.method ?? "GET"} ${url.pathname}`);
-			if (url.pathname === "/v1/access/keys") {
-				expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${"a".repeat(64)}`);
-				if (init?.method === "PUT") stored = JSON.parse(String(init.body)).keys;
-				return Response.json({ keys: stored });
-			}
-			if (url.pathname === "/auth/bless/challenge") return Response.json({ challenge: "ch-1", fingerprint: "tt1-abc", expires_in: 300 });
+		const fetcher = (async (input: string | URL | Request) => {
+			calls.push(String(input));
 			return new Response("", { status: 404 });
 		}) as typeof fetch;
-		const opened: string[] = [];
-		const run = () => backendCommand(parseArgs(["bless", "--url", "https://backend.example.com", "--config", join(dir, "typetorch.json")], backendFlags), { signer, fetch: fetcher, open: async (u) => void opened.push(u) });
-		await run();
-		expect(calls).toEqual(["GET /v1/access/keys", "PUT /v1/access/keys", "GET /auth/bless/challenge"]);
-		expect(stored).toEqual([signer.main.publicKey, signer.fallback.publicKey]);
-		const link = new URL(opened[0]);
-		expect(`${link.origin}${link.pathname}`).toBe("https://backend.example.com/auth/bless");
-		expect(link.searchParams.get("challenge")).toBe("ch-1");
-		const pub = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(signer.main.publicKey, "base64").toString("base64url") }, format: "jwk" });
-		expect(verify(null, Buffer.from(blessMessage("tt1-abc", "ch-1")), pub, Buffer.from(link.searchParams.get("sig")!, "base64url"))).toBe(true);
-		calls.length = 0;
-		await run();
-		expect(calls).toEqual(["GET /v1/access/keys", "GET /auth/bless/challenge"]);
+		await expect(backendCommand(parseArgs(["bless", "--url", "https://backend.example.com"], backendFlags), { fetch: fetcher })).rejects.toThrow(BLESS_REMOVED);
+		// The old flag still reaches the line (not "unknown option").
+		await expect(backendCommand(parseArgs(["bless", "--no-open"], backendFlags), { fetch: fetcher })).rejects.toThrow(BLESS_REMOVED);
+		expect(BLESS_REMOVED).toContain("a user's roles decide access");
+		expect(BLESS_REMOVED).toContain("Sign in with Roblox");
+		expect(BLESS_REMOVED).toContain("API key");
+		expect(BLESS_REMOVED.includes("\n")).toBe(false);
+		expect(calls).toEqual([]);
 	});
 });

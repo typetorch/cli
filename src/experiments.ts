@@ -274,7 +274,7 @@ export function recentVariantsSql(sinceMs: number): string {
 }
 
 /**
- * The variants each experiment's `experiment` rows named in the last `days` days (POST /v1/sql with the admin token),
+ * The variants each experiment's `experiment` rows named in the last `days` days (POST /v1/sql with the admin API key),
  * most rows first. Throws BackendError when the backend can't answer.
  */
 export async function recentVariants(options: BackendRequestOptions & { days?: number; now?: number }): Promise<Map<string, SeenVariant[]>> {

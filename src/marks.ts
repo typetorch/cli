@@ -1,6 +1,6 @@
 /**
  * Chart marks on the backend: the explorer's Performance page draws a vertical line for every release, kernel publish
- * and backup refresh (like Creator Hub's "published change"). The CLI tells the backend's fleet API, with the game key
+ * and backup refresh (like Creator Hub's "published change"). The CLI tells the backend's fleet API, with the fleet API key
  * (TYPETORCH_API_KEY), the way it posts alerts:
  *
  *   POST /v1/fleet/deploy  { j: "cli", s, b, a, ch, t, k, fr?, m? }       after deploy / rollback / promote / resign
@@ -9,7 +9,7 @@
  *                          { j: "cli", k: "backup", b, s, a, pv?, m, t }  after a backup refresh (manual or automatic)
  *
  * `t` is unix ms. Best effort: a mark never fails or slows down the command it follows (5 s timeout, one dim line when
- * it didn't go through). No backend in typetorch.json or no game key: nothing is sent, silently. Never prints the key.
+ * it didn't go through). No backend in typetorch.json or no fleet API key: nothing is sent, silently. Never prints the key.
  */
 import type { Project } from "./config.ts";
 import { backendCredentials, backendUrl } from "./backend.ts";
@@ -118,7 +118,7 @@ export function httpMarkPoster(options: { url: string; apiKey: string; fetch?: t
 	};
 }
 
-/** The project's mark poster: typetorch.json `backend.url` and the game key, else undefined (nothing is sent). */
+/** The project's mark poster: typetorch.json `backend.url` and the fleet API key, else undefined (nothing is sent). */
 export function markPosterFor(proj: Pick<Project, "config">): MarkPoster | undefined {
 	const url = backendUrl(proj);
 	if (!url) return undefined;

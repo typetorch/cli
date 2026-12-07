@@ -12,14 +12,15 @@
  *   key      (backend) / token (fleet, analytics): GET <base>/v1/auth/check with the key (the backend's role check: no
  *            side effects) says it is the GAME key (role "game", write-only; "ingest" on the first version of the route)
  *            and that the server runs the parts (fleet, analytics: `parts`); the ADMIN token is refused (it would sit in a
- *            record every server script can read). Older servers without that route: GET /v1/settings (also read-only)
- *            proves the token is accepted.
+ *            record every server script can read). A backend with roles (typetorch/backend#93) also answers `permissions`:
+ *            then the key must hold exactly ingest:write (the fleet role alone), whatever role it shows. Older servers
+ *            without that route: GET /v1/settings (also read-only) proves the token is accepted.
  *   admin    (backend) GET /v1/auth/check with TYPETORCH_ADMIN_TOKEN says role "admin" (the CLI's reads and the owner
- *            list need it); the game key in its place is refused.
+ *            list need it); the fleet API key in its place is refused.
  *
  * With a Basin analytics sink (plans/35 B) the backend's key only needs the fleet part (`parts: ["fleet"]`). The
- * optional ingest address (`backend.ingest`, plans/35 C) gets url, healthz and the game key (role "game", no parts);
- * the OLD server of a move (`backend migrate --from`) url, healthz and its admin token (`checkOldBackend`).
+ * optional ingest address (`backend.ingest`, plans/35 C) gets url, healthz and the fleet API key (role "game", no parts);
+ * the OLD server of a move (`backend migrate --from`) url, healthz and its admin API key (`checkOldBackend`).
  *
  * Basin analytics has no /healthz and no documented side-effect-free authenticated call, so there the stream URLs must
  * answer any HTTP status and a 401/403 for the token is a failure; whether the token is right is otherwise unknown.
@@ -53,8 +54,8 @@ export interface EndpointStep {
 	hint?: string;
 	ms?: number;
 	/**
-	 * A failure `--force` can never override (security review M2): the value would put the backend's ADMIN token (or
-	 * anything that isn't the write-only game key) into the settings record, which every server script can read.
+	 * A failure `--force` can never override (security review M2): the value would put the backend's admin API key (or
+	 * anything that isn't the write-only fleet API key) into the settings record, which every server script can read.
 	 */
 	fatal?: boolean;
 }
@@ -136,6 +137,14 @@ async function get(doFetch: typeof fetch, url: string, token: string | undefined
 		const err = error as Error;
 		return { error: err, timedOut: err.name === "TimeoutError" || err.name === "AbortError", ms: Math.round(performance.now() - started) };
 	}
+}
+
+/** The only permissions a key in the signed settings record may hold (a backend with roles: the fleet role). */
+export const WRITE_ONLY: readonly string[] = ["ingest:write"];
+
+/** `permissions` of a /v1/auth/check (or /v1/auth/me) answer: undefined from a backend before roles. */
+export function permissionsOf(body: Record<string, unknown>): string[] | undefined {
+	return Array.isArray(body.permissions) ? body.permissions.filter((p): p is string => typeof p === "string") : undefined;
 }
 
 function parseJson(text: string): Record<string, unknown> | undefined {
@@ -244,7 +253,7 @@ const PART_OFF = (parts: Part[]) =>
 	`the backend runs without its ${parts.join(" and ")} part${parts.length === 1 ? "" : "s"}: set TYPETORCH_PARTS=analytics,fleet (or leave it unset) in its environment and restart it`;
 
 /**
- * GET <base>/v1/auth/check with a game key (older servers: /v1/settings): role "game" (write-only) and the parts it
+ * GET <base>/v1/auth/check with a fleet API key (older servers: /v1/settings): role "game" (write-only) and the parts it
  * writes to running. `step` names it ("token" for the old record sections, "key" for the backend).
  */
 async function tokenStep(doFetch: typeof fetch, base: string, host: string, token: string, input: { parts: Part[]; target: Exclude<EndpointTarget, "ingest">; step?: "token" | "key"; note?: string }, timeoutMs: number): Promise<EndpointStep> {
@@ -266,22 +275,37 @@ async function tokenStep(doFetch: typeof fetch, base: string, host: string, toke
 	if (body.role === "admin") {
 		return fatal(
 			step,
-			"this is the backend's ADMIN token (it reads everything), not the game key",
-			`the settings record is readable by every script in your game, so it must only hold the write-only game key. ${hint}`,
+			"this is the backend's admin API key (it reads everything), not the fleet API key",
+			`the settings record is readable by every script in your game, so it must only hold the write-only fleet API key. ${hint}`,
 			reply.ms,
 		);
 	}
-	if (body.role !== "game" && body.role !== "ingest") {
-		return fatal(step, `${host}/v1/auth/check says role ${short(body.role, 30)}, not a game key`, hint, reply.ms);
+	// A backend with roles: a key has roles and holds their permissions. The `role` it shows is derived ("game" for any key
+	// with ingest:write and no explorer:read), so it can't tell a write-only key from one in a custom role that also
+	// manages access or data: the permissions decide. Only the write-only set may go into the record.
+	const permissions = permissionsOf(body);
+	if (permissions) {
+		const extra = permissions.filter((p) => !WRITE_ONLY.includes(p));
+		if (extra.length) {
+			return fatal(
+				step,
+				`this key can do more than send game data (${short(extra.join(", "), 120)}${Array.isArray(body.roles) ? `; roles ${short(body.roles.join(", "), 60)}` : ""})`,
+				`the settings record is readable by every script in your game, so it must only hold a key with the fleet role alone (permission ingest:write only). ${hint}`,
+				reply.ms,
+			);
+		}
+		if (!permissions.includes("ingest:write")) return fatal(step, "this key can't send game data (no ingest:write: it doesn't have the fleet role)", hint, reply.ms);
+	} else if (body.role !== "game" && body.role !== "ingest") {
+		return fatal(step, `${host}/v1/auth/check says role ${short(body.role, 30)}, not a fleet API key`, hint, reply.ms);
 	}
-	// `parts` (what the server runs): a game key writes to every part that runs. A server that doesn't say can't be asked.
+	// `parts` (what the server runs): a fleet API key writes to every part that runs. A server that doesn't say can't be asked.
 	const parts = typeof body.parts === "object" && body.parts !== null ? (body.parts as Record<string, unknown>) : typeof body.valid === "object" && body.valid !== null ? (body.valid as Record<string, unknown>) : undefined;
 	const off = parts ? input.parts.filter((part) => parts[part] !== true) : [];
 	if (off.length) return fail(step, `the key is accepted, but the backend doesn't run its ${off.join(" and ")} part${off.length === 1 ? "" : "s"}`, PART_OFF(off), reply.ms);
-	return pass(step, `accepted as the game key (write-only)${parts && input.parts.length ? `, the backend runs ${input.parts.join(" and ")}` : ""}${input.note ?? ""}`, reply.ms);
+	return pass(step, `accepted as the fleet API key (write-only)${parts && input.parts.length ? `, the backend runs ${input.parts.join(" and ")}` : ""}${input.note ?? ""}`, reply.ms);
 }
 
-/** Servers before /v1/auth/check: GET /v1/settings takes an ingest or admin token and changes nothing. */
+/** Servers before /v1/auth/check: GET /v1/settings takes a fleet or admin API key and changes nothing. */
 async function legacyTokenStep(doFetch: typeof fetch, base: string, host: string, token: string, timeoutMs: number, step: "token" | "key", hint: string): Promise<EndpointStep> {
 	const outcome = await get(doFetch, `${base}/v1/settings`, token, timeoutMs);
 	if (outcome.reply && (outcome.reply.status === 401 || outcome.reply.status === 403)) {
@@ -290,23 +314,29 @@ async function legacyTokenStep(doFetch: typeof fetch, base: string, host: string
 	if (outcome.reply?.status === 404) return fail(step, `${host} has neither /v1/auth/check nor /v1/settings`, "that address isn't the TypeTorch backend (or it is too old): check the URL, or update the server", outcome.reply.ms);
 	const failed = failedRequest(step, `${host}/v1/settings`, host, outcome, timeoutMs, token);
 	if (failed) return failed;
-	return pass(step, "accepted (an older server without /v1/auth/check: checked through /v1/settings, which can't tell an ingest token from the admin token; update the server for the full check)", outcome.reply!.ms);
+	return pass(step, "accepted (an older server without /v1/auth/check: checked through /v1/settings, which can't tell a fleet API key from an admin API key; update the server for the full check)", outcome.reply!.ms);
 }
 
-/** GET <base>/v1/auth/check with the admin token: role "admin". `name`: the variable it came from (messages). */
+/** GET <base>/v1/auth/check with the admin API key: role "admin". `name`: the variable it came from (messages). */
 async function adminStep(doFetch: typeof fetch, base: string, host: string, token: string, timeoutMs: number, name: string = ADMIN_TOKEN_VAR): Promise<EndpointStep> {
 	const outcome = await get(doFetch, `${base}/v1/auth/check`, token, timeoutMs);
-	const hint = name === ADMIN_TOKEN_VAR ? `${ADMIN_TOKEN_VAR} must be the backend's admin token (its own ${ADMIN_TOKEN_VAR}), in the game repo's .env` : `${name} must be that backend's admin token (its own ${ADMIN_TOKEN_VAR}), in the game repo's .env or the environment`;
+	const hint = name === ADMIN_TOKEN_VAR ? `${ADMIN_TOKEN_VAR} must be an admin API key of this backend (the server's ${ADMIN_TOKEN_VAR}, or a key with the admin role), in the game repo's .env` : `${name} must be that backend's admin API key (its own ${ADMIN_TOKEN_VAR}), in the game repo's .env or the environment`;
 	if (outcome.reply && (outcome.reply.status === 401 || outcome.reply.status === 403)) return fail("admin", `the backend refused ${name} (HTTP ${outcome.reply.status})`, hint, outcome.reply.ms);
 	if (outcome.reply?.status === 404) {
-		return fail("admin", `${host}/v1/auth/check answered 404 for the admin token`, "the backend's admin IP allow list (TYPETORCH_ADMIN_ALLOW_IPS) doesn't include this PC's address, or the server is older than /v1/auth/check: add this address, or update it", outcome.reply.ms);
+		return fail("admin", `${host}/v1/auth/check answered 404 for the admin API key`, "the backend's admin IP allow list (TYPETORCH_ADMIN_ALLOW_IPS) doesn't include this PC's address, or the server is older than /v1/auth/check: add this address, or update it", outcome.reply.ms);
 	}
 	if (outcome.reply?.status === 429) return fail("admin", "the server is rate-limiting this client (HTTP 429)", "wait a minute and run it again");
 	const failed = failedRequest("admin", `${host}/v1/auth/check`, host, outcome, timeoutMs, token);
 	if (failed) return failed;
 	const body = parseJson(outcome.reply!.text);
-	if (body?.role === "admin") return pass("admin", `${name} accepted as the admin token (reads, the owner list)`, outcome.reply!.ms);
-	if (body?.role === "game" || body?.role === "ingest") return fail("admin", `${name} is the backend's GAME key, not its admin token`, hint, outcome.reply!.ms);
+	if (body?.role === "admin") return pass("admin", `${name} accepted as the admin key (your CLI: reads, API keys, roles and users)`, outcome.reply!.ms);
+	const permissions = body ? permissionsOf(body) : undefined;
+	if (permissions && body?.ok === true) {
+		// A backend with roles: a key has roles. Write-only = the fleet key; anything else short of admin is named by what it may do.
+		if (permissions.length > 0 && permissions.every((p) => WRITE_ONLY.includes(p))) return fail("admin", `${name} is the backend's fleet key (game servers send data with it), not its admin API key`, hint, outcome.reply!.ms);
+		return fail("admin", `${name} is accepted, but it isn't an admin key (it may only: ${short(permissions.join(", ") || "nothing", 120)})`, `${hint}; a key with the admin role also works`, outcome.reply!.ms);
+	}
+	if (body?.role === "game" || body?.role === "ingest") return fail("admin", `${name} is the backend's fleet API key, not its admin API key`, hint, outcome.reply!.ms);
 	return fail("admin", `${host}/v1/auth/check answered something unexpected: ${shortBody(scrub(outcome.reply!.text, token), 80)}`, "update the backend, or check the URL points at it", outcome.reply!.ms);
 }
 
@@ -314,13 +344,13 @@ async function adminStep(doFetch: typeof fetch, base: string, host: string, toke
 
 export interface BackendEndpointInput extends EndpointOptions {
 	url: unknown;
-	/** TYPETORCH_API_KEY (the game key). */
+	/** TYPETORCH_API_KEY (the fleet API key). */
 	key: unknown;
 	/** TYPETORCH_ADMIN_TOKEN; undefined = not set. */
 	admin?: unknown;
-	/** Fail (not skip) the admin step when there is no admin token (`backend setup`). */
+	/** Fail (not skip) the admin step when there is no admin API key (`backend setup`). */
 	requireAdmin?: boolean;
-	/** Fail (not skip) the key step when there is no game key (default true). */
+	/** Fail (not skip) the key step when there is no fleet API key (default true). */
 	requireKey?: boolean;
 	/**
 	 * true (default): the rules for the record's address (the kernel's Fleet module: https only, its characters). false:
@@ -328,13 +358,13 @@ export interface BackendEndpointInput extends EndpointOptions {
 	 */
 	kernelRules?: boolean;
 	/**
-	 * The parts the game key must reach (default fleet and analytics). Just fleet when the record's analytics sink is
+	 * The parts the fleet API key must reach (default fleet and analytics). Just fleet when the record's analytics sink is
 	 * Basin: a fleet-only backend (TYPETORCH_PARTS=fleet) is then right (plans/35 B).
 	 */
 	parts?: Part[];
 }
 
-/** The checks for the backend: url, healthz, the game key (role game, parts fleet + analytics) and the admin token. */
+/** The checks for the backend: url, healthz, the fleet API key (role game, parts fleet + analytics) and the admin API key. */
 export async function checkBackendEndpoint(input: BackendEndpointInput): Promise<EndpointReport> {
 	const doFetch = input.fetch ?? fetch;
 	const timeoutMs = input.timeoutMs ?? CHECK_TIMEOUT_MS;
@@ -346,7 +376,7 @@ export async function checkBackendEndpoint(input: BackendEndpointInput): Promise
 	const steps: EndpointStep[] = [url];
 	// Known without asking the server, so it holds even when the server doesn't answer (--force can't skip it, M2).
 	const sameAsAdmin = key !== undefined && admin !== undefined && key === admin;
-	const sameStep = () => fatal("key", `${BACKEND_KEY_VAR} and ${ADMIN_TOKEN_VAR} are the same value`, "they must differ: the game key sits in every game server, the admin token must not");
+	const sameStep = () => fatal("key", `${BACKEND_KEY_VAR} and ${ADMIN_TOKEN_VAR} are the same value`, "they must differ: the fleet API key sits in every game server, the admin API key must not");
 	if (!url.ok || !base || !host) {
 		steps.push(skip("healthz", "not checked: the URL is not usable"), sameAsAdmin ? sameStep() : skip("key", "not checked: the URL is not usable"), skip("admin", "not checked: the URL is not usable"));
 		return reportOf("backend", steps, host);
@@ -357,7 +387,7 @@ export async function checkBackendEndpoint(input: BackendEndpointInput): Promise
 		steps.push(sameAsAdmin ? sameStep() : skip("key", "not checked: the server didn't answer"), skip("admin", "not checked: the server didn't answer"));
 		return reportOf("backend", steps, host);
 	}
-	if (!key) steps.push(input.requireKey === false ? skip("key", `no ${BACKEND_KEY_VAR}`) : fail("key", `no ${BACKEND_KEY_VAR} (the backend's game key)`, GAME_KEY_HINT("backend")));
+	if (!key) steps.push(input.requireKey === false ? skip("key", `no ${BACKEND_KEY_VAR}`) : fail("key", `no ${BACKEND_KEY_VAR} (the backend's fleet API key)`, GAME_KEY_HINT("backend")));
 	else {
 		const shape = fleetTokenShape(key);
 		if (sameAsAdmin) steps.push(sameStep());
@@ -368,15 +398,15 @@ export async function checkBackendEndpoint(input: BackendEndpointInput): Promise
 			steps.push(await tokenStep(doFetch, base, host, key, { parts, target: "backend", step: "key", note }, timeoutMs));
 		}
 	}
-	if (!admin) steps.push(input.requireAdmin ? fail("admin", `no ${ADMIN_TOKEN_VAR} (the backend's admin token)`, `put it in the game repo's .env: the CLI reads servers, reports and alerts with it and sends the owner list (PUT /v1/access)`) : skip("admin", `no ${ADMIN_TOKEN_VAR}`));
-	else if (admin === key) steps.push(skip("admin", "not checked: the same value as the game key"));
+	if (!admin) steps.push(input.requireAdmin ? fail("admin", `no ${ADMIN_TOKEN_VAR} (the backend's admin API key)`, `put it in the game repo's .env: the CLI reads servers, reports and alerts with it, creates the fleet API key and adds the owners as backend users`) : skip("admin", `no ${ADMIN_TOKEN_VAR}`));
+	else if (admin === key) steps.push(skip("admin", "not checked: the same value as the fleet API key"));
 	else steps.push(await adminStep(doFetch, base, host, admin, timeoutMs));
 	return reportOf("backend", steps, host);
 }
 
 /**
  * The optional ingest address (`backend.ingest`, plans/35 C): url (the kernel's rules: game servers post there),
- * healthz, and the game key answers role "game" there (GET /v1/auth/check, no side effects). No parts: an ingest node
+ * healthz, and the fleet API key answers role "game" there (GET /v1/auth/check, no side effects). No parts: an ingest node
  * only takes events.
  */
 export async function checkIngestEndpoint(input: EndpointOptions & { url: unknown; key: unknown }): Promise<EndpointReport> {
@@ -388,13 +418,13 @@ export async function checkIngestEndpoint(input: EndpointOptions & { url: unknow
 	if (!url.ok || !base || !host) return reportOf("ingest", [url, skip("healthz", "not checked: the URL is not usable"), skip("key", "not checked: the URL is not usable")], host);
 	const healthz = await healthzStep(doFetch, base, host, timeoutMs, key);
 	if (!healthz.ok) return reportOf("ingest", [url, healthz, skip("key", "not checked: the server didn't answer")], host);
-	if (!key) return reportOf("ingest", [url, healthz, fail("key", `no ${BACKEND_KEY_VAR} (the backend's game key)`, GAME_KEY_HINT("backend"))], host);
+	if (!key) return reportOf("ingest", [url, healthz, fail("key", `no ${BACKEND_KEY_VAR} (the backend's fleet API key)`, GAME_KEY_HINT("backend"))], host);
 	const keyStep = await tokenStep(doFetch, base, host, key, { parts: [], target: "backend", step: "key", note: " at the ingest address" }, timeoutMs);
 	return reportOf("ingest", [url, healthz, keyStep], host);
 }
 
 /**
- * The OLD server of a move (`backend migrate --from`): url, healthz, and its admin token (TYPETORCH_OLD_ADMIN_TOKEN)
+ * The OLD server of a move (`backend migrate --from`): url, healthz, and its admin API key (TYPETORCH_OLD_ADMIN_TOKEN)
  * answers role "admin" there. The CLI only reads with it; the new server pulls the history with it.
  */
 export async function checkOldBackend(input: EndpointOptions & { url: unknown; admin: string; name: string }): Promise<EndpointReport> {
@@ -576,7 +606,7 @@ export function failedSteps(reports: EndpointReport[]): { target: EndpointTarget
 /**
  * Stops the write when a check failed: throws an error that lists every failure with its fix (the CLI prints it in
  * red, exit 1). With `force` the failures are warnings and the write goes ahead, except a `fatal` one (the admin
- * token, or anything else that isn't the game key, in the key's place: security review M2), which always throws.
+ * token, or anything else that isn't the fleet API key, in the key's place: security review M2), which always throws.
  * Passing reports print as dim lines.
  * Returns true when the write may go ahead with failures ignored (`force`).
  */
@@ -588,11 +618,11 @@ export function enforceEndpoints(input: { reports: EndpointReport[]; what: strin
 	}
 	if (failures.length === 0) return false;
 	const detail = input.reports.flatMap((r) => formatReport(r, false).filter((line) => !line.includes(" skip "))).join("\n");
-	// M2: a value that isn't the write-only game key (the admin token above all) never goes into the record, --force or not.
+	// M2: a value that isn't the write-only fleet API key (the admin API key above all) never goes into the record, --force or not.
 	const fatalFailures = failures.filter((f) => f.step.fatal);
 	if (fatalFailures.length) {
 		throw new EndpointCheckError(
-			`refusing to write ${input.what}: ${fatalFailures.map((f) => f.step.detail).join("; ")}. --force cannot override this: the admin token must never reach game servers (the settings record is readable by every server script); put the backend's API key (${BACKEND_KEY_VAR}) there. Nothing was signed or written\n${detail}`,
+			`refusing to write ${input.what}: ${fatalFailures.map((f) => f.step.detail).join("; ")}. --force cannot override this: the admin API key must never reach game servers (the settings record is readable by every server script); put the backend's API key (${BACKEND_KEY_VAR}) there. Nothing was signed or written\n${detail}`,
 			input.reports,
 		);
 	}

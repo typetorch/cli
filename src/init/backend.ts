@@ -6,11 +6,12 @@
  *             an sslip.io name, no Docker (linuxservice.ts)
  *   this PC   the backend next to the game behind a Cloudflare quick tunnel, kept pointed by `backend run` as a login
  *             task (thispc.ts)
- *   existing  a backend that already runs: its URL and two keys
+ *   existing  a backend that already runs: its URL and its admin API key
  *   skip      nothing; the summary says what is lost
- * Every path that installs one generates the two 32-byte keys here, writes them to the game's .env and nowhere else on
- * this PC; they reach the server only inside its environment. Then `backend setup` signs the address into the settings
- * record. `typetorch init --teardown` removes what the chosen path installed (backendTeardown).
+ * Every path that installs one generates the 32-byte TYPETORCH_ADMIN_TOKEN here (the server's first-start admin API
+ * key), writes it to the game's .env and nowhere else on this PC; it reaches the server only inside its environment.
+ * Then `backend setup` creates the game servers' fleet API key with it, signs the address and that key into the settings
+ * record and adds typetorch.json's owners as backend users. `typetorch init --teardown` removes what the chosen path installed (backendTeardown).
  */
 import { randomBytes } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
@@ -28,25 +29,30 @@ export const BACKEND_README = "https://github.com/typetorch/backend#readme";
 
 export type BackendChoice = "coolify" | "linux" | "thispc" | "existing" | "skip";
 
-/** The two keys from the environment or the game's .env; missing ones are generated and written to .env. */
-export function ensureBackendKeys(ctx: InitContext): { key: string; admin: string; generated: string[] } {
+/**
+ * The admin API key (TYPETORCH_ADMIN_TOKEN) from the environment or the game's .env, generated and written to .env when
+ * missing. No fleet key is generated: `backend setup` creates it on the backend. One already in .env (TYPETORCH_API_KEY,
+ * from an older install) is returned so it still reaches the server (an older backend needs it to start).
+ */
+export function ensureBackendKeys(ctx: InitContext): { key?: string; admin: string; generated: string[] } {
 	const current = new Settings({ gameDir: ctx.dir, env: ctx.deps.env });
-	const values: Record<string, string> = {};
-	const out: Record<string, string> = {};
-	for (const name of [BACKEND_KEY_VAR, ADMIN_TOKEN_VAR]) {
-		const have = current.get(name)?.value;
-		// A short one may be what a running backend uses: never replaced without the user removing it.
-		if (have && have.length < 32) throw new Error(`${name} in ${current.get(name)!.source} is shorter than 32 characters. A backend may be using it, so it is not replaced: delete that line to have new keys generated, or set one of 32 characters or more, then run \`typetorch init\` again`);
-		if (have) out[name] = have;
-		else values[name] = out[name] = randomBytes(32).toString("hex");
-		registerSecret(out[name]);
+	const found = current.first([ADMIN_TOKEN_VAR]);
+	// A short one may be what a running backend uses: never replaced without the user removing it.
+	if (found && found.value.length < 32) throw new Error(`${found.name} in ${found.source} is shorter than 32 characters. A backend may be using it, so it is not replaced: delete that line to have a new one generated, or set one of 32 characters or more, then run \`typetorch init\` again`);
+	const key = current.first([BACKEND_KEY_VAR])?.value;
+	if (key) registerSecret(key);
+	let admin = found?.value;
+	const generated: string[] = [];
+	if (!admin || admin === key) {
+		admin = randomBytes(32).toString("hex");
+		generated.push(ADMIN_TOKEN_VAR);
 	}
-	if (out[BACKEND_KEY_VAR] === out[ADMIN_TOKEN_VAR]) values[ADMIN_TOKEN_VAR] = out[ADMIN_TOKEN_VAR] = randomBytes(32).toString("hex");
-	if (Object.keys(values).length) {
-		upsertDotEnv(join(ctx.dir, ".env"), values);
+	registerSecret(admin);
+	if (generated.length) {
+		upsertDotEnv(join(ctx.dir, ".env"), { [ADMIN_TOKEN_VAR]: admin });
 		useSettings(new Settings({ gameDir: ctx.dir, env: ctx.deps.env }));
 	}
-	return { key: out[BACKEND_KEY_VAR], admin: out[ADMIN_TOKEN_VAR], generated: Object.keys(values) };
+	return { ...(key ? { key } : {}), admin, generated };
 }
 
 /** SSH or this machine, the details, and a test connection that must show root or passwordless sudo. */
@@ -112,7 +118,7 @@ export async function waitHealthy(ctx: InitContext, url: string): Promise<void> 
 }
 
 async function pointGame(ctx: InitContext, url: string): Promise<void> {
-	ctx.tui.note("Checking the address and both keys, then writing the signed settings record (servers follow it within seconds).");
+	ctx.tui.note("Checking the address and the admin API key, creating the game servers' fleet API key, then writing the signed settings record (servers follow it within seconds).");
 	await ctx.deps.command("backend", ["setup", "--url", url, ...configFlag(ctx)]);
 	await ctx.deps.capture(["git", "add", "typetorch.json"], ctx.dir);
 	await ctx.deps.capture(["git", "commit", "-q", "-m", "Backend"], ctx.dir);
@@ -127,7 +133,7 @@ export async function backendPhase(ctx: InitContext): Promise<void> {
 			{ value: "coolify", label: "A VPS with Coolify", hint: "installs Coolify when it is missing; a domain, or a free sslip.io name" },
 			{ value: "linux", label: "A VPS, no Docker", hint: "a plain Linux service with Caddy in front; lightest on a small server" },
 			{ value: "thispc", label: "This PC", hint: "for testing: a free Cloudflare quick tunnel, no account; runs while the PC is on" },
-			{ value: "existing", label: "I already run one", hint: `its https address and its two keys (${BACKEND_README})` },
+			{ value: "existing", label: "I already run one", hint: `its https address and an admin API key (${BACKEND_README})` },
 			{ value: "skip", label: "Skip for now", hint: "everything else works; you lose alerts, the automatic rollback after a bad deploy, and analytics" },
 		],
 		(ctx.state.answers.backend as BackendChoice | undefined) ?? "skip",
@@ -146,16 +152,16 @@ export async function backendPhase(ctx: InitContext): Promise<void> {
 	ctx.state.answers.backendUrl = url;
 	tui.note(`waiting for ${url}/healthz`);
 	await waitHealthy(ctx, url);
-	// The clicked Coolify path left a copy of both keys for pasting; the server has them now.
+	// The clicked Coolify path left a copy of the keys for pasting; the server has them now.
 	const pasted = join(ctx.dir, COOLIFY_ENV_FILE);
 	if (existsSync(pasted)) {
 		rmSync(pasted);
-		tui.note(`removed ${pasted} (the keys stay in .env and on the server)`);
+		tui.note(`removed ${pasted} (the admin API key stays in .env and on the server)`);
 	}
 	await pointGame(ctx, url);
 }
 
-async function linuxBackend(ctx: InitContext, machine: Machine, keys: { key: string; admin: string }): Promise<string> {
+async function linuxBackend(ctx: InitContext, machine: Machine, keys: { key?: string; admin: string }): Promise<string> {
 	const { tui } = ctx;
 	const { hostname } = await chooseHostname(ctx, machine);
 	tui.note(`on ${machine.label}: packages, 2 GB swap, the firewall (SSH, 80 and 443 only), Bun, a typetorch user, the backend in /opt/typetorch-backend as a systemd service, Caddy with a certificate for ${hostname}`);
@@ -205,21 +211,13 @@ async function existingBackend(ctx: InitContext): Promise<void> {
 	});
 	ctx.state.answers.backendUrl = url;
 	const current = new Settings({ gameDir: ctx.dir, env: deps.env });
-	const values: Record<string, string> = {};
-	for (const [name, what] of [
-		[BACKEND_KEY_VAR, "the backend's game key (TYPETORCH_API_KEY on the server)"],
-		[ADMIN_TOKEN_VAR, "the backend's admin token (TYPETORCH_ADMIN_TOKEN on the server)"],
-	] as const) {
-		if (current.get(name)) {
-			tui.note(`${name} is already set in ${current.get(name)!.source}`);
-			continue;
-		}
-		const value = await tui.secret(`Paste ${what}`, { validate: (t) => (t.length < 32 ? "32 characters or more" : undefined) });
+	// Only the admin API key: backend setup creates the game servers' fleet key with it.
+	const found = current.first([ADMIN_TOKEN_VAR]);
+	if (found) tui.note(`${found.name} is already set in ${found.source}`);
+	else {
+		const value = await tui.secret("Paste an admin API key for the backend (its TYPETORCH_ADMIN_TOKEN, or a key with the admin role)", { validate: (t) => (t.length < 32 ? "32 characters or more" : undefined) });
 		registerSecret(value);
-		values[name] = value;
-	}
-	if (Object.keys(values).length) {
-		upsertDotEnv(join(ctx.dir, ".env"), values);
+		upsertDotEnv(join(ctx.dir, ".env"), { [ADMIN_TOKEN_VAR]: value });
 		useSettings(new Settings({ gameDir: ctx.dir, env: deps.env }));
 	}
 	await pointGame(ctx, url);

@@ -1,5 +1,5 @@
 /**
- * `typetorch keys create | list | revoke` (plans/31): validation, each request against a fake backend, the key shown
+ * `typetorch keys create | list | revoke` (plans/31, the CLI 0.19 surface kept as `apikeys`): validation, each request against a fake backend, the key shown
  * exactly once (plain and --json) and never in errors or other commands' output, built-in ids refused locally. Fake
  * keys only.
  */
@@ -8,7 +8,7 @@ import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "../src/args";
-import { parseExpires, parseKeyName, parseRevokeId, parseRole, when } from "../src/commands/apikeys";
+import { parseExpires, parseExpiresDays, parseKeyName, parseRevokeId, parseRoles, when } from "../src/commands/apikeys";
 import { keysCommand, keysFlags } from "../src/commands/keys";
 import { validateConfig, type Project } from "../src/config";
 import { redact, Settings, useSettings } from "../src/env";
@@ -85,9 +85,19 @@ describe("validation", () => {
 		expect(parseKeyName("standard-bot")).toBe("standard-bot");
 		expect(parseKeyName("a.b_c-9")).toBe("a.b_c-9");
 		expect(parseKeyName("x".repeat(48))).toBe("x".repeat(48));
-		for (const bad of [undefined, "", "Upper", "has space", "x".repeat(49), "slash/no"]) expect(() => parseKeyName(bad)).toThrow("--name must be");
-		for (const role of ["game", "lookup", "support", "analyst", "admin"]) expect(parseRole(role)).toBe(role as never);
-		for (const bad of [undefined, "owner", "Admin", ""]) expect(() => parseRole(bad)).toThrow("--role must be one of game, lookup, support, analyst, admin");
+		for (const bad of [undefined, "", "Upper", "has space", "x".repeat(49), "slash/no"]) expect(() => parseKeyName(bad)).toThrow("the key's name must be");
+		// The CLI 0.19 key roles are role names; game is the fleet role.
+		for (const role of ["lookup", "support", "analyst", "admin", "viewer", "fleet", "ops"]) expect(parseRoles([role])).toEqual([role]);
+		expect(parseRoles(["game"], { legacyGame: true })).toEqual(["fleet"]);
+		expect(parseRoles(["viewer,game", "fleet", "ops"], { legacyGame: true })).toEqual(["viewer", "fleet", "ops"]);
+		// Only apikeys create reads game as fleet (users add / apikeys edit pass the name on as it is).
+		expect(parseRoles(["game"])).toEqual(["game"]);
+		for (const bad of ["Admin", "has space", "-x"]) expect(() => parseRoles([bad])).toThrow("isn't a role name");
+		expect(() => parseRoles([","])).toThrow("at least one role");
+		expect(() => parseRoles([Array.from({ length: 17 }, (_, i) => `r${i}`).join(",")])).toThrow("at most 16 roles");
+		expect(parseExpiresDays(undefined)).toBeUndefined();
+		expect(parseExpiresDays("90")).toBe(90);
+		for (const bad of ["0", "3651", "90d", "1.5", "-1"]) expect(() => parseExpiresDays(bad)).toThrow("--expires-days must be");
 		expect(parseExpires(undefined)).toBeUndefined();
 		expect(parseExpires("90d")).toBe(90);
 		expect(parseExpires("365d")).toBe(365);
@@ -99,7 +109,7 @@ describe("validation", () => {
 
 	test("revoke ids: key ids only; built-ins and whole keys refused (the key scrubbed)", () => {
 		expect(parseRevokeId(ID)).toBe(ID);
-		expect(() => parseRevokeId(undefined)).toThrow("typetorch keys revoke <id>");
+		expect(() => parseRevokeId(undefined)).toThrow("typetorch apikeys revoke <id>");
 		expect(() => parseRevokeId("env:admin")).toThrow("built-in key");
 		expect(() => parseRevokeId("env:api-previous")).toThrow("change the variable");
 		expect(() => parseRevokeId("ABC")).toThrow("isn't a key id");
@@ -129,10 +139,10 @@ describe("keys create", () => {
 		const backend = fakeBackend({ "POST /v1/admin/keys": [201, CREATED] });
 		const { out, error } = await run(proj, () => keysCommand(keys(["create", "--name", "standard-bot", "--role", "support", "--expires", "1y"]), { fetch: backend.fetch }));
 		expect(error).toBeUndefined();
-		expect(backend.calls).toEqual([{ method: "POST", path: "/v1/admin/keys", auth: `Bearer ${ADMIN}`, body: { name: "standard-bot", role: "support", expiresDays: 365 } }]);
+		expect(backend.calls).toEqual([{ method: "POST", path: "/v1/admin/keys", auth: `Bearer ${ADMIN}`, body: { name: "standard-bot", roles: ["support"], expiresDays: 365 } }]);
 		expect(count(out, KEY)).toBe(1);
 		expect(out).toContain("not shown again");
-		expect(out).toContain(`${ID} "standard-bot", role support (identity:resolve, players:read), expires 2027-11-11 10:00`);
+		expect(out).toContain(`${ID} "standard-bot", roles support (identity:resolve, players:read), expires 2027-11-11 10:00`);
 		// From now on the key is a known secret: redacted wherever the CLI redacts (errors, child processes).
 		expect(redact(`x ${KEY} y`)).not.toContain(KEY);
 		// Nothing written next to the project (no state file, no log).
@@ -146,7 +156,7 @@ describe("keys create", () => {
 		const backend = fakeBackend({ "POST /v1/admin/keys": [201, { ...CREATED, expiresAt: null }] });
 		const { out, error } = await run(proj, () => keysCommand(keys(["create", "--name", "ci", "--role", "game"]), { fetch: backend.fetch }), true);
 		expect(error).toBeUndefined();
-		expect(backend.calls[0].body).toEqual({ name: "ci", role: "game" });
+		expect(backend.calls[0].body).toEqual({ name: "ci", roles: ["fleet"] });
 		expect(count(out, KEY)).toBe(1);
 		expect(JSON.parse(out)).toMatchObject({ id: ID, key: KEY, role: "support", scopes: ["identity:resolve", "players:read"], expiresAt: null });
 	});
@@ -155,13 +165,18 @@ describe("keys create", () => {
 		const proj = project();
 		const backend = fakeBackend({ "POST /v1/admin/keys": [201, CREATED] });
 		for (const [argv, message] of [
-			[["create", "--role", "support"], "--name must be"],
-			[["create", "--name", "Bot", "--role", "support"], "--name must be"],
-			[["create", "--name", "bot"], "--role must be"],
-			[["create", "--name", "bot", "--role", "root"], "--role must be"],
+			[["create", "--role", "support"], "the key's name must be"],
+			[["create", "--name", "Bot", "--role", "support"], "the key's name must be"],
+			[["create", "bot", "--name", "other", "--role", "support"], "two names given"],
+			[["create", "--name", "bot"], "--role is required"],
+			[["create", "--name", "bot", "--role", "Fleet"], "isn't a role name"],
+			[["create", "--name", "bot", "--role", ","], "at least one role"],
 			[["create", "--name", "bot", "--role", "game", "--expires", "0d"], "--expires must be"],
-			[["create", "--name", "bot", "--role", "game", "--all"], "--all belongs to `typetorch keys list`"],
-			[["create", "extra", "--name", "bot", "--role", "game"], 'unexpected argument "extra"'],
+			[["create", "bot", "--role", "game", "--expires-days", "0"], "--expires-days must be"],
+			[["create", "bot", "--role", "game", "--expires-days", "9", "--expires", "9d"], "not both"],
+			[["create", "--name", "bot", "--role", "game", "--all"], "--all belongs to `typetorch apikeys list`"],
+			[["create", "bot", "extra", "--role", "game"], 'unexpected argument "extra"'],
+			[["list", "extra"], 'unexpected argument "extra"'],
 		] as [string[], string][]) {
 			const { error } = await run(proj, () => keysCommand(keys(argv), { fetch: backend.fetch }));
 			expect(error?.message).toContain(message);
@@ -207,16 +222,17 @@ describe("keys create", () => {
 });
 
 describe("keys list", () => {
-	test("GET /v1/admin/keys; a table with id, name, role, scopes, expiry, last use, state", async () => {
+	test("GET /v1/admin/keys; a table with id, name, roles, expiry, last use, state (an older backend: its key role's role)", async () => {
 		const proj = project();
 		const backend = fakeBackend({ "GET /v1/admin/keys": [200, LISTED] });
 		const { out, error } = await run(proj, () => keysCommand(keys(["list"]), { fetch: backend.fetch }));
 		expect(error).toBeUndefined();
 		expect(backend.calls).toEqual([{ method: "GET", path: "/v1/admin/keys", auth: `Bearer ${ADMIN}`, body: undefined }]);
 		const lines = out.split("\n");
-		expect(lines[0]).toMatch(/^id\s+name\s+role\s+scopes\s+expires\s+last used\s+state$/);
-		expect(lines[1]).toMatch(/^env:admin\s+TYPETORCH_ADMIN_TOKEN\s+admin\s+admin\s+never\s+2025-11-11 10:00\s+built-in$/);
-		expect(lines[2]).toMatch(/^a1b2c3d4e5\s+standard-bot\s+support\s+identity:resolve,players:read\s+2027-11-11 10:00\s+never\s+active$/);
+		expect(lines[0]).toMatch(/^id\s+name\s+roles\s+expires\s+last used\s+state$/);
+		expect(lines[1]).toMatch(/^env:admin\s+TYPETORCH_ADMIN_TOKEN\s+admin\s+never\s+2025-11-11 10:00\s+built-in$/);
+		expect(lines[2]).toMatch(/^a1b2c3d4e5\s+standard-bot\s+support\s+2027-11-11 10:00\s+never\s+active$/);
+		expect(out).toContain("this backend is older");
 	});
 
 	test("--all asks for revoked ones too; --json returns the keys", async () => {
@@ -272,9 +288,9 @@ describe("keys revoke", () => {
 });
 
 describe("the signing-key subcommands are unchanged", () => {
-	test("API-key flags are refused on them; an unknown subcommand names both groups", async () => {
+	test("API-key flags are refused on them; an unknown subcommand names both sets", async () => {
 		const proj = project();
 		expect((await run(proj, () => keysCommand(keys(["rotate", "--name", "x"])))).error?.message).toContain("--name belongs to");
-		expect((await run(proj, () => keysCommand(keys(["nope"])))).error?.message).toContain("API keys: create, list, revoke");
+		expect((await run(proj, () => keysCommand(keys(["nope"])))).error?.message).toContain("API keys: create, list, edit, revoke");
 	});
 });

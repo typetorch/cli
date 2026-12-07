@@ -2,7 +2,7 @@
  * `typetorch backend migrate` (plans/35 A and B): starts and follows the migration job on the backend that
  * typetorch.json `backend.url` names, with TYPETORCH_ADMIN_TOKEN:
  *
- *   --from <old url>          the old server's history into this one (its admin token: TYPETORCH_OLD_ADMIN_TOKEN);
+ *   --from <old url>          the old server's history into this one (its admin API key: TYPETORCH_OLD_ADMIN_TOKEN);
  *                             checked first: the old /healthz and that the token is admin there (/v1/auth/check)
  *   --from-basin              Basin's Iceberg tables into this one (CLOUDFLARE_ACCOUNT_ID, BASIN_BUCKET, BASIN_SQL_TOKEN,
  *                             BASIN_NAMESPACE default typetorch)
@@ -54,7 +54,7 @@ typetorch backend migrate status [--json] [--watch] | pause | resume | cancel | 
   Moves history without touching files (plans/35): a job on the backend that typetorch.json backend.url names (with
   ${ADMIN_TOKEN_VAR}) copies it page by page, checks every day (match / missing / differs / duplicates) and survives
   restarts on either side. Live ingest always comes first; the source is only read.
-  --from <url>     the OLD server's history into this one, newest day first. Its admin token: ${OLD_ADMIN_TOKEN_VAR}
+  --from <url>     the OLD server's history into this one, newest day first. Its admin API key: ${OLD_ADMIN_TOKEN_VAR}
                    (env / .env). Checked first: <url>/healthz and that the token is admin there. Runbook: deploy the
                    new server, \`backend setup --url <new>\` (game servers follow), point the Roblox erasure webhook at
                    it, then this; turn the old one off once every day says match
@@ -129,7 +129,7 @@ export async function migrateCommand(args: ParsedArgs, deps: MigrateDeps = {}) {
 	const url = proj.config.backend?.url?.replace(/\/+$/, "");
 	if (!url) throw new UsageError("typetorch.json has no backend.url: point it at the backend that runs the job first (typetorch backend setup --url <url>)");
 	const admin = backendCredentialsWarned().admin;
-	if (!admin) throw new Error(`the migration needs the backend's admin token: put ${ADMIN_TOKEN_VAR} in ${settings().dotEnv} (or the environment)`);
+	if (!admin) throw new Error(`the migration needs the backend's admin API key: put ${ADMIN_TOKEN_VAR} in ${settings().dotEnv} (or the environment)`);
 	const options = { url, adminToken: admin.value, fetch: deps.fetch, timeoutMs: MIGRATE_TIMEOUT_MS };
 	const host = hostOf(url);
 	const show = (status: MigrationStatus, rate?: number) => {
@@ -180,7 +180,7 @@ async function startBody(kind: "from" | "from-basin" | "to-basin", args: ParsedA
 			);
 		}
 		const token = secret(OLD_ADMIN_TOKEN_VAR);
-		if (!token) throw new Error(`--from needs the old server's admin token in ${OLD_ADMIN_TOKEN_VAR} (${settings().dotEnv} or the environment; never on the command line). With the old keys reused, it is the same value as ${ADMIN_TOKEN_VAR}`);
+		if (!token) throw new Error(`--from needs the old server's admin API key in ${OLD_ADMIN_TOKEN_VAR} (${settings().dotEnv} or the environment; never on the command line). With the old keys reused, it is the same value as ${ADMIN_TOKEN_VAR}`);
 		const report = await checkOldBackend({ url: from, admin: token, name: OLD_ADMIN_TOKEN_VAR, fetch: deps.fetch });
 		if (!report.ok) {
 			const detail = formatReport(report, false).filter((line) => !line.includes(" skip ")).join("\n");

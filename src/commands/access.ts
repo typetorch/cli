@@ -23,8 +23,8 @@ typetorch access status
   and "devBadgeId". Servers (kernel 0.3.8+) read them from the signed settings record's \`access\` field, which only the
   CLI can write: it is signed with both prod keys, so game code (which can write DataStores) can't make itself a dev.
   push     write the lists into the settings record (signed, seq + 1) and ping servers: they apply it within seconds.
-           Then the owners go to the backend (PUT /v1/access with TYPETORCH_ADMIN_TOKEN): only they may Sign in with
-           Roblox there. Run it again to re-send them when the backend lost its copy (doctor compares both).
+           Who may use the backend is its users and roles (typetorch users): \`backend setup\` adds the owners there
+           once; access push doesn't change them.
            .typetorch/access.json remembers a hash of what was pushed, so deploy and doctor warn when typetorch.json
            changed since.
   status   the record's lists (read back) vs typetorch.json
@@ -121,6 +121,6 @@ export async function accessCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClou
 	}
 	const signer = deps.signer ?? settingsSigner(proj, args);
 	const result = await pushAccess({ proj, oc: deps.oc ?? openCloud("deploy")!, signer, dryRun: false, noPing: flagBool(args, "no-ping"), fetch: deps.fetch });
-	if (isJson()) return emitJson({ field: "access", value: result.status.value, sha256: result.status.sha256, settingsSeq: result.write?.seq ?? null, outcome: result.write?.outcome ?? null, owners: result.write?.owners ?? null });
+	if (isJson()) return emitJson({ field: "access", value: result.status.value, sha256: result.status.sha256, settingsSeq: result.write?.seq ?? null, outcome: result.write?.outcome ?? null });
 	reportChange(result.write!, `access push (${describeAccess(result.status.value)})`);
 }

@@ -7,6 +7,7 @@ export const HELP_GROUPS: [title: string, commands: string[]][] = [
 	["Approvals", ["approve", "proposals", "reject"]],
 	["Live servers", ["servers", "report", "alerts", "deployments", "branch", "pin", "experiment", "analytics", "notify"]],
 	["Setup", ["init", "doctor", "keys", "settings", "access", "backend", "kernel", "backup", "assets"]],
+	["Backend access", ["apikeys", "roles", "users"]],
 	["Studio", ["serve", "studio", "mcp"]],
 	["Tools", ["dev", "migrate", "update"]],
 ];
@@ -38,7 +39,8 @@ export function renderHelp(version: string, summaries: Record<string, string>): 
 		"",
 		bold("Keys (the game repo's .env; the environment wins; never passed to child processes)"),
 		"  Roblox Open Cloud: OPENCLOUD_API_KEY, or per job OPENCLOUD_ASSETS_KEY, OPENCLOUD_DEPLOY_KEY, OPENCLOUD_PLACE_KEY",
-		"  TypeTorch backend: TYPETORCH_API_KEY (its game key), TYPETORCH_ADMIN_TOKEN (its admin token)",
+		"  TypeTorch backend: TYPETORCH_ADMIN_TOKEN (the CLI's admin API key), TYPETORCH_API_KEY (the fleet API key game",
+		"    servers send data with; backend setup creates it and saves it there)",
 		"  --env-file <path> or TYPETORCH_ENV_FILE: read that file instead of .env",
 		"",
 		"Details: typetorch help <command>, or typetorch <command> --help",

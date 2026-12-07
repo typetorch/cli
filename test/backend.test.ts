@@ -1,15 +1,18 @@
 /**
- * CLI 0.9 (plans/21 B): `typetorch backend setup` against a fake backend (checks, the record's backend section and the
- * old fleet / analytics sections derived from it, typetorch.json backend.url, the ping, the owner list), the owner-list
- * PUT after every settings write (and its failures, which only warn), the backend's two secrets and their old names,
- * and the cleanup (removed commands are gone from the help or say where they moved). Fake keys only.
+ * CLI 0.9 (plans/21 B) and keys only (2026-12-06): `typetorch backend setup` against a fake backend (checks, the
+ * record's backend section and the old fleet / analytics sections derived from it, typetorch.json backend.url, the
+ * ping), the fleet API key it creates / keeps / rotates, typetorch.json's owners added as backend users once (an older
+ * backend: the old PUT /v1/access), no owner sync after other settings writes, the backend's two API keys and the
+ * removed env names, and the cleanup (removed commands are gone from the help or say where they moved). Fake keys only.
  */
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "../src/args";
-import { backendCredentials, ownersOf, putAccessList } from "../src/backend";
+import { backendCredentials, backendCredentialsWarned, ownersOf, putAccessList } from "../src/backend";
+import { configRows } from "../src/commands/doctor";
+import { fleetFor } from "../src/commands/fleet";
 import { accessCommand, accessFlags } from "../src/commands/access";
 import { analyticsDials, backendCommand, backendFlags } from "../src/commands/backend";
 import { settingsCommand, settingsFlags } from "../src/commands/settings";
@@ -87,6 +90,18 @@ describe("backend setup", () => {
 		expect(server.calls.filter((c) => c.method !== "GET").map((c) => `${c.method} ${c.path}`)).toEqual(["PUT /v1/access"]);
 	});
 
+	test("a removed env name (TYPETORCH_FLEET_KEY) fails, naming the new variable; nothing is written", async () => {
+		const proj = project({}, { TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN, OPENCLOUD_API_KEY: "fake-open-cloud-key-0000" });
+		const cloud = fakeDataStoreCloud();
+		const server = fakeServer();
+		const done = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer: newSigner(), fetch: server.fetch }));
+		expect(done.error?.message).toContain("TYPETORCH_FLEET_KEY is no longer read");
+		expect(done.error?.message).toContain("rename it to TYPETORCH_API_KEY");
+		expect(done.error?.message).not.toContain(INGEST);
+		expect(cloud.values.settings).toBeUndefined();
+		expect(server.calls).toEqual([]);
+	});
+
 	test("a dead address writes nothing; --force writes it with warnings; the admin token as the key is refused even with --force (M2)", async () => {
 		const proj = project();
 		const cloud = fakeDataStoreCloud();
@@ -125,10 +140,19 @@ describe("backend setup", () => {
 		expect(dry.out).toContain("dry run: would write settings #1");
 		expect(cloud.values.settings).toBeUndefined();
 		expect(JSON.parse(readFileSync(proj.configPath, "utf8")).backend).toBeUndefined();
+		// No fleet key: a dry run says it would create one, and creates nothing.
 		const nokey = project({}, { TYPETORCH_ADMIN_TOKEN: ADMIN, OPENCLOUD_API_KEY: "fake-open-cloud-key-0000" });
-		const missing = await run(nokey, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer: newSigner(), fetch: fakeServer().fetch }));
-		expect(missing.error?.message).toContain("TYPETORCH_API_KEY isn't usable");
-		expect(missing.error?.message).toContain(join(nokey.root, ".env"));
+		const server = fakeServer();
+		const wouldCreate = await run(nokey, () => backendCommand(parseArgs(["setup", "--url", HOST, "--dry-run"], backendFlags), { oc: cloud.oc, signer: newSigner(), fetch: server.fetch }));
+		expect(wouldCreate.error).toBeUndefined();
+		expect(wouldCreate.out).toContain("fleet key: a new API key fleet.u42.");
+		expect(wouldCreate.out).toContain("not created in a dry run");
+		expect(server.calls.filter((c) => c.method !== "GET")).toEqual([]);
+		// Neither key: a clear error naming the admin API key and the .env path.
+		const neither = project({}, { OPENCLOUD_API_KEY: "fake-open-cloud-key-0000" });
+		const missing = await run(neither, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer: newSigner(), fetch: fakeServer().fetch }));
+		expect(missing.error?.message).toContain("TYPETORCH_ADMIN_TOKEN isn't set");
+		expect(missing.error?.message).toContain(join(neither.root, ".env"));
 		const bad = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST, "--record-share", "2"], backendFlags), { oc: cloud.oc, signer: newSigner(), fetch: fakeServer().fetch }));
 		expect(bad.error?.message).toContain("--record-share must be a number from 0 to 1");
 		const http = await run(proj, () => backendCommand(parseArgs(["setup", "--url", "http://backend.example.com"], backendFlags), { oc: cloud.oc, signer: newSigner() }));
@@ -146,59 +170,182 @@ describe("backend setup", () => {
 	});
 });
 
-describe("the owner list (PUT /v1/access after every settings write)", () => {
+describe("backend setup: the fleet API key and the owners (keys only)", () => {
 	setOutputMode({ json: false, verbose: false });
+	const ADMIN_ONLY = { TYPETORCH_ADMIN_TOKEN: ADMIN, OPENCLOUD_API_KEY: "fake-open-cloud-key-0000" };
+	const envFile = (proj: Project) => readFileSync(join(proj.root, ".env"), "utf8");
 
-	test("access push and later writes send the signed owners with the record's seq; same seq + list again is a no-op", async () => {
-		const proj = project({ backend: { url: HOST }, members: { "15": "owner", "16": "dev", "7": "owner" } });
+	test("no TYPETORCH_API_KEY: creates a fleet key named for the game, signs it into the record, saves it in .env; owners added once as admin users", async () => {
+		const proj = project({ members: { "15": "owner", "16": "dev", "7": "owner" } }, ADMIN_ONLY);
+		writeFileSync(join(proj.root, ".env"), "OTHER=1\n");
 		const cloud = fakeDataStoreCloud();
+		const server = fakeServer({ users: [{ userId: 7, roles: ["viewer"] }] });
+		const signer = newSigner();
+		const done = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		expect(done.error).toBeUndefined();
+		expect(server.keys).toHaveLength(1);
+		const made = server.keys[0];
+		expect(made.name).toMatch(/^fleet\.u42\.\d{14}$/);
+		expect(made.roles).toEqual(["fleet"]);
+		expect(bodyOf(cloud).backend.key).toBe(made.key);
+		expect(envFile(proj)).toContain(`TYPETORCH_API_KEY=${made.key}`);
+		expect(envFile(proj)).toContain("OTHER=1");
+		// 15 is new (admin); 7 already was a user and keeps the roles it has (never edited).
+		expect(server.users).toEqual([{ userId: 7, roles: ["viewer"] }, { userId: 15, roles: ["admin"] }]);
+		expect(server.puts).toEqual([]);
+		expect(done.out).toContain(`fleet key: created ${made.name} (${made.id}, role fleet)`);
+		expect(done.out).toContain("added 1 owner(s) from typetorch.json as admin users (15); 1 already user(s), left as they are");
+		expect(done.out).not.toContain(made.key);
+		expect(done.out).not.toContain(ADMIN);
+
+		// Again (the key is now in .env): nothing new is made or added.
+		useSettings(new Settings({ startDir: proj.root, env: ADMIN_ONLY }));
+		const again = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		expect(again.error).toBeUndefined();
+		expect(again.out).toContain("already set");
+		expect(server.keys).toHaveLength(1);
+		expect(server.users).toHaveLength(2);
+		expect(server.calls.filter((c) => c.method === "POST").map((c) => c.path)).toEqual(["/v1/admin/keys", "/v1/admin/users"]);
+	});
+
+	test("the record's key is kept while it still works there; a revoked one is replaced", async () => {
+		const proj = project({}, ADMIN_ONLY);
+		const cloud = fakeDataStoreCloud();
+		const server = fakeServer({ users: [] });
+		const signer = newSigner();
+		await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		const first = server.keys[0];
+		// .env lost the key (another PC): the record's still works, so it is kept and no key is made.
+		writeFileSync(join(proj.root, ".env"), "");
+		useSettings(new Settings({ startDir: proj.root, env: ADMIN_ONLY }));
+		const kept = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		expect(kept.error).toBeUndefined();
+		expect(kept.out).toContain("fleet key: the record's (still works; kept)");
+		expect(server.keys).toHaveLength(1);
+		// The record's key was saved into the empty .env.
+		expect(envFile(proj)).toContain(`TYPETORCH_API_KEY=${first.key}`);
+		expect(kept.out).toContain("saved as TYPETORCH_API_KEY in");
+		// Revoked on the backend (the same value in .env): a new one replaces it in the record and .env.
+		useSettings(new Settings({ startDir: proj.root, env: ADMIN_ONLY }));
+		server.ingest.splice(server.ingest.indexOf(first.key), 1);
+		const replaced = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		expect(replaced.error).toBeUndefined();
+		expect(server.keys).toHaveLength(2);
+		expect(bodyOf(cloud).backend.key).toBe(server.keys[1].key);
+		expect(envFile(proj)).toContain(`TYPETORCH_API_KEY=${server.keys[1].key}`);
+		// A stale TYPETORCH_API_KEY (another PC, before a rotation) never replaces the record's working key.
+		const stale = project({}, { ...ADMIN_ONLY, TYPETORCH_API_KEY: INGEST });
+		const cloud2 = fakeDataStoreCloud();
+		await run(stale, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { wait: async () => {}, oc: cloud2.oc, signer, fetch: server.fetch }));
+		const rotatedKey = bodyOf(cloud2).backend.key;
+		expect(rotatedKey).not.toBe(INGEST);
+		const again = await run(stale, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud2.oc, signer, fetch: server.fetch }));
+		expect(again.error).toBeUndefined();
+		expect(bodyOf(cloud2).backend.key).toBe(rotatedKey);
+		expect(again.out).toContain("differs from the settings record's fleet API key, which still works: the record's is kept");
+	});
+
+	test("--new-key rotates: a new key in the record and .env, then the old one is revoked", async () => {
+		const proj = project({}, ADMIN_ONLY);
+		const cloud = fakeDataStoreCloud();
+		const server = fakeServer({ users: [] });
+		const signer = newSigner();
+		await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		useSettings(new Settings({ startDir: proj.root, env: ADMIN_ONLY }));
+		const waits: [number, boolean][] = []; // how long it waited, and whether the old key still worked then
+		const wait = async (ms: number) => void waits.push([ms, !server.keys[0].revoked]);
+		const rotated = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { wait, oc: cloud.oc, signer, fetch: server.fetch }));
+		expect(rotated.error).toBeUndefined();
+		expect(waits).toEqual([[75_000, true]]);
+		const [old, fresh] = server.keys;
+		expect(bodyOf(cloud).backend.key).toBe(fresh.key);
+		expect(envFile(proj)).toContain(`TYPETORCH_API_KEY=${fresh.key}`);
+		expect(envFile(proj)).not.toContain(old.key);
+		expect(old.revoked).toBe(true);
+		expect(fresh.revoked).toBe(false);
+		expect(rotated.out).toContain(`the old fleet key ${old.id} is revoked`);
+		// An old key from the server's environment (not ttk_): not revoked here, the line says what to do.
+		const envKey = project({}, KEYS);
+		const cloud2 = fakeDataStoreCloud();
+		const server2 = fakeServer({ users: [] });
+		const fromEnv = await run(envKey, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { wait: async () => {}, oc: cloud2.oc, signer: newSigner(), fetch: server2.fetch }));
+		expect(fromEnv.error).toBeUndefined();
+		expect(bodyOf(cloud2).backend.key).toBe(server2.keys[0].key);
+		expect(fromEnv.out).toContain("the old fleet key came from the server's environment");
+	});
+
+	test("the record takes the key from a Roblox secret: a new key is refused before one is made", async () => {
+		const proj = project({}, ADMIN_ONLY);
+		const cloud = fakeDataStoreCloud();
+		const server = fakeServer({ users: [] });
+		const signer = newSigner();
+		await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		await run(proj, () => settingsCommand(parseArgs(["secrets", "set", "backend.key", "tt_key"], settingsFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		expect(bodyOf(cloud).secrets["backend.key"]).toBe("tt_key");
+		const rotated = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { wait: async () => {}, oc: cloud.oc, signer, fetch: server.fetch }));
+		expect(rotated.error?.message).toContain("from the Roblox secret tt_key");
+		expect(server.keys).toHaveLength(1);
+		expect(server.keys[0].revoked).toBe(false);
+	});
+
+	test("--new-key on a new address leaves the old backend's key alone", async () => {
+		const proj = project({}, ADMIN_ONLY);
+		const cloud = fakeDataStoreCloud();
+		const server = fakeServer({ users: [] });
+		const signer = newSigner();
+		await run(proj, () => backendCommand(parseArgs(["setup", "--url", "https://old.example.com"], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		useSettings(new Settings({ startDir: proj.root, env: ADMIN_ONLY }));
+		const moved = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { wait: async () => {}, oc: cloud.oc, signer, fetch: server.fetch }));
+		expect(moved.error).toBeUndefined();
+		expect(server.keys.map((k: { revoked: boolean }) => k.revoked)).toEqual([false, false]);
+	});
+
+	test("a failed check after the key was made revokes it again; nothing is written", async () => {
+		const proj = project({}, ADMIN_ONLY);
+		const cloud = fakeDataStoreCloud();
+		// The analytics part is off: the new key's check fails (DuckDB sink).
+		const server = fakeServer({ users: [], parts: { analytics: false, fleet: true } });
+		const done = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer: newSigner(), fetch: server.fetch }));
+		expect(done.error?.message).toContain("refusing to write settings.backend");
+		expect(server.keys).toHaveLength(1);
+		expect(server.keys[0].revoked).toBe(true);
+		expect(done.out).toContain(`revoked the new fleet key ${server.keys[0].id} again`);
+		expect(cloud.values.settings).toBeUndefined();
+	});
+
+	test("an older backend: no users API, so the record's owners go the old way (one line); no keys API, so TYPETORCH_API_KEY is needed as before", async () => {
+		const proj = project({ members: { "15": "owner" } });
+		const cloud = fakeDataStoreCloud();
+		const older = fakeServer();
+		const done = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer: newSigner(), fetch: older.fetch }));
+		expect(done.error).toBeUndefined();
+		expect(older.puts).toEqual([{ seq: 1, owners: [] }]);
+		expect(done.out).toContain("the backend predates users and roles: the record's owners were sent the old way (PUT /v1/access)");
+		// A released backend with API keys (plans/31) but no users: the key is made with the older role name.
+		const released = project({}, ADMIN_ONLY);
 		const server = fakeServer();
+		const made = await run(released, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: fakeDataStoreCloud().oc, signer: newSigner(), fetch: server.fetch }));
+		expect(made.error).toBeUndefined();
+		expect(server.keys).toHaveLength(1);
+		// No keys API at all: a clear error, nothing written.
+		const ancient = project({}, ADMIN_ONLY);
+		const cloud3 = fakeDataStoreCloud();
+		const none = await run(ancient, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud3.oc, signer: newSigner(), fetch: fakeServer({ keysApi: false }).fetch }));
+		expect(none.error?.message).toContain("this backend can't make API keys (it predates them, or its admin allow list leaves this PC out): put the server's TYPETORCH_API_KEY in");
+		expect(cloud3.values.settings).toBeUndefined();
+	});
+
+	test("other settings writes (settings set, access push) send nothing to the backend: no owner sync", async () => {
+		const proj = project({ backend: { url: HOST }, members: { "15": "owner", "7": "owner" } });
+		const cloud = fakeDataStoreCloud();
+		const server = fakeServer({ users: [] });
 		const signer = newSigner();
 		const pushed = await run(proj, () => accessCommand(parseArgs(["push"], accessFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
 		expect(pushed.error).toBeUndefined();
-		expect(server.puts).toEqual([{ seq: 1, owners: [7, 15] }]);
-		expect(pushed.out).toContain("backend owner list: 2 owners at settings #1");
 		await run(proj, () => settingsCommand(parseArgs(["set", "game.coins", "5"], settingsFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
-		expect(server.puts.at(-1)).toEqual({ seq: 2, owners: [7, 15] });
-		// Nothing changed: the record isn't written, the backend gets the same seq and list (idempotent there).
-		const again = await run(proj, () => accessCommand(parseArgs(["push"], accessFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
-		expect(again.out).toContain("already set");
-		expect(again.out).toContain("backend owner list: already at settings #2");
-		expect(server.access).toMatchObject({ seq: 2, owners: [7, 15] });
-		expect(JSON.stringify(server.puts)).not.toContain(ADMIN);
-	});
-
-	test("a backend that is down, refuses, or holds a newer seq only warns: the settings write stands", async () => {
-		const proj = project({ backend: { url: HOST } });
-		const cloud = fakeDataStoreCloud();
-		const signer = newSigner();
-		const down = fakeServer({ throws: () => Object.assign(new Error("fetch failed"), { cause: { code: "ECONNREFUSED" } }) });
-		const written = await run(proj, () => settingsCommand(parseArgs(["set", "game.a", "1"], settingsFlags), { oc: cloud.oc, signer, fetch: down.fetch }));
-		expect(written.error).toBeUndefined();
-		expect(written.out).toContain("written as settings #1");
-		expect(written.out).toContain("the backend's owner list wasn't updated");
-		const ahead = fakeServer({ access: { seq: 9, owners: [15] } });
-		const conflict = await run(proj, () => settingsCommand(parseArgs(["set", "game.a", "2"], settingsFlags), { oc: cloud.oc, signer, fetch: ahead.fetch }));
-		expect(conflict.error).toBeUndefined();
-		expect(conflict.out).toContain("the backend refused the owner list for settings #2");
-		expect(conflict.out).toContain("it holds #9");
-		const failing = fakeServer({ accessStatus: 500 });
-		const broken = await run(proj, () => settingsCommand(parseArgs(["set", "game.a", "3"], settingsFlags), { oc: cloud.oc, signer, fetch: failing.fetch }));
-		expect(broken.out).toContain("PUT /v1/access answered 500");
-		expect(bodyOf(cloud).game).toEqual({ a: 3 });
-	});
-
-	test("no backend: nothing sent, nothing said; no admin token: one note", async () => {
-		const none = project();
-		const cloud = fakeDataStoreCloud();
-		const server = fakeServer();
-		const quiet = await run(none, () => settingsCommand(parseArgs(["set", "game.a", "1"], settingsFlags), { oc: cloud.oc, signer: newSigner(), fetch: server.fetch }));
-		expect(quiet.out).not.toContain("owner list");
+		expect(bodyOf(cloud).game).toEqual({ coins: 5 });
 		expect(server.calls).toEqual([]);
-		const noAdmin = project({ backend: { url: HOST } }, { TYPETORCH_API_KEY: INGEST, OPENCLOUD_API_KEY: "fake-open-cloud-key-0000" });
-		const note = await run(noAdmin, () => settingsCommand(parseArgs(["set", "game.a", "1"], settingsFlags), { oc: fakeDataStoreCloud().oc, signer: newSigner(), fetch: server.fetch }));
-		expect(note.out).toContain("backend owner list not sent: no TYPETORCH_ADMIN_TOKEN");
-		expect(server.calls).toEqual([]);
+		expect(pushed.out).not.toContain("backend users");
 	});
 
 	test("putAccessList / ownersOf: the body, the outcomes, and the cap", async () => {
@@ -213,34 +360,53 @@ describe("the owner list (PUT /v1/access after every settings write)", () => {
 	});
 });
 
-describe("the backend's secrets", () => {
+describe("the backend's API keys and the removed env names", () => {
 	const settingsWith = (env: Record<string, string>) => new Settings({ startDir: mkdtempSync(join(tmpdir(), "tt-creds-")), env });
 
-	test("the new names; the old ones are read with a warning naming the new one (never a value)", () => {
+	test("the two names; a removed name without its new one is a failure naming the new variable (never a value)", () => {
 		const fresh = backendCredentials(settingsWith(KEYS));
-		expect(fresh).toMatchObject({ key: { name: "TYPETORCH_API_KEY", value: INGEST }, admin: { name: "TYPETORCH_ADMIN_TOKEN", value: ADMIN }, notes: [] });
+		expect(fresh).toMatchObject({ key: { name: "TYPETORCH_API_KEY", value: INGEST }, admin: { name: "TYPETORCH_ADMIN_TOKEN", value: ADMIN }, notes: [], removed: [] });
 		const old = backendCredentials(settingsWith({ TYPETORCH_FLEET_INGEST_TOKEN: INGEST, TYPETORCH_FLEET_TOKEN: ADMIN, OPENCLOUD_API_KEY: "fake-open-cloud-key-0000" }));
-		expect(old.key).toMatchObject({ name: "TYPETORCH_FLEET_INGEST_TOKEN", legacy: true });
-		expect(old.admin).toMatchObject({ name: "TYPETORCH_FLEET_TOKEN", legacy: true });
-		expect(old.notes.join("\n")).toContain("TYPETORCH_FLEET_TOKEN is now TYPETORCH_ADMIN_TOKEN");
-		expect(old.notes.join("\n")).toContain("TYPETORCH_FLEET_INGEST_TOKEN is now TYPETORCH_API_KEY");
-		expect(old.notes.join("\n")).not.toContain(INGEST);
-		expect(old.notes.join("\n")).not.toContain(ADMIN);
+		expect(old.key).toBeUndefined();
+		expect(old.admin).toBeUndefined();
+		expect(old.removed?.join("\n")).toContain("TYPETORCH_FLEET_TOKEN is no longer read (removed in CLI 0.20): rename it to TYPETORCH_ADMIN_TOKEN");
+		expect(old.removed?.join("\n")).toContain("TYPETORCH_FLEET_INGEST_TOKEN is no longer read (removed in CLI 0.20): rename it to TYPETORCH_API_KEY");
+		expect(JSON.stringify(old.removed)).not.toContain(INGEST);
+		expect(() => backendCredentialsWarned(settingsWith({ TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN }))).toThrow("rename it to TYPETORCH_API_KEY");
+		// Commands that look the backend up mid-run (deploy --wait, approve) get it as "not configured", never a throw.
+		const proj = project({ backend: { url: HOST } }, { TYPETORCH_FLEET_TOKEN: ADMIN, OPENCLOUD_API_KEY: "fake-open-cloud-key-0000" });
+		expect(fleetFor(proj)).toEqual({ missing: expect.stringContaining("rename it to TYPETORCH_ADMIN_TOKEN") });
+		// Next to the new name, an old one is only left over (doctor lists it), not a failure.
+		expect(backendCredentials(settingsWith({ ...KEYS, TYPETORCH_FLEET_KEY: INGEST })).removed).toEqual([]);
 	});
 
-	test("a TYPETORCH_API_KEY that is still the CLI 0.8 Roblox key is never used as the backend key", () => {
-		// The CLI 0.8 layout: TYPETORCH_API_KEY = Open Cloud, TYPETORCH_FLEET_INGEST_TOKEN = the backend's key.
-		const layout = backendCredentials(settingsWith({ TYPETORCH_API_KEY: "roblox-open-cloud-key-0000", TYPETORCH_FLEET_INGEST_TOKEN: INGEST, TYPETORCH_FLEET_TOKEN: ADMIN }));
-		expect(layout.key).toMatchObject({ name: "TYPETORCH_FLEET_INGEST_TOKEN", value: INGEST });
-		expect(layout.refused).toContain("Rename TYPETORCH_API_KEY to OPENCLOUD_API_KEY");
-		// The same value as an Open Cloud variable.
+	test("ROBLOX_API_KEY is no longer the Open Cloud key: a job needing one fails, naming OPENCLOUD_API_KEY", () => {
+		const config = settingsWith({ ROBLOX_API_KEY: "roblox-open-cloud-key-0000" });
+		expect(config.apiKey("deploy")).toBeUndefined();
+		expect(() => config.requireApiKey("deploy")).toThrow("ROBLOX_API_KEY is set, but it is no longer read: rename it to OPENCLOUD_API_KEY");
+		expect(config.secrets()).toContain("roblox-open-cloud-key-0000");
+	});
+
+	test("a TYPETORCH_API_KEY that is a Roblox key is never used as the fleet key", () => {
 		const same = backendCredentials(settingsWith({ TYPETORCH_API_KEY: "roblox-open-cloud-key-0000", OPENCLOUD_DEPLOY_KEY: "roblox-open-cloud-key-0000", TYPETORCH_ADMIN_TOKEN: ADMIN }));
 		expect(same.key).toBeUndefined();
 		expect(same.refused).toContain("same value as OPENCLOUD_DEPLOY_KEY");
-		// Alone, with no Open Cloud key and no admin token: most likely the old meaning.
-		const alone = backendCredentials(settingsWith({ TYPETORCH_API_KEY: "roblox-open-cloud-key-0000" }));
-		expect(alone.key).toBeUndefined();
-		expect(alone.refused).toContain("rename it to OPENCLOUD_API_KEY");
+	});
+
+	test("doctor's Config section says which key is which, in plain words; removed names fail (and never a value)", () => {
+		const rowsFor = (env: Record<string, string>) => {
+			const config = settingsWith(env);
+			return configRows({ config, creds: backendCredentials(config) });
+		};
+		const rows = rowsFor({ TYPETORCH_API_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN });
+		expect(rows.find((r) => r.name === "TYPETORCH_API_KEY")?.note).toContain("fleet API key: game servers send data with it (role fleet)");
+		expect(rows.find((r) => r.name === "TYPETORCH_ADMIN_TOKEN")?.note).toContain("admin API key: your CLI (role admin)");
+		expect(rows.find((r) => r.name === "TYPETORCH_ADMIN_TOKEN")?.note).toContain("an API key with the viewer role");
+		const old = rowsFor({ TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN });
+		expect(old.find((r) => r.name === "TYPETORCH_FLEET_KEY")).toMatchObject({ status: "fail", note: "no longer read: rename it to TYPETORCH_API_KEY" });
+		const both = rowsFor({ TYPETORCH_API_KEY: INGEST, TYPETORCH_FLEET_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN });
+		expect(both.find((r) => r.name === "TYPETORCH_FLEET_KEY")).toMatchObject({ status: "warn", note: "no longer read: delete it" });
+		expect(JSON.stringify([rows, old, both])).not.toContain(INGEST);
 	});
 });
 

@@ -17,7 +17,7 @@
  *                           settings record are re-signed with the new key. `keys rotate --finish` then checks the
  *                           live records and revokes the old key (resumable). `--revoke-now`: the old one-step order
  *                           for a LEAKED key. No restart.
- *   keys create|list|revoke named API keys with roles on the backend (plans/31): commands/apikeys.ts
+ *   keys create|list|edit|revoke  named API keys with roles on the backend (= typetorch apikeys): commands/apikeys.ts
  *   keys resign             republishes each prod-channel branch's LIVE head as a fresh signed deploy message:
  *                           same artifact and asset, a NEW seq, r = "resign" (kernels update the head, no swap). Under
  *                           the strict rule a head signed by a revoked main key is no longer valid, so this keeps new
@@ -44,7 +44,7 @@ import { asSignedHead, signedByKey, signedByProject, type SignedHead } from "../
 export { asSignedHead, signedByKey, signedByProject, type SignedHead } from "../headtrust.ts";
 import { sleep } from "../runtime.ts";
 import { changeSettings } from "./settings.ts";
-import { apiKeysCommand, type ApiKeysDeps } from "./apikeys.ts";
+import { API_KEY_SUBCOMMANDS, apiKeysCommand, apiKeysFlags, type ApiKeySubcommand, type ApiKeysDeps } from "./apikeys.ts";
 
 export const keysFlags = {
 	fallback: "boolean",
@@ -59,11 +59,8 @@ export const keysFlags = {
 	propose: "boolean",
 	"proposed-by": "string",
 	...KEY_FILE_FLAGS,
-	// API keys on the backend (keys create / list / revoke, commands/apikeys.ts)
-	name: "string",
-	role: "string",
-	expires: "string",
-	all: "boolean",
+	// API keys on the backend (keys create / list / edit / revoke = typetorch apikeys, commands/apikeys.ts)
+	...apiKeysFlags,
 } as const;
 
 /** Open Cloud clients and the terminal, injectable for tests. */
@@ -707,9 +704,10 @@ export async function resignCommand(ctx: KeysContext) {
 
 export async function keysCommand(args: ParsedArgs, deps: KeysDeps & ApiKeysDeps = {}) {
 	const sub = args.positionals[0];
-	if (sub === "create" || sub === "list" || sub === "revoke") return apiKeysCommand(sub, args, { fetch: deps.fetch });
-	if (sub !== "init" && sub !== "rotate" && sub !== "resign") throw new UsageError(`unknown keys subcommand "${sub ?? ""}" (init, init --fallback, rotate, resign; API keys: create, list, revoke)`);
-	for (const flag of ["name", "role", "expires", "all"]) if (args.flags[flag] !== undefined) throw new UsageError(`--${flag} belongs to \`typetorch keys create\` / \`keys list\``);
+	if ((API_KEY_SUBCOMMANDS as readonly string[]).includes(sub ?? "")) return apiKeysCommand(sub as ApiKeySubcommand, args, { fetch: deps.fetch });
+	if (sub === "regenerate") throw new UsageError("an API key is regenerated with `typetorch apikeys regenerate <id|name>`; the prod signing key is replaced with `typetorch keys rotate`");
+	if (sub !== "init" && sub !== "rotate" && sub !== "resign") throw new UsageError(`unknown keys subcommand "${sub ?? ""}" (init, init --fallback, rotate, resign; API keys: create, list, edit, revoke)`);
+	for (const flag of Object.keys(apiKeysFlags)) if (args.flags[flag] !== undefined) throw new UsageError(`--${flag} belongs to \`typetorch apikeys\``);
 	const proj = project(args);
 	const ctx: KeysContext = {
 		proj,

@@ -41,7 +41,9 @@ import { kernelCommand, kernelFlags } from "./commands/kernel.ts";
 import { backupCommand, backupFlags } from "./commands/backup.ts";
 import { MIGRATE_USAGE, migrateCommand, migrateFlags } from "./commands/migrate.ts";
 import { keysCommand, keysFlags } from "./commands/keys.ts";
-import { API_KEYS_USAGE } from "./commands/apikeys.ts";
+import { API_KEYS_USAGE, apiKeysEntry, apiKeysFlags } from "./commands/apikeys.ts";
+import { ROLES_USAGE, rolesCommand, rolesFlags } from "./commands/roles.ts";
+import { USERS_USAGE, usersCommand, usersFlags } from "./commands/users.ts";
 import { pinCommand, pinFlags } from "./commands/pin.ts";
 import { promoteCommand, promoteFlags } from "./commands/promote.ts";
 import { REMOTE_CLAUDE_USAGE, remoteClaudeCommand } from "./commands/remote-claude.ts";
@@ -239,6 +241,24 @@ ${SECRETS_USAGE}`,
 		summary: "live analytics experiment overrides: weights, settle on a variant, stop (signed settings, no deploy)",
 		usage: EXPERIMENT_USAGE,
 	},
+	apikeys: {
+		flags: apiKeysFlags,
+		run: (args) => apiKeysEntry(args),
+		summary: "the backend's API keys and their roles (create, list, edit, regenerate, revoke)",
+		usage: API_KEYS_USAGE,
+	},
+	roles: {
+		flags: rolesFlags,
+		run: (args) => rolesCommand(args),
+		summary: "the backend's roles: sets of permissions (list, create, edit, delete)",
+		usage: ROLES_USAGE,
+	},
+	users: {
+		flags: usersFlags,
+		run: (args) => usersCommand(args),
+		summary: "Roblox users who may sign in to the backend, and their roles (list, add, edit, remove)",
+		usage: USERS_USAGE,
+	},
 	access: {
 		flags: accessFlags,
 		run: (args) => accessCommand(args),
@@ -401,7 +421,7 @@ typetorch pin --unpin --branch <b> (--servers <jobId,...> | --all) [<artifact>] 
 	keys: {
 		flags: keysFlags,
 		run: (args) => keysCommand(args),
-		summary: "prod signing keys (init, rotate, resign) and the backend's API keys with roles (create, list, revoke)",
+		summary: "prod signing keys (init, rotate, resign); create, list, edit, revoke = typetorch apikeys",
 		usage: `typetorch keys init [--key-file <path>]
 typetorch keys init --fallback [--force] [--yes] [--fallback-key-file <path>]
 typetorch keys rotate [--yes] [--propagation-wait <seconds>] [--key-file <path>] [--fallback-key-file <path>]

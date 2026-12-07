@@ -41,7 +41,7 @@ describe("fleet endpoint: the URL", () => {
 		const report = await checkFleetEndpoint({ url: HOST, token: INGEST, fetch: server.fetch });
 		expect(report.ok).toBe(true);
 		expect(report.steps.map((s) => [s.step, s.ok])).toEqual([["url", true], ["healthz", true], ["token", true]]);
-		expect(stepOf(report, "token").detail).toContain("accepted as the game key (write-only), the backend runs fleet");
+		expect(stepOf(report, "token").detail).toContain("accepted as the fleet API key (write-only), the backend runs fleet");
 		expect(server.calls.every((c) => c.method === "GET")).toBe(true);
 		expect(server.calls.map((c) => c.path)).toEqual(["/healthz", "/v1/auth/check"]);
 		expect(JSON.stringify(report)).not.toContain(INGEST);
@@ -141,7 +141,7 @@ describe("fleet endpoint: the token", () => {
 	test("the ADMIN token is refused: it would sit in a record every script in the game can read", async () => {
 		const report = await checkFleetEndpoint({ url: HOST, token: ADMIN, fetch: fakeServer().fetch });
 		expect(stepOf(report, "token").ok).toBe(false);
-		expect(stepOf(report, "token").detail).toContain("ADMIN token");
+		expect(stepOf(report, "token").detail).toContain("admin API key (it reads everything)");
 		expect(stepOf(report, "token").hint).toContain("write-only");
 	});
 	test("accepted, but the fleet part is off on that server", async () => {
@@ -154,7 +154,7 @@ describe("fleet endpoint: the token", () => {
 		const legacy = await checkFleetEndpoint({ url: HOST, token: INGEST, fetch: fakeServer({ legacyShape: true }).fetch });
 		expect(legacy.ok).toBe(true);
 		const legacyAdmin = await checkFleetEndpoint({ url: HOST, token: ADMIN, fetch: fakeServer({ legacyShape: true }).fetch });
-		expect(stepOf(legacyAdmin, "token").detail).toContain("ADMIN token");
+		expect(stepOf(legacyAdmin, "token").detail).toContain("admin API key (it reads everything)");
 		const legacyOff = await checkFleetEndpoint({ url: HOST, token: INGEST, fetch: fakeServer({ legacyShape: true, parts: { analytics: true, fleet: false } }).fetch });
 		expect(stepOf(legacyOff, "token").detail).toContain("doesn't run its fleet part");
 		const noParts = await checkFleetEndpoint({
@@ -163,7 +163,7 @@ describe("fleet endpoint: the token", () => {
 			fetch: fakeServer({ everything: () => new Response(JSON.stringify({ ok: true, role: "game" }), { status: 200 }) }).fetch,
 		});
 		// (/healthz answers {"ok":true,"role":"game"} too here, which counts: only ok matters)
-		expect(stepOf(noParts, "token").detail).toBe("accepted as the game key (write-only)");
+		expect(stepOf(noParts, "token").detail).toBe("accepted as the fleet API key (write-only)");
 		const odd = await checkFleetEndpoint({ url: HOST, token: INGEST, fetch: fakeServer({ everything: () => new Response(JSON.stringify({ ok: true, role: "viewer" }), { status: 200 }) }).fetch });
 		expect(stepOf(odd, "token").detail).toContain("says role");
 	});
@@ -244,7 +244,7 @@ describe("analytics endpoint", () => {
 	});
 	test("DuckDB: the admin token is refused here too", async () => {
 		const report = await checkAnalyticsEndpoint(duck({ token: ADMIN }), { fetch: fakeServer().fetch });
-		expect(stepOf(report, "token").detail).toContain("ADMIN token");
+		expect(stepOf(report, "token").detail).toContain("admin API key (it reads everything)");
 	});
 	test("Basin: both stream URLs must answer (any status), a 401 is a refused token, no token is noted", async () => {
 		const basin = (extra: Record<string, unknown> = {}) => ({ backend: "basin", events: "https://aaa.ingest.cloudflare.com", recordings: "https://bbb.ingest.cloudflare.com", token: "basin-send-token-0123456789", ...extra });
@@ -380,10 +380,10 @@ describe("backend endpoint (typetorch backend setup)", () => {
 		const server = fakeServer();
 		const swapped = await checkBackendEndpoint({ url: HOST, key: ADMIN, admin: INGEST, requireAdmin: true, fetch: server.fetch });
 		expect(stepOf(swapped, "key")).toMatchObject({ ok: false, fatal: true });
-		expect(stepOf(swapped, "key").detail).toContain("ADMIN token");
+		expect(stepOf(swapped, "key").detail).toContain("admin API key (it reads everything)");
 		expect(stepOf(swapped, "admin")).toMatchObject({ ok: false });
 		expect(stepOf(swapped, "admin").fatal).toBeUndefined();
-		expect(stepOf(swapped, "admin").detail).toContain("GAME key");
+		expect(stepOf(swapped, "admin").detail).toContain("fleet API key, not its admin API key");
 	});
 	test("the same value for both is fatal even when the server doesn't answer", async () => {
 		const dead = fakeServer({ throws: connectionError("ENOTFOUND") });
@@ -419,7 +419,7 @@ describe("enforcing the checks: what --force can't override (security review M2)
 		}
 		expect(error).toBeInstanceOf(EndpointCheckError);
 		expect(error!.message).toContain("--force cannot override this");
-		expect(error!.message).toContain("admin token must never reach game servers");
+		expect(error!.message).toContain("admin API key must never reach game servers");
 		expect(error!.message).not.toContain(ADMIN);
 	});
 	test("a role that isn't the game key is fatal too; a refused or unreachable key stays forceable", async () => {
@@ -438,6 +438,42 @@ describe("enforcing the checks: what --force can't override (security review M2)
 		} finally {
 			console.error = err;
 		}
+	});
+});
+
+describe("a backend with roles (backend#93): the permissions decide, not the derived role", () => {
+	/** A fake whose /v1/auth/check answers `answer` for the key and the admin token alike. */
+	const withCheck = (answer: Record<string, unknown>) => {
+		const base = fakeServer();
+		return (async (input: string | URL | Request, init?: RequestInit) =>
+			new URL(String(input)).pathname === "/v1/auth/check" ? new Response(JSON.stringify({ ok: true, parts: { analytics: true, fleet: true }, ...answer }), { status: 200 }) : base.fetch(input, init)) as typeof fetch;
+	};
+	test("a fleet-only key (ingest:write) passes", async () => {
+		const report = await checkBackendEndpoint({ url: HOST, key: INGEST, fetch: withCheck({ role: "game", permissions: ["ingest:write"], roles: ["fleet"] }) });
+		expect(stepOf(report, "key").ok).toBe(true);
+	});
+	test("role game but a custom role with more (access:manage) is FATAL, --force or not", async () => {
+		const report = await checkBackendEndpoint({ url: HOST, key: INGEST, fetch: withCheck({ role: "game", permissions: ["ingest:write", "access:manage"], roles: ["fleet", "ops"] }) });
+		expect(stepOf(report, "key")).toMatchObject({ ok: false, fatal: true });
+		expect(stepOf(report, "key").detail).toContain("access:manage");
+		expect(stepOf(report, "key").detail).toContain("roles fleet, ops");
+		expect(stepOf(report, "key").hint).toContain("fleet role alone");
+		expect(() => enforceEndpoints({ reports: [report], what: "settings.backend", force: true })).toThrow(/cannot override/);
+	});
+	test("a key without ingest:write (a lookup key) is fatal; an old backend without permissions still goes by role", async () => {
+		const lookup = await checkBackendEndpoint({ url: HOST, key: INGEST, fetch: withCheck({ role: "lookup", permissions: ["identity:resolve"] }) });
+		expect(stepOf(lookup, "key")).toMatchObject({ ok: false, fatal: true });
+		const noPerms = await checkBackendEndpoint({ url: HOST, key: INGEST, fetch: withCheck({ role: "game" }) });
+		expect(stepOf(noPerms, "key").ok).toBe(true);
+	});
+	test("the admin step: role admin passes; the fleet key and a narrower key are named, not passed", async () => {
+		const admin = await checkBackendEndpoint({ url: HOST, key: INGEST, admin: ADMIN, requireAdmin: true, fetch: withCheck({ role: "admin", permissions: ["ingest:write", "access:manage"] }) });
+		expect(stepOf(admin, "admin").ok).toBe(true);
+		const fleet = await checkBackendEndpoint({ url: HOST, key: INGEST, admin: ADMIN, requireAdmin: true, fetch: withCheck({ role: "game", permissions: ["ingest:write"] }) });
+		expect(stepOf(fleet, "admin").detail).toContain("fleet key");
+		const viewer = await checkBackendEndpoint({ url: HOST, key: INGEST, admin: ADMIN, requireAdmin: true, fetch: withCheck({ role: "web", permissions: ["explorer:read", "analytics:sql"] }) });
+		expect(stepOf(viewer, "admin")).toMatchObject({ ok: false });
+		expect(stepOf(viewer, "admin").detail).toContain("explorer:read");
 	});
 });
 
@@ -461,21 +497,20 @@ describe("doctor: the backend", () => {
 	const creds = (key = INGEST, admin: string | null = ADMIN) => ({ key: { value: key, name: "TYPETORCH_API_KEY", source: "environment" }, ...(admin ? { admin: { value: admin, name: "TYPETORCH_ADMIN_TOKEN", source: "environment" } } : {}), notes: [] });
 	const body = (patch: object = {}): SettingsBody => ({ backend: { url: HOST, key: INGEST }, fleet: { url: HOST, token: INGEST }, access: { members: { "15": "owner", "16": "dev" }, revoked: {}, devBadgeId: null }, ...patch });
 
-	test("healthy: typetorch.json's backend with both keys, the record matches, the owner list matches", async () => {
-		const server = fakeServer({ access: { seq: 4, owners: [15] } });
-		const checks = await backendChecks({ configUrl: HOST, creds: creds(), body: body(), seq: 5, fetch: server.fetch });
+	test("healthy: typetorch.json's backend with both keys, the record matches, typetorch.json's owners are backend users", async () => {
+		const server = fakeServer({ users: [{ userId: 15, roles: ["admin"] }] });
+		const checks = await backendChecks({ configUrl: HOST, creds: creds(), body: body(), seq: 5, owners: [15], fetch: server.fetch });
 		expect(checks.map((c) => `${c.name}:${c.status}`)).toEqual(["backend url:ok", "backend healthz:ok", "backend key:ok", "backend admin:ok", "fleet API:ok", "record backend:ok", "owners:ok"]);
-		expect(checks.find((c) => c.name === "owners")!.detail).toContain("settings #4");
 		expect(JSON.stringify(checks)).not.toContain(INGEST);
 		expect(JSON.stringify(checks)).not.toContain(ADMIN);
 		expect(server.calls.filter((c) => c.method !== "GET")).toEqual([]);
 	});
-	test("the owner list differs or was never sent: warn with access push", async () => {
-		const differs = await backendChecks({ configUrl: HOST, creds: creds(), body: body(), seq: 5, fetch: fakeServer({ access: { seq: 5, owners: [15, 99] } }).fetch });
-		expect(differs.find((c) => c.name === "owners")).toMatchObject({ status: "warn" });
-		expect(differs.find((c) => c.name === "owners")!.detail).toContain("access push");
-		const never = await backendChecks({ configUrl: HOST, creds: creds(), body: body(), seq: 5, fetch: fakeServer().fetch });
-		expect(never.find((c) => c.name === "owners")!.detail).toContain("no owner list yet");
+	test("an owner in typetorch.json who isn't a backend user: warn with backend setup; an older backend (no users): info", async () => {
+		const missing = await backendChecks({ configUrl: HOST, creds: creds(), body: body(), seq: 5, owners: [15, 99], fetch: fakeServer({ users: [{ userId: 15, roles: ["admin"] }] }).fetch });
+		expect(missing.find((c) => c.name === "owners")).toMatchObject({ status: "warn" });
+		expect(missing.find((c) => c.name === "owners")!.detail).toContain("(99): run typetorch backend setup");
+		const older = await backendChecks({ configUrl: HOST, creds: creds(), body: body(), seq: 5, owners: [15], fetch: fakeServer().fetch });
+		expect(older.find((c) => c.name === "owners")).toMatchObject({ status: "info" });
 	});
 	test("a record with another address or key gets its own checks and a mismatch warning; a stale fleet section warns", async () => {
 		const server = fakeServer({ ingest: [INGEST, "other-game-key-0123456789abcdef"] });
@@ -521,19 +556,15 @@ describe("doctor: the backend", () => {
 		expect(untrusted.hosts).toEqual([new URL(HOST).host]);
 		expect((await probe(true)).hosts).toEqual(expect.arrayContaining(["other.example.com", "ingest.example.com"]));
 	});
-	test("no backend.url in typetorch.json: the admin token goes to the record's address only when the record verified (audit S1)", async () => {
+	test("no backend.url in typetorch.json: the admin key never goes to the record's address (audit S1)", async () => {
 		const sentAdmin = (server: ReturnType<typeof fakeServer>) => async (input: string | URL | Request, init?: RequestInit) => {
 			if (JSON.stringify(init?.headers ?? {}).includes(ADMIN)) server.calls.push({ method: "ADMIN", url: String(input) } as never);
 			return server.fetch(input as string, init);
 		};
 		const forged = fakeServer({ access: { seq: 5, owners: [15] } });
-		const untrusted = await backendChecks({ creds: creds(), body: body(), seq: 5, fetch: sentAdmin(forged) as typeof fetch });
+		const untrusted = await backendChecks({ creds: creds(), body: body(), seq: 5, trusted: true, owners: [15], fetch: sentAdmin(forged) as typeof fetch });
 		expect(untrusted.find((c) => c.name === "owners")).toBeUndefined();
 		expect(forged.calls.some((c) => c.method === "ADMIN")).toBe(false);
-		const signed = fakeServer({ access: { seq: 5, owners: [15] } });
-		const trusted = await backendChecks({ creds: creds(), body: body(), seq: 5, trusted: true, fetch: sentAdmin(signed) as typeof fetch });
-		expect(trusted.find((c) => c.name === "owners")).toMatchObject({ status: "ok" });
-		expect(signed.calls.some((c) => c.method === "ADMIN")).toBe(true);
 	});
 	test("no admin token: a warning naming what is off, and no owner check", async () => {
 		const checks = await backendChecks({ configUrl: HOST, creds: creds(INGEST, null), body: body(), fetch: fakeServer().fetch });
