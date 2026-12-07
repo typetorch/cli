@@ -236,7 +236,7 @@ describe("backend setup: the fleet API key and the owners (keys only)", () => {
 		// A stale TYPETORCH_API_KEY (another PC, before a rotation) never replaces the record's working key.
 		const stale = project({}, { ...ADMIN_ONLY, TYPETORCH_API_KEY: INGEST });
 		const cloud2 = fakeDataStoreCloud();
-		await run(stale, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { oc: cloud2.oc, signer, fetch: server.fetch }));
+		await run(stale, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { wait: async () => {}, oc: cloud2.oc, signer, fetch: server.fetch }));
 		const rotatedKey = bodyOf(cloud2).backend.key;
 		expect(rotatedKey).not.toBe(INGEST);
 		const again = await run(stale, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud2.oc, signer, fetch: server.fetch }));
@@ -252,8 +252,11 @@ describe("backend setup: the fleet API key and the owners (keys only)", () => {
 		const signer = newSigner();
 		await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
 		useSettings(new Settings({ startDir: proj.root, env: ADMIN_ONLY }));
-		const rotated = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		const waits: [number, boolean][] = []; // how long it waited, and whether the old key still worked then
+		const wait = async (ms: number) => void waits.push([ms, !server.keys[0].revoked]);
+		const rotated = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { wait, oc: cloud.oc, signer, fetch: server.fetch }));
 		expect(rotated.error).toBeUndefined();
+		expect(waits).toEqual([[75_000, true]]);
 		const [old, fresh] = server.keys;
 		expect(bodyOf(cloud).backend.key).toBe(fresh.key);
 		expect(envFile(proj)).toContain(`TYPETORCH_API_KEY=${fresh.key}`);
@@ -265,7 +268,7 @@ describe("backend setup: the fleet API key and the owners (keys only)", () => {
 		const envKey = project({}, KEYS);
 		const cloud2 = fakeDataStoreCloud();
 		const server2 = fakeServer({ users: [] });
-		const fromEnv = await run(envKey, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { oc: cloud2.oc, signer: newSigner(), fetch: server2.fetch }));
+		const fromEnv = await run(envKey, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { wait: async () => {}, oc: cloud2.oc, signer: newSigner(), fetch: server2.fetch }));
 		expect(fromEnv.error).toBeUndefined();
 		expect(bodyOf(cloud2).backend.key).toBe(server2.keys[0].key);
 		expect(fromEnv.out).toContain("the old fleet key came from the server's environment");
@@ -279,10 +282,22 @@ describe("backend setup: the fleet API key and the owners (keys only)", () => {
 		await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
 		await run(proj, () => settingsCommand(parseArgs(["secrets", "set", "backend.key", "tt_key"], settingsFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
 		expect(bodyOf(cloud).secrets["backend.key"]).toBe("tt_key");
-		const rotated = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		const rotated = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { wait: async () => {}, oc: cloud.oc, signer, fetch: server.fetch }));
 		expect(rotated.error?.message).toContain("from the Roblox secret tt_key");
 		expect(server.keys).toHaveLength(1);
 		expect(server.keys[0].revoked).toBe(false);
+	});
+
+	test("--new-key on a new address leaves the old backend's key alone", async () => {
+		const proj = project({}, ADMIN_ONLY);
+		const cloud = fakeDataStoreCloud();
+		const server = fakeServer({ users: [] });
+		const signer = newSigner();
+		await run(proj, () => backendCommand(parseArgs(["setup", "--url", "https://old.example.com"], backendFlags), { oc: cloud.oc, signer, fetch: server.fetch }));
+		useSettings(new Settings({ startDir: proj.root, env: ADMIN_ONLY }));
+		const moved = await run(proj, () => backendCommand(parseArgs(["setup", "--url", HOST, "--new-key"], backendFlags), { wait: async () => {}, oc: cloud.oc, signer, fetch: server.fetch }));
+		expect(moved.error).toBeUndefined();
+		expect(server.keys.map((k: { revoked: boolean }) => k.revoked)).toEqual([false, false]);
 	});
 
 	test("a failed check after the key was made revokes it again; nothing is written", async () => {

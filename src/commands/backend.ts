@@ -33,7 +33,7 @@ import { experimentsOf } from "../experiments.ts";
 import { extendedOf } from "../extended.ts";
 import { backendUrlError, updateProjectConfig, type Project } from "../config.ts";
 import { checkAnalyticsEndpoint, checkBackendEndpoint, checkIngestEndpoint, enforceEndpoints, reportsJson, type EndpointReport } from "../endpoints.ts";
-import { ADMIN_TOKEN_VAR, BACKEND_KEY_VAR, BASIN_SEND_TOKEN_VAR, childEnv, registerSecret, settings, upsertDotEnv } from "../env.ts";
+import { ADMIN_TOKEN_VAR, BACKEND_KEY_VAR, BASIN_SEND_TOKEN_VAR, childEnv, registerSecret, Settings, settings, upsertDotEnv, useSettings } from "../env.ts";
 import { bold, dim, emitJson, info, isJson, warn } from "../log.ts";
 import type { OpenCloud } from "../opencloud.ts";
 import {
@@ -168,7 +168,10 @@ export function analyticsDials(body: SettingsBody, flags: BackendAnalytics): Bac
 	return Object.keys(dials).length ? dials : undefined;
 }
 
-export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenCloud, "request" | "publishMessage">; signer?: DualSigner; fetch?: typeof fetch } & Omit<MigrateDeps, "oc" | "fetch"> = {}) {
+/** How long a rotated-out fleet key keeps working: the servers' 60 s settings refresh, and some. */
+const OLD_KEY_GRACE_MS = 75_000;
+
+export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenCloud, "request" | "publishMessage">; signer?: DualSigner; fetch?: typeof fetch; wait?: (ms: number) => Promise<void> } & Omit<MigrateDeps, "oc" | "fetch"> = {}) {
 	const [sub, extra] = args.positionals;
 	if (sub === "bless") throw new Error(BLESS_REMOVED);
 	if (sub === "run") {
@@ -241,12 +244,13 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 	if (choice.source === "record" && creds.key && creds.key.value !== recordKey) {
 		warn(`${BACKEND_KEY_VAR} (${creds.key.source === "environment" ? "your environment" : creds.key.source}) differs from the settings record's fleet API key, which still works: the record's is kept. Remove ${BACKEND_KEY_VAR} there to have the record's saved, or rotate with --new-key`);
 	}
-	// The key a rotation replaces (revoked after the record holds the new one).
-	const replaced = newKey ? (recordHere ? recordKey : creds.key?.value) : undefined;
+	// The key a rotation replaces (revoked after the record holds the new one). A key of another backend isn't this one's to revoke.
+	const replaced = newKey ? (recordHere ? recordKey : current.backend ? undefined : creds.key?.value) : undefined;
 	const keyLine = choice.source === "env" ? `fleet key: ${choice.from}` : choice.source === "record" ? `fleet key: the record's (${recordWorks === "yes" ? "still works" : "the server couldn't say"}; kept)` : `fleet key: a new API key ${choice.from} (role fleet)${newKey ? ", replacing the current one" : ""}`;
 	// Servers take the key from the secret the record names, which the CLI can't write: a new key would never reach them
 	// (and a rotation would revoke the one they use).
-	const secretName = current.secrets?.["backend.key"];
+	const fleetSecret = (body: SettingsBody): string | undefined => body.secrets?.["backend.key"] ?? body.secrets?.["fleet.token"] ?? (plan.sink === "duckdb" ? body.secrets?.["analytics.token"] : undefined);
+	const secretName = fleetSecret(current);
 	if (choice.source === "new" && secretName !== undefined) {
 		throw new Error(`game servers read the fleet API key from the Roblox secret ${secretName}, which the CLI can't change. Create a key (typetorch apikeys create <name> --role fleet), put it in that secret (Creator Hub) and in ${settings().dotEnv} as ${BACKEND_KEY_VAR}, then run backend setup${newKey ? " without --new-key and revoke the old key" : " again"}. Nothing was written`);
 	}
@@ -325,10 +329,15 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 				raced = true;
 				return undefined;
 			}
+			// And a new key still needs servers that read it from the record.
+			if (choice.source === "new" && fleetSecret(body) !== undefined) {
+				raced = true;
+				return undefined;
+			}
 			return withBackend(body, { url, key, analytics: analyticsDials(body, flags) }, { sink: plan.sink, ingest: ingestFlag, inlineSecrets });
 		};
 		result = await changeSettings({ proj, oc, signer, what: `backend setup ${new URL(url).host}`, noPing: flagBool(args, "no-ping"), checked: ENDPOINT_SECTIONS, fetch: deps.fetch, mutate });
-		if (raced) throw new Error("the settings record's analytics sink, ingest address or fleet key changed while the checks ran (another machine wrote it): nothing was written. Run it again");
+		if (raced) throw new Error("the settings record's analytics sink, ingest address, fleet key or secrets changed while the checks ran (another machine wrote it): nothing was written. Run it again");
 	} catch (error) {
 		await dropCreated("nothing was written");
 		throw error;
@@ -356,6 +365,9 @@ export async function backendCommand(args: ParsedArgs, deps: { oc?: Pick<OpenClo
 		if (!oldId) revoked = { hint: `the old fleet key came from the server's environment (${BACKEND_KEY_VAR}): revoke the key named "fleet (from env)" (typetorch apikeys list, then apikeys revoke <id>) and remove ${BACKEND_KEY_VAR} / ${BACKEND_KEY_VAR}_PREVIOUS from the server's environment (an older backend: remove them there and restart it)` };
 		else if (!result.pinged) revoked = { hint: `servers weren't pinged, so they may still use the old key for about a minute: typetorch apikeys revoke ${oldId} after that` };
 		else {
+			// A server that missed the ping reads the record every 60 s, and one refused its key stops posting for minutes.
+			info(dim(`waiting ${OLD_KEY_GRACE_MS / 1000} s for every server to take the new key, then revoking ${oldId}...`));
+			await (deps.wait ?? sleep)(OLD_KEY_GRACE_MS);
 			const undo = await revokeQuietly(adminOptions!, oldId);
 			revoked = undo.ok ? { id: oldId } : { hint: `revoking the old fleet key ${oldId} failed (${undo.message}): typetorch apikeys revoke ${oldId}` };
 		}
@@ -524,7 +536,11 @@ async function backendRun(args: ParsedArgs) {
 			{
 				spawn: spawnChild,
 				fetch: globalThis.fetch,
-				setup: (url) => backendCommand(parseArgs(["setup", "--url", url, "--config", proj.configPath], backendFlags)),
+				setup: (url) => {
+					// An earlier setup may have saved a new fleet key: without it every tunnel restart would make another.
+					useSettings(new Settings({ gameDir, envFile: settings().envFile }));
+					return backendCommand(parseArgs(["setup", "--url", url, "--config", proj.configPath], backendFlags));
+				},
 				sleep,
 				log: (line) => info(`${dim(stamp())} ${line}`),
 				now: () => new Date(),

@@ -245,7 +245,7 @@ export async function apiKeysCommand(sub: ApiKeySubcommand, args: ParsedArgs, de
 			return;
 		}
 		info(table(["id", "name", "roles", "expires", "last used", "state"], keys.map((k) => [k.id, k.name || "-", k.roles.join(",") || "-", when(k.expiresAt, "never"), when(k.lastUsedAt, "never"), keyState(k)])));
-		for (const k of keys) if (k.builtIn && k.about) info(dim(`  ${k.id}: ${k.about}`));
+		for (const k of keys) if (k.about) info(dim(`  ${k.id}: ${k.about}`));
 		if (keys.some((k) => k.rolesFromLegacy)) info(dim("  this backend is older (no roles yet): each key shows the role its key role became (game = fleet)"));
 		if (!flagBool(args, "all")) info(dim("  --all also lists revoked keys"));
 		return;
