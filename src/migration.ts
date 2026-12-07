@@ -1,9 +1,9 @@
 /**
  * Moving a backend's history (plans/35 A and B): the client of the migration job on the backend
- * (`POST` / `GET /v1/admin/migrate`, admin token) and the compact status view `typetorch backend migrate status` prints.
+ * (`POST` / `GET /v1/admin/migrate`, admin API key) and the compact status view `typetorch backend migrate status` prints.
  *
  * The job runs inside the backend the record points at (typetorch.json `backend.url`): it pulls from an old server
- * (`from.kind = "backend"`, its admin token) or from Basin's Iceberg tables (`from.kind = "basin"`, the R2 SQL token),
+ * (`from.kind = "backend"`, its admin API key) or from Basin's Iceberg tables (`from.kind = "basin"`, the R2 SQL token),
  * or pushes this backend's history into Basin's streams (`to.kind = "basin"`, the send token). Tokens travel only in
  * the start body; the backend stores them encrypted and never echoes them, and nothing here prints a request body.
  */

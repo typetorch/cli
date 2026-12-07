@@ -29,8 +29,16 @@ export interface FakeOptions {
  * A fake of the backend's surface: /healthz, /v1/auth/check, /v1/settings, and the owner list (GET / PUT /v1/access,
  * admin token only, with the backend's seq rules: a lower seq or the same seq with another list is 409). Records every
  * request and every PUT body.
+ *
+ * With `users` it is a backend with users, roles and API keys (typetorch/backend#93 and the keys-only follow-up): GET
+ * /v1/admin/roles answers, GET / POST /v1/admin/users (409 for a user that exists), POST /v1/admin/keys makes a
+ * `ttk_<id>_<secret>` key (role fleet: it answers role "game" from then on), DELETE /v1/admin/keys/<id> revokes it.
+ * `keysApi: false` leaves the keys routes out (a backend before API keys answers 404 there).
  */
-export function fakeServer(options: FakeOptions & { access?: { seq: number | null; owners: number[] }; accessStatus?: number } = {}) {
+export function fakeServer(options: FakeOptions & { access?: { seq: number | null; owners: number[] }; accessStatus?: number; users?: { userId: number; roles: string[] }[]; keysApi?: boolean } = {}) {
+	const users = options.users ? options.users.map((u) => ({ ...u })) : undefined;
+	const keys: { id: string; key: string; name: string; roles: string[]; revoked: boolean }[] = [];
+	let nextKey = 0;
 	const calls: { method: string; path: string; auth: boolean }[] = [];
 	const access = options.access ?? { seq: null as number | null, owners: [] as number[] };
 	const puts: { seq: number; owners: number[] }[] = [];
@@ -78,8 +86,38 @@ export function fakeServer(options: FakeOptions & { access?: { seq: number | nul
 			return json(200, { seq: body.seq, owners, updatedAt: "2026-10-09T12:00:00.000Z", changed, sessionsEnded: 0 });
 		}
 		if (url.pathname === "/v1/fleet/servers") return role === "admin" ? json(200, { servers: [] }) : json(401, { error: "admin token required" });
+		const method = init?.method ?? "GET";
+		if (users && url.pathname === "/v1/admin/roles") return role === "admin" ? json(200, { roles: [{ name: "admin", permissions: [] }, { name: "fleet", permissions: ["ingest:write"] }], permissions: [] }) : json(401, { error: "sign in required" });
+		if (users && url.pathname === "/v1/admin/users") {
+			if (role !== "admin") return json(401, { error: "sign in required" });
+			if (method === "GET") return json(200, { users: users.map((u) => ({ ...u, source: "explorer", note: "", permissions: [] })) });
+			const body = JSON.parse(String(init?.body)) as { userId: number; roles: string[]; note?: string };
+			if (users.some((u) => u.userId === body.userId)) return json(409, { error: "this user exists already: edit their roles instead" });
+			users.push({ userId: body.userId, roles: body.roles });
+			return json(201, { user: { userId: body.userId, roles: body.roles, source: "explorer", note: body.note ?? "", permissions: [] } });
+		}
+		if (options.keysApi !== false && (url.pathname === "/v1/admin/keys" || url.pathname.startsWith("/v1/admin/keys/"))) {
+			if (role !== "admin") return json(401, { error: "sign in required" });
+			if (url.pathname === "/v1/admin/keys" && method === "POST") {
+				const body = JSON.parse(String(init?.body)) as { name: string; roles?: string[]; role?: string };
+				const id = `k${String(++nextKey).padStart(9, "0")}`;
+				const key = `ttk_${id}_secret-for-tests-${nextKey}-0123456789`;
+				const roles = body.roles ?? [body.role === "game" ? "fleet" : String(body.role)];
+				keys.push({ id, key, name: body.name, roles, revoked: false });
+				if (roles.includes("fleet")) ingest.push(key);
+				return json(201, { id, key, name: body.name, roles, permissions: ["ingest:write"], createdAt: "2026-12-06T00:00:00.000Z", expiresAt: null });
+			}
+			const id = url.pathname.slice("/v1/admin/keys/".length);
+			const found = keys.find((k) => k.id === id);
+			if (method === "DELETE" && found) {
+				found.revoked = true;
+				ingest.splice(ingest.indexOf(found.key), 1);
+				return json(200, { ok: true, id, revokedAt: "2026-12-06T00:00:00.000Z" });
+			}
+			return json(404, { error: "no such key" });
+		}
 		return json(404, { error: "not found" });
 	}) as typeof fetch;
-	return { fetch: fetchFake, calls, access, puts };
+	return { fetch: fetchFake, calls, access, puts, users, keys, ingest };
 }
 

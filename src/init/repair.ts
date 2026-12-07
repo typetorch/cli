@@ -7,7 +7,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { loadProject, type Project } from "../config.ts";
-import { ADMIN_TOKEN_VAR, API_KEY_VARS, BACKEND_KEY_VAR, FLEET_KEY_VAR, Settings } from "../env.ts";
+import { ADMIN_TOKEN_VAR, API_KEY_VARS, BACKEND_KEY_VAR, Settings } from "../env.ts";
 import { keyFilePaths } from "../keyfiles.ts";
 import { AGENT_PROMPT_FILE } from "./agent.ts";
 import type { InitContext } from "./common.ts";
@@ -72,9 +72,8 @@ export async function repairChecks(ctx: InitContext): Promise<RepairItem[]> {
 	const url = proj?.config.backend?.url;
 	if (!url) out.push(item("backend", "optional", "none (alerts, automatic rollback and analytics are off)"));
 	else {
-		// TYPETORCH_FLEET_KEY is an alias of TYPETORCH_API_KEY (backend plans/38).
-		const missing = [BACKEND_KEY_VAR, ADMIN_TOKEN_VAR].filter((name) => !settings.get(name) && !(name === BACKEND_KEY_VAR && settings.get(FLEET_KEY_VAR)));
-		if (missing.length) out.push(item("backend", "broken", `${url}, but ${missing.join(" and ")} missing from .env`));
+		if (!settings.get(ADMIN_TOKEN_VAR)) out.push(item("backend", "broken", `${url}, but ${ADMIN_TOKEN_VAR} (the CLI's admin API key) is missing from .env`));
+		else if (!settings.get(BACKEND_KEY_VAR)) out.push(item("backend", "broken", `${url}, but no fleet API key (${BACKEND_KEY_VAR}) in .env: \`typetorch backend setup\` creates one`));
 		else out.push((await answers(ctx, url)) ? item("backend", "ok", `${url} answers`) : item("backend", "broken", `${url} does not answer /healthz`));
 	}
 

@@ -146,7 +146,7 @@ export async function analyticsCommand(args: ParsedArgs, deps: Deps = {}) {
 	const signer = deps.signer ?? settingsSigner(proj, args);
 	const result = await changeSettings({ proj, oc: client(), signer, mutate, what, force: flagBool(args, "force"), noPing: flagBool(args, "no-ping"), now: deps.now, fetch: deps.fetch });
 	if (noAnalytics) throw noAnalytics;
-	if (isJson()) return emitJson({ outcome: result.outcome ?? null, seq: result.seq ?? null, pinged: result.pinged ?? false, before, after, owners: result.owners ?? null });
+	if (isJson()) return emitJson({ outcome: result.outcome ?? null, seq: result.seq ?? null, pinged: result.pinged ?? false, before, after });
 	reportChange(result, what);
 	info(`  extended recording: ${describeExtended(after)}`);
 	if (!experimentsOf(result.after ?? {})[EXT_EXPERIMENT]) {

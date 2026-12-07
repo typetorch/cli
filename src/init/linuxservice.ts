@@ -20,7 +20,8 @@ export const CADDY_SITE = "/etc/caddy/typetorch-backend.caddy";
 
 export interface ServiceOptions {
 	hostname: string;
-	key: string;
+	/** A fleet API key already in .env from an older install (the server saves it as a fleet key); none on new installs. */
+	key?: string;
 	admin: string;
 }
 
@@ -44,12 +45,12 @@ ${hostname} {
 
 export function envFile(o: ServiceOptions): string {
 	// Printable ASCII with no spaces only, so nothing can end the quoted heredoc that carries the file.
-	for (const [what, value] of [["the game key", o.key], ["the admin token", o.admin], ["the host name", o.hostname]]) {
+	for (const [what, value] of [...(o.key ? [["the fleet API key", o.key]] : []), ["the admin API key", o.admin], ["the host name", o.hostname]]) {
 		if (!/^[\x21-\x7e]+$/.test(value) || value === "TYPETORCH_ENV") throw new Error(`${what} has spaces, line breaks or other characters a settings file cannot hold`);
 	}
 	return [
-		"# Written by typetorch init. The two secrets: never commit or share this file.",
-		`TYPETORCH_API_KEY=${o.key}`,
+		"# Written by typetorch init. Holds the admin API key: never commit or share this file.",
+		...(o.key ? [`TYPETORCH_API_KEY=${o.key}`] : []),
 		`TYPETORCH_ADMIN_TOKEN=${o.admin}`,
 		`TYPETORCH_DATA_DIR=${DATA_DIR}`,
 		"HOST=127.0.0.1",

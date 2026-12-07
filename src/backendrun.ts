@@ -76,18 +76,19 @@ export function tunnelUrlIn(text: string): string | undefined {
 }
 
 /**
- * The server's environment: the OS basics (`base`), the two keys, and the local-run settings. Nothing else from
- * this process (other keys, the Open Cloud key) reaches it.
+ * The server's environment: the OS basics (`base`), the admin API key (the server's first-start / recovery admin key),
+ * the fleet API key when one is set (an older backend needs it to start; a newer one saves it as a fleet key), and the
+ * local-run settings. Nothing else from this process (other keys, the Open Cloud key) reaches it.
  */
-export function serverEnv(base: Record<string, string>, o: { key: string; admin: string; port: number; dataDir: string }): Record<string, string> {
+export function serverEnv(base: Record<string, string>, o: { key?: string; admin: string; port: number; dataDir: string }): Record<string, string> {
 	return {
 		...base,
-		TYPETORCH_API_KEY: o.key,
+		...(o.key ? { TYPETORCH_API_KEY: o.key } : {}),
 		TYPETORCH_ADMIN_TOKEN: o.admin,
 		TYPETORCH_DATA_DIR: o.dataDir,
 		HOST: "127.0.0.1",
 		PORT: String(o.port),
-		// Roblox sign-in needs a fixed address, which a quick tunnel is not: the explorer takes the admin token.
+		// Roblox sign-in needs a fixed address, which a quick tunnel is not: the explorer takes the admin API key.
 		TYPETORCH_PUBLIC_URL: `http://localhost:${o.port}`,
 		TYPETORCH_TOKEN_LOGIN: "on",
 		// cloudflared is one proxy hop in front.
@@ -119,7 +120,8 @@ export interface RunOptions {
 	port: number;
 	cloudflared: string;
 	bun: string;
-	key: string;
+	/** The fleet API key, when .env has one (an older backend needs it to start). */
+	key?: string;
 	admin: string;
 	/** The OS basics for the server's environment (PATH, HOME, ...). */
 	baseEnv: Record<string, string>;
@@ -226,7 +228,7 @@ export async function runLocalBackend(o: RunOptions, deps: RunDeps): Promise<voi
 			try {
 				await deps.setup(url);
 				status({ state: "pointed", url });
-				deps.log(`ready: game servers use ${url}; the explorer is http://localhost:${o.port} (sign in with the admin token)`);
+				deps.log(`ready: game servers use ${url}; the explorer is http://localhost:${o.port} (sign in with the admin API key)`);
 			} catch (error) {
 				const reason = (error as Error).message;
 				status({ state: "refused", url, error: reason.split("\n")[0] });

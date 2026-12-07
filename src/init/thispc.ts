@@ -109,7 +109,7 @@ export async function thisPcBackend(ctx: InitContext): Promise<void> {
 	if (status?.state === "pointed") {
 		tui.note(`game servers use ${status.url}; it changes when the tunnel restarts and the game follows by itself`);
 		tui.note(`explorer: ${status.local} (sign in with TYPETORCH_ADMIN_TOKEN from the game's .env)`);
-		tui.note("the tunnel is public: the explorer relies on the 32-character admin token and locks out after five wrong tries");
+		tui.note("the tunnel is public: the explorer relies on the 32-character admin API key and locks out after five wrong tries");
 		return;
 	}
 	const log = join(ctx.dir, BACKEND_LOG_FILE);

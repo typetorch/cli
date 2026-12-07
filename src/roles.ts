@@ -46,7 +46,7 @@ export interface PermissionInfo {
 export interface UserInfo {
 	userId: number;
 	roles: string[];
-	/** explorer (added in the explorer or with `typetorch users add`), cli (the owner sync after a settings write), migrated. */
+	/** explorer (added in the explorer or with `typetorch users add`), cli (an older CLI's owner sync), migrated. */
 	source: string;
 	note: string;
 	addedAt: string | null;
@@ -66,7 +66,7 @@ async function whyNotFound(options: BackendRequestOptions): Promise<string> {
 		if (check.status === 200 && check.json?.ok === true) {
 			return Array.isArray(check.json.permissions)
 				? "the backend reports permissions but doesn't know this route: update it (or check typetorch.json backend.url)"
-				: `${OLDER_BACKEND} (typetorch/backend#93). API keys still work there: typetorch apikeys create <name> --role <game|lookup|support|analyst|admin>`;
+				: `${OLDER_BACKEND}. API keys still work there: typetorch apikeys create <name> --role <game|lookup|support|analyst|admin>`;
 		}
 		if (check.status === 404) return "the backend answers 404 to this PC's admin calls: its admin IP allow list (TYPETORCH_ADMIN_ALLOW_IPS) doesn't include this address, or it is very old";
 	} catch {}

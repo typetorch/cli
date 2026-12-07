@@ -71,7 +71,7 @@ export interface ProjectConfig {
 	/** The key asset (`keys init`); stamped on the kernel as KeyAssetId. */
 	keyAssetId?: number;
 	/**
-	 * The TypeTorch backend (fleet: heartbeats, deploy reports, alerts; analytics; the owner list), what the CLI talks
+	 * The TypeTorch backend (fleet: heartbeats, deploy reports, alerts; analytics; users, roles and API keys), what the CLI talks
 	 * to. `typetorch backend setup` writes it. The keys come from the game repo's .env (backend.ts).
 	 */
 	backend?: { url: string };
