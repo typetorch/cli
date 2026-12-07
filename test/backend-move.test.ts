@@ -240,7 +240,7 @@ describe("backend setup: the analytics sink (plans/35 B)", () => {
 			return signSettings(signer, value.seq + 1, "2026-11-15T00:00:00.000Z", body);
 		});
 		const raced = await setup(["--record-share", "0.5"], { proj, cloud, signer, fetch: net.fetch });
-		expect(raced.error?.message).toContain("analytics sink, ingest address or fleet key changed while the checks ran");
+		expect(raced.error?.message).toContain("analytics sink, ingest address, fleet key or secrets changed while the checks ran");
 		expect(bodyOf(cloud).analytics?.backend).toBe("basin");
 		// An ingest address that appears meanwhile isn't written unchecked either.
 		const proj2 = project();
