@@ -263,9 +263,6 @@ export async function backendChecks(input: BackendCheckInput): Promise<Check[]> 
 			if (record.ingest) checks.push(...reportChecks(await checkIngestEndpoint({ url: record.ingest, key: record.key, ...options }), "record ingest"));
 			// A Basin sink: its streams answer and the token isn't refused.
 			if (parts) checks.push(...reportChecks(await checkAnalyticsEndpoint(body.analytics, { ...options, tokenInSecret: body.secrets?.["analytics.token"] !== undefined }), "record analytics"));
-			if (!body.fleet || body.fleet.url !== record.url || body.fleet.token !== stored!.key) {
-				checks.push({ name: "record fleet", status: "warn", detail: "the record's fleet section (what kernels before 0.4 read) doesn't match its backend section: run typetorch backend setup" });
-			}
 		} else if (body.fleet || body.analytics) {
 			// A record from CLI 0.8: fleet and analytics written separately.
 			const [fleet, analytics] = await Promise.all([

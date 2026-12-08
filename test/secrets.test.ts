@@ -140,20 +140,26 @@ describe("record rules", () => {
 		const basin = withBackend({}, { url: "https://api.example.com", key: KEY }, { sink: { backend: "basin", events: "https://e.ingest.cloudflare.com", recordings: "https://r.ingest.cloudflare.com", token: BASIN } });
 		expect(hostsFor(basin, "analytics.token")).toEqual(["e.ingest.cloudflare.com", "r.ingest.cloudflare.com"]);
 	});
-	test("withBackend keeps dropped values out, follows the key's copies, and --inline-secrets writes them again", () => {
-		const off = { ...baseBody(), secrets: { "backend.key": "tt_key", "fleet.token": "tt_key", "analytics.token": "tt_key" } } as SettingsBody;
+	test("withBackend keeps dropped values out, drops the old fleet / DuckDB copies and their names, and --inline-secrets writes the key again", () => {
+		// A record from before: the key's old copies in fleet and the DuckDB analytics section, all inline values dropped.
+		const off = {
+			...baseBody(),
+			fleet: { url: "https://api.example.com" },
+			analytics: { backend: "duckdb", events: "https://api.example.com/v1/events" },
+			secrets: { "backend.key": "tt_key", "fleet.token": "tt_key", "analytics.token": "tt_key" },
+		} as SettingsBody;
 		delete off.backend!.key;
-		delete off.fleet!.token;
-		delete (off.analytics as Record<string, unknown>).token;
 		expect(inlineDropped(off).sort()).toEqual(["analytics.token", "backend.key", "fleet.token"]);
 		const again = withBackend(off, { url: "https://api2.example.com", key: KEY }, {});
 		expect(JSON.stringify(again)).not.toContain(KEY);
 		expect(again.backend!.url).toBe("https://api2.example.com");
-		expect(again.secrets).toEqual({ "backend.key": "tt_key", "fleet.token": "tt_key", "analytics.token": "tt_key" });
+		expect(again.fleet).toBeUndefined();
+		expect(again.analytics).toBeUndefined();
+		expect(again.secrets).toEqual({ "backend.key": "tt_key" });
 		expect(bodyProblems(again)).toEqual([]);
 		const inline = withBackend(off, { url: "https://api.example.com", key: KEY }, { inlineSecrets: true });
 		expect(inline.backend!.key).toBe(KEY);
-		expect(inline.fleet!.token).toBe(KEY);
+		expect(inline.fleet).toBeUndefined();
 		// A Basin sink's own token is not a copy of the backend key: its mapping to the backend secret goes.
 		const basin = withBackend(off, { url: "https://api.example.com", key: KEY }, { sink: { backend: "basin", events: "https://e.ingest.cloudflare.com", recordings: "https://r.ingest.cloudflare.com", token: BASIN } });
 		expect(basin.secrets!["analytics.token"]).toBeUndefined();
@@ -177,23 +183,23 @@ describe("record rules", () => {
 
 describe("settings secrets command", () => {
 	setOutputMode({ json: false, verbose: false });
-	test("set names the secret for the key and its copies, keeps the inline values, prints the Creator Hub steps", async () => {
+	test("set names the secret for the key, keeps the inline values, prints the Creator Hub steps", async () => {
 		const proj = project();
 		const signer = newSigner();
 		const { oc, current } = cloudWith(baseBody(), signer, [{ id: "tt_backend_key", domain: "api.example.com" }]);
 		const done = await run(proj, () => settingsCommand(parseArgs(["secrets", "set", "backend.key", "tt_backend_key"], settingsFlags), { oc, signer, now: AT }));
 		expect(done.error).toBeUndefined();
 		const body = current();
-		expect(body.secrets).toEqual({ "backend.key": "tt_backend_key", "fleet.token": "tt_backend_key", "analytics.token": "tt_backend_key" });
+		expect(body.secrets).toEqual({ "backend.key": "tt_backend_key" });
 		expect(body.backend!.key).toBe(KEY);
 		expect(done.out).toContain("Create Secret");
 		expect(done.out).toContain("is in the Secrets Store");
 		expect(done.out).not.toContain(KEY);
 	});
-	test("inline off: refused while the store lacks the secret or can't be read; then drops every inline copy", async () => {
+	test("inline off: refused while the store lacks the secret or can't be read; then drops the inline key", async () => {
 		const proj = project();
 		const signer = newSigner();
-		const named = { ...baseBody(), secrets: { "backend.key": "tt_backend_key", "fleet.token": "tt_backend_key", "analytics.token": "tt_backend_key" } } as SettingsBody;
+		const named = { ...baseBody(), secrets: { "backend.key": "tt_backend_key" } } as SettingsBody;
 		const missing = cloudWith(named, signer, []);
 		const refused = await run(proj, () => settingsCommand(parseArgs(["secrets", "inline", "off"], settingsFlags), { oc: missing.oc, signer, now: AT }));
 		expect(refused.error?.message).toContain("not in the experience's Secrets Store");
@@ -208,7 +214,7 @@ describe("settings secrets command", () => {
 		expect(JSON.stringify(body)).not.toContain(KEY);
 		expect(JSON.stringify(ready.cloud.values.settings)).not.toContain(KEY);
 		expect(body.backend!.url).toBe("https://api.example.com");
-		expect(inlineDropped(body).sort()).toEqual(["analytics.token", "backend.key", "fleet.token"]);
+		expect(inlineDropped(body)).toEqual(["backend.key"]);
 		expect(off.out).toContain("settings #2");
 		// Unsetting the only source of the key is refused until backend setup --inline-secrets writes it again.
 		const unset = await run(proj, () => settingsCommand(parseArgs(["secrets", "unset", "backend.key"], settingsFlags), { oc: ready.oc, signer, now: AT }));
@@ -226,10 +232,10 @@ describe("settings secrets command", () => {
 		expect(status.out).toContain("plain text");
 		expect(status.out).not.toContain(KEY);
 	});
-	test("unset with an inline value left: the map entry and its copies go", async () => {
+	test("unset with an inline value left: the map entry goes", async () => {
 		const proj = project();
 		const signer = newSigner();
-		const named = { ...baseBody(), secrets: { "backend.key": "tt_backend_key", "fleet.token": "tt_backend_key", "analytics.token": "tt_backend_key" } } as SettingsBody;
+		const named = { ...baseBody(), secrets: { "backend.key": "tt_backend_key" } } as SettingsBody;
 		const { oc, current } = cloudWith(named, signer, []);
 		const done = await run(proj, () => settingsCommand(parseArgs(["secrets", "unset", "backend.key"], settingsFlags), { oc, signer, now: AT }));
 		expect(done.error).toBeUndefined();

@@ -56,7 +56,11 @@ async function run<T>(proj: Project, fn: () => Promise<T>): Promise<{ result?: T
 
 const AT = () => new Date("2026-10-11T12:00:00.000Z");
 const bodyOf = (cloud: ReturnType<typeof fakeDataStoreCloud>): SettingsBody => JSON.parse((cloud.values.settings as SettingsRecord).body);
-const withBackendBody = (extra: SettingsBody = {}) => withBackend(extra, { url: HOST, key: INGEST, analytics: { flushSeconds: 15 } });
+/** A record as CLI 0.9-0.20 wrote it: `backend` plus the derived DuckDB `analytics` section, until `backend setup` runs again. */
+const withBackendBody = (extra: SettingsBody = {}): SettingsBody => ({
+	...withBackend(extra, { url: HOST, key: INGEST, analytics: { flushSeconds: 15 } }),
+	analytics: { backend: "duckdb", events: `${HOST}/v1/ingest`, token: INGEST, flushSeconds: 15 },
+});
 
 /** A cloud holding a record with a backend, signed by `signer`. */
 function seeded(signer: DualSigner, body: SettingsBody = withBackendBody()) {
@@ -145,19 +149,19 @@ describe("validation (the framework's parseExperiments rules)", () => {
 });
 
 describe("backend setup keeps experiments", () => {
-	test("analyticsDials carries backend.analytics.experiments, else the old section's (migrated into both)", () => {
+	test("analyticsDials carries backend.analytics.experiments, else the old section's; the DuckDB analytics section goes", () => {
 		const current = withExperiments(withBackendBody(), { tutorial_ui: { weights: [3, 1] } });
 		const next = withBackend(current, { url: HOST, key: INGEST, analytics: analyticsDials(current, { recordShare: 0.5 }) });
 		expect(next.backend?.analytics).toEqual({ flushSeconds: 15, recordShare: 0.5, experiments: { tutorial_ui: { weights: [3, 1] } } });
-		expect(next.analytics?.experiments).toEqual({ tutorial_ui: { weights: [3, 1] } });
+		expect(next.analytics).toBeUndefined();
 		// Before `typetorch experiment`, setup kept experiments only in the old section: now they reach backend.analytics too.
 		const old = { analytics: { backend: "basin", events: "https://x.ingest.cloudflare.com", token: "t", experiments: { onboarding: { variant: "short" } } } };
 		const migrated = withBackend(old, { url: HOST, key: INGEST, analytics: analyticsDials(old, {}) });
 		expect(migrated.backend?.analytics).toEqual({ experiments: { onboarding: { variant: "short" } } });
-		expect(migrated.analytics?.experiments).toEqual({ onboarding: { variant: "short" } });
+		expect(migrated.analytics).toBeUndefined();
 	});
 
-	test("the command: `backend setup` over a record with overrides keeps them in both sections", async () => {
+	test("the command: `backend setup` over a record with overrides keeps them in backend.analytics", async () => {
 		setOutputMode({ json: false, verbose: false });
 		const proj = project({}, { TYPETORCH_API_KEY: INGEST, TYPETORCH_ADMIN_TOKEN: ADMIN, OPENCLOUD_API_KEY: "fake-open-cloud-key-0000" });
 		const signer = newSigner();
@@ -167,7 +171,7 @@ describe("backend setup keeps experiments", () => {
 		const body = bodyOf(cloud);
 		const experiments = { tutorial_ui: { weights: [3, 1] }, shop: { active: false } };
 		expect(body.backend?.analytics).toEqual({ flushSeconds: 15, recordShare: 1, experiments });
-		expect(body.analytics?.experiments).toEqual(experiments);
+		expect(body.analytics).toBeUndefined();
 	});
 });
 

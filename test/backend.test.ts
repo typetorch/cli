@@ -65,17 +65,14 @@ const bodyOf = (cloud: ReturnType<typeof fakeDataStoreCloud>) => JSON.parse((clo
 describe("backend setup", () => {
 	setOutputMode({ json: false, verbose: false });
 
-	test("checks pass: backend + the old fleet/analytics sections, typetorch.json backend.url (fleet dropped), ping, owner list; no secret printed", async () => {
+	test("checks pass: the backend section alone (no fleet, no analytics), typetorch.json backend.url (fleet dropped), ping, owner list; no secret printed", async () => {
 		const proj = project({ fleet: { url: "https://old-tunnel.trycloudflare.com" } });
 		const cloud = fakeDataStoreCloud();
 		const server = fakeServer();
 		const done = await run(proj, () => backendCommand(parseArgs(["setup", "--url", `${HOST}/`, "--flush-seconds", "15", "--record-share", "1"], backendFlags), { oc: cloud.oc, signer: newSigner(), fetch: server.fetch }));
 		expect(done.error).toBeUndefined();
 		expect(bodyOf(cloud)).toEqual({
-			access: undefined,
 			backend: { url: HOST, key: INGEST, analytics: { flushSeconds: 15, recordShare: 1 } },
-			fleet: { url: HOST, token: INGEST },
-			analytics: { backend: "duckdb", events: `${HOST}/v1/ingest`, token: INGEST, flushSeconds: 15, recordShare: 1 },
 		});
 		const config = JSON.parse(readFileSync(proj.configPath, "utf8"));
 		expect(config.backend).toEqual({ url: HOST });
@@ -159,12 +156,12 @@ describe("backend setup", () => {
 		expect(http.error?.message).toMatch(/must be https/);
 	});
 
-	test("the old analytics section keeps its experiments; the dials carry over from the record when no flag is given", () => {
+	test("the old fleet and analytics sections go, their experiments move to backend.analytics; the dials carry over from the record when no flag is given", () => {
 		const old = { analytics: { backend: "basin", events: "https://x.ingest.cloudflare.com", recordings: "https://y.ingest.cloudflare.com", token: "t", recordShare: 0.5, experiments: { onboarding_hint: { weights: [1, 3] } } } };
-		const next = withBackend(old, { url: `${HOST}/`, key: INGEST, analytics: analyticsDials(old, {}) });
+		const next = withBackend({ ...old, fleet: { url: HOST, token: "revoked-key" } }, { url: `${HOST}/`, key: INGEST, analytics: analyticsDials(old, {}) });
 		// `typetorch experiment`: the overrides also move to backend.analytics (frameworks 0.4+ read only that one).
 		expect(next.backend).toEqual({ url: HOST, key: INGEST, analytics: { recordShare: 0.5, experiments: { onboarding_hint: { weights: [1, 3] } } } });
-		expect(next.analytics).toEqual({ backend: "duckdb", events: `${HOST}/v1/ingest`, token: INGEST, recordShare: 0.5, experiments: { onboarding_hint: { weights: [1, 3] } } });
+		expect(Object.keys(next)).toEqual(["backend"]);
 		expect(analyticsDials({ backend: { url: HOST, key: INGEST, analytics: { flushSeconds: 30 } } }, { recordShare: 1 })).toEqual({ flushSeconds: 30, recordShare: 1 });
 		expect(analyticsDials({}, {})).toBeUndefined();
 	});

@@ -117,7 +117,6 @@ describe("backend setup: the analytics sink (plans/35 B)", () => {
 		expect(done.error).toBeUndefined();
 		expect(bodyOf(cloud)).toEqual({
 			backend: { url: HOST, key: INGEST, analytics: { recordShare: 0.25 } },
-			fleet: { url: HOST, token: INGEST },
 			analytics: { backend: "basin", events: EVENTS, recordings: RECORDINGS, token: SEND, recordShare: 0.25 },
 		});
 		expectSigned(cloud, signer);
@@ -163,7 +162,8 @@ describe("backend setup: the analytics sink (plans/35 B)", () => {
 		const back = await setup(["--analytics", "duckdb"], { proj, cloud, signer, fetch: network().fetch });
 		expect(back.error).toBeUndefined();
 		expect(back.out).toContain("analytics: the backend (DuckDB), moved back from Basin");
-		expect(bodyOf(cloud).analytics).toEqual({ backend: "duckdb", events: `${HOST}/v1/ingest`, token: INGEST, techEvery: 60, flushSeconds: 30, experiments: { hint: { weights: [1, 1] } } });
+		expect(bodyOf(cloud).analytics).toBeUndefined();
+		expect(bodyOf(cloud).backend?.analytics).toEqual({ flushSeconds: 30, experiments: { hint: { weights: [1, 1] } } });
 		expectSigned(cloud, signer);
 		noSecrets(kept.out + dry.out + back.out);
 	});
@@ -268,8 +268,7 @@ describe("backend setup --ingest (plans/35 C)", () => {
 		const set = await setup(["--ingest", `${INGEST_URL}/`], { proj, cloud, signer, fetch: net.fetch });
 		expect(set.error).toBeUndefined();
 		expect(bodyOf(cloud).backend).toEqual({ url: HOST, key: INGEST, ingest: INGEST_URL });
-		// The old sections still point at the main server (frameworks before 0.7.2 don't know ingest).
-		expect(bodyOf(cloud).analytics).toEqual({ backend: "duckdb", events: `${HOST}/v1/ingest`, token: INGEST });
+		expect(bodyOf(cloud).analytics).toBeUndefined();
 		expect(net.ingest.calls.map((c) => `${c.method} ${c.path} ${c.auth}`)).toEqual(["GET /healthz false", "GET /v1/auth/check true"]);
 		expect(set.out).toContain("ingest: ingest.example.com");
 		expectSigned(cloud, signer);
