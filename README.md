@@ -816,7 +816,7 @@ instead if you don't want the devDependency.
   edits a copy of this branch (Code mode; a prod-channel branch works too, on `remote-claude/<branch>`), then the tab
   shows **Apply** (the change goes into this checkout, uncommitted, so Rojo syncs it to Studio), **Deploy to dev**
   (`--dev-branch`) and **Discard**. Apply, Deploy to dev and the prod-channel branch need `@typetorch/dev-server`
-  0.4.0, which is on the dev-server's main branch but not released yet (npm has 0.3.3). `--claude-users <ids>` lists the Roblox user ids allowed (remembered; before that, the owners in `typetorch.json`),
+  0.4.0 or later (0.3.3 refuses `--deploy-branch`). `--claude-users <ids>` lists the Roblox user ids allowed (remembered; before that, the owners in `typetorch.json`),
   so add a remote helper's id there too: a remote Studio prompts as the Roblox user you bound to its pairing link
   (`typetorch serve pair --claude-user <their id or username>`; a username is looked up on Roblox; the device can't choose it, and without it gets no Claude tab), and serve pairs with
   remote-claude for them (nobody handles a remote-claude code). A remote-claude you start yourself in the repo works the
