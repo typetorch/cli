@@ -42,7 +42,8 @@ typetorch settings secrets inline off [--force]
   Cloud key with datastore read) no longer gets them. The record then only names each secret (signed as before).
   status     the named secrets, which still have an inline copy, and (with ${SECRET_READ_SCOPE} on the deploy key)
              whether each is in the Secrets Store with a domain that covers the hosts servers send it to
-  set        name a secret for a token (backend.key also covers its copies, fleet.token and a DuckDB analytics.token);
+  set        name a secret for a token (backend.key also covers the old copies fleet.token and a DuckDB analytics.token
+             on a record backend setup hasn't rewritten yet);
              the inline value stays, and the Creator Hub steps are printed (the CLI can't create secrets: Open Cloud
              wants the value sealed with libsodium, and the CLI ships no crypto library)
   unset      forget a secret name (refused while no inline value is left: typetorch backend setup --inline-secrets

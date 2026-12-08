@@ -174,8 +174,8 @@ export function withoutInline(body: SettingsBody, paths: readonly SecretPath[]):
 }
 
 /**
- * The paths that hold the same value as `backend.key` because the CLI copies it there (`fleet.token` always,
- * `analytics.token` with the DuckDB sink): the same secret serves them (the value is the same string, not reinterpreted).
+ * The paths that hold the same value as `backend.key` because an older CLI copied it there (`fleet.token`, and
+ * `analytics.token` with the DuckDB sink; `backend setup` drops both): the same secret serves them (the value is the same string, not reinterpreted).
  */
 export function copiesOfBackendKey(body: SettingsBody): SecretPath[] {
 	const key = body.backend?.key;
