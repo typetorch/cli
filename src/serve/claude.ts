@@ -201,8 +201,9 @@ export class ClaudeBridge {
 			}
 			const res = await this.fetch(`http://127.0.0.1:${session.port}${path}`, { method, headers, body: method === "POST" ? JSON.stringify(body ?? {}) : undefined });
 			if (res.status === 401 && attempt === 0) {
+				// only the token this request used: a 401 that lands after another request's refresh mustn't drop the new one
 				const cached = this.tokens.get(user);
-				if (cached) cached.accessUntil = 0;
+				if (cached?.access === access) cached.accessUntil = 0;
 				continue;
 			}
 			if (!res.ok) throw new ClaudeError(res.status, STATUS_TEXT[res.status] ?? `remote-claude answered ${res.status}`);

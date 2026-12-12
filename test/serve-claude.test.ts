@@ -241,3 +241,37 @@ describe("serve --claude", () => {
 		expect(fake.state.grants.slice(before)).toEqual(["refresh 7"]);
 	});
 });
+
+test("a 401 that lands after another request's refresh keeps the new token (no second refresh)", async () => {
+	const root = mkdtempSync(join(tmpdir(), "tt-claude-late-"));
+	mkdirSync(join(root, ".typetorch"), { recursive: true });
+	writeFileSync(join(root, CLAUDE_SESSION_FILE), JSON.stringify({ v: 1, sid: SID, branch: "dev", port: 1, pid: process.pid }));
+	writeFileSync(join(root, CLAUDE_CODE_FILE), "AAAA-BBBB\n");
+	const grants: string[] = [];
+	let n = 0;
+	let live = "";
+	let releaseLate!: () => void;
+	const late = new Promise<void>((done) => (releaseLate = done));
+	const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+	const fetch = (async (url: string, init: RequestInit) => {
+		if (url.endsWith("/v1/token")) {
+			const body = JSON.parse(String(init.body));
+			grants.push(body.grant);
+			live = `a${++n}`;
+			return json(200, { access_token: live, expires_in: 3600, refresh_token: `r${n}` });
+		}
+		const used = (init.headers as Record<string, string>).authorization.slice(7);
+		if (used === live) return json(200, { used });
+		if (url.endsWith("?late")) await late; // this 401 arrives after the other request refreshed
+		return json(401, {});
+	}) as typeof globalThis.fetch;
+	const bridge = new ClaudeBridge({ root, fetch });
+	await bridge.request(7, "GET", "/v1/x"); // pairs: a1
+	live = "revoked";
+	const slow = bridge.request(7, "GET", "/v1/x?late");
+	expect(await bridge.request(7, "GET", "/v1/x")).toEqual({ used: "a2" });
+	releaseLate();
+	expect(await slow).toEqual({ used: "a2" });
+	expect(grants).toEqual(["code", "refresh"]);
+	rmSync(root, { recursive: true, force: true });
+});
