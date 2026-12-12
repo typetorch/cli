@@ -34,6 +34,7 @@ import {
 import { GATE_USAGE, TEST_USAGE, testCommand, testFlags } from "./commands/test.ts";
 import { ROLLOUT_USAGE, WIDEN_USAGE } from "./rollout.ts";
 import { deploymentsCommand, deploymentsFlags } from "./commands/history.ts";
+import { JOIN_URL_USAGE, joinUrlCommand, joinUrlFlags } from "./commands/joinurl.ts";
 import { branchCommand, branchFlags } from "./commands/branch.ts";
 import { approveCommand, approveFlags, proposalsCommand, proposalsFlags, rejectCommand, rejectFlags } from "./commands/approve.ts";
 import { INIT_USAGE, initCommand, initFlags } from "./commands/init.ts";
@@ -203,6 +204,12 @@ ${WAIT_USAGE}`,
 		run: deploymentsCommand,
 		summary: "deploy history (* = live)",
 		usage: `typetorch deployments [--branch <b>] [--limit <n>] [--json]`,
+	},
+	"join-url": {
+		flags: joinUrlFlags,
+		run: joinUrlCommand,
+		summary: "a roblox:// link that puts a dev on a new server of a branch",
+		usage: JOIN_URL_USAGE,
 	},
 	branch: {
 		flags: branchFlags,
