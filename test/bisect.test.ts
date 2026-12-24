@@ -111,6 +111,16 @@ describe("round logic", () => {
 		expect(skipped.reason).toContain("FAILED");
 	});
 
+	test("a round 1 of only skips (a repro that doesn't compile) stops instead of spending the range", async () => {
+		let calls = 0;
+		const failing = async (): Promise<Probe> => {
+			calls++;
+			throw new Error("the task ended FAILED: Expected <eof>, got 'return'");
+		};
+		await expect(bisect(candidates(40), failing, { parallel: 5 })).rejects.toThrow("every build of round 1 was skipped");
+		expect(calls).toBe(10);
+	});
+
 	test("a refused key ends the bisect instead of skipping every build", async () => {
 		await expect(bisect(candidates(4), async () => { throw new BisectAbort("refused"); }, { parallel: 2 })).rejects.toThrow("refused");
 	});

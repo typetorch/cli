@@ -967,11 +967,13 @@ artifact id, oldest first). Each round tests up to 5 builds at once, spread even
 shrinks 6 ways a round: 40 builds take 3 rounds (about a minute each). Refs are `#seq`, asset id, artifact id or
 commit, as in `typetorch test`.
 
-Each build runs the cloud test's harness (above, without the swap) in its own Luau Execution task. Without `--repro`
-any error decides; with `--repro`, your Luau runs after the boot instead of the plain run, as a function body
-(`local ctx = ...` gives `{ tree, kernel, artifact, seconds }`): returning `false` or a string (why), throwing, or
-running past `--seconds` means bad. Builds the repro can't run on (load or boot failed) are skipped, and so is a task
-that fails twice; a skip next to the answer leaves a short list. A good build above a bad one is reported as flaky.
+Each build runs the cloud test's harness (above, without the swap) in its own Luau Execution task. A build that
+can't be loaded is skipped. Without `--repro` any later error decides; with `--repro`, your Luau runs after the boot
+instead of the plain run, as a function body (`local ctx = ...` gives `{ tree, kernel, artifact, seconds }`):
+returning `false` or a string (why), throwing, or running past `--seconds` means bad. Builds the repro can't run on
+(mount or boot failed) are skipped, and so is a task that fails twice; a skip next to the answer leaves a short list,
+and a round 1 that is all skips (a broken repro?) stops the bisect. A good build above a bad one is reported (flaky,
+or fixed again later).
 The end: the first bad build, the last good one, and `git log` between their commits. `--dry-run` lists the
 candidates; `--json` for agents.
 

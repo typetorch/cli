@@ -14,11 +14,13 @@
  * room either. Luau Execution allows 5 task creations a minute per key owner and 10 open tasks per place, which is
  * the same "5 at once" a round needs.
  *
- * Verdicts: without a repro, a candidate is bad when the cloud test fails (any error while it loads, boots, requires
- * Shared or runs). With a repro (Luau, see GateInput.repro), only the repro decides; a build it couldn't run on (load,
- * mount or boot failed) is skipped, as `git bisect skip` does. A task that fails to run at all (Roblox error, rate
- * limit, timeout) is retried once, then skipped. Skipped builds can leave the answer as a short list instead of one
- * build. A good result above a bad one (a flaky bug) is reported; the search follows the earliest bad.
+ * Verdicts: a build that can't be loaded (LoadAsset failed) is skipped, as `git bisect skip` does. Otherwise, without a
+ * repro, a candidate is bad when the cloud test fails (any error while it mounts, boots, requires Shared or runs). With
+ * a repro (Luau, see GateInput.repro), only the repro decides; a build it couldn't run on (mount or boot failed) is
+ * skipped. A task that fails to run at all (Roblox error, rate limit, timeout) is retried once, then skipped. Skipped
+ * builds can leave the answer as a short list instead of one build; when every build of the first round is skipped
+ * (a broken repro, a refused place) the bisect stops. A good result above a bad one (a flaky bug, or one fixed again
+ * later) is reported; the search follows the earliest bad.
  */
 import { judgeGate, type GateRaw } from "./cloudtest.ts";
 import type { LocalDeployment, UploadRecord } from "./deployments.ts";
@@ -157,7 +159,7 @@ export async function bisect(candidates: Candidate[], test: (candidate: Candidat
 		if (pool.length === 0) break;
 		const picks = pickProbes(pool, parallel);
 		options.onStart?.(round, picks);
-		const tested = await Promise.all(
+		const tested: Tested[] = await Promise.all(
 			picks.map(async (index): Promise<Tested> => {
 				const candidate = candidates[index];
 				let lastError = "";
@@ -173,12 +175,15 @@ export async function bisect(candidates: Candidate[], test: (candidate: Candidat
 				return { verdict: "skip", reason: `the test couldn't run (${tries} tries): ${lastError.slice(0, 500)}`, index, candidate, tries };
 			}),
 		);
+		if (round === 1 && tested.length > 1 && tested.every((t) => t.verdict === "skip")) {
+			throw new BisectAbort(`every build of round 1 was skipped, so no build can be tested (a broken --repro?): ${tested[0].reason}`);
+		}
 		for (const t of tested) verdicts.set(t.index, t);
 		// The earliest bad in the range is the new top; the newest good below it the new bottom.
 		const bads = tested.filter((t) => t.verdict === "bad").map((t) => t.index);
 		const newHi = bads.length ? Math.min(...bads) : hi;
 		for (const t of tested) {
-			if (t.verdict === "good" && t.index > newHi) flaky.push(`${t.candidate.artifactId} passed although the older ${candidates[newHi].artifactId} failed (round ${round})`);
+			if (t.verdict === "good" && t.index > newHi) flaky.push(`${t.candidate.artifactId} passed although the older ${candidates[newHi].artifactId} failed (round ${round}: flaky, or fixed again later)`);
 		}
 		const goods = tested.filter((t) => t.verdict === "good" && t.index < newHi).map((t) => t.index);
 		lo = Math.max(lo, ...goods);

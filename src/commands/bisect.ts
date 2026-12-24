@@ -38,12 +38,13 @@ export const BISECT_USAGE = `typetorch bisect --good <ref> --bad <ref> [--branch
 
   Each build runs the cloud test's harness in a Luau Execution task on the place's latest published version: LoadAsset,
   the kernel's mount checks, boot with a stub kernel, require Shared, then:
-    without --repro  run --seconds (default ${DEFAULT_BISECT_SECONDS}); any error makes the build bad
+    without --repro  run --seconds (default ${DEFAULT_BISECT_SECONDS}); any error after the load makes the build bad
     --repro <file>   your Luau instead of the plain run, as a function body; \`local ctx = ...\` gives
                      { tree, kernel, artifact, seconds }. Returning false or a string (why), throwing, or running past
-                     --seconds means bad; anything else good. Builds it couldn't run on (load or boot failed) are skipped.
-  A task that couldn't run is tried once more, then skipped; skipped builds can leave a short list as the answer. A
-  good build above a bad one is reported as flaky (the search follows the earliest bad).
+                     --seconds means bad; anything else good. Builds it couldn't run on (mount or boot failed) are skipped.
+  A build that can't be loaded is skipped; a task that couldn't run is tried once more, then skipped. Skipped builds
+  can leave a short list as the answer; if all of round 1 is skipped (a broken repro?) the bisect stops. A good build
+  above a bad one is reported (flaky, or fixed again later); the search follows the earliest bad.
   Prints each round, then the first bad build, the last good one and the git log between their commits.
   --branch    whose builds (default: the --bad build's branch)
   --dry-run   list the candidates and the round count; run nothing
