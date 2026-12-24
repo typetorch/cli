@@ -4,7 +4,8 @@
  *
  *   push          typetorch.json `notifications` (validated here with the contract's rules, config.ts) to the backend,
  *                 PUT /v1/notify/config with the admin API key; the backend validates again (authoritative) and audits
- *   templates     the kinds' template texts for the manual Creator Dashboard step (no API creates templates);
+ *   templates     the kinds' template texts for the Creator Dashboard step (or `typetorch infra`, which uses Roblox's
+ *                 Experimental notification-string API: listed with an API key, creating with one not yet proven);
  *                 `templates set <kind> <message_id>` writes the id into typetorch.json
  *   status        GET /v1/notify/status (+ GET /v1/notify/config compared with typetorch.json); halted kinds stand out
  *   test          POST /v1/notify/test { userId, kind, params?, data? }: one send now, bypassing the caps (marked test)
@@ -64,8 +65,9 @@ typetorch notify resume [<kind>]
   typetorch.json backend.url with ${ADMIN_TOKEN_VAR}.
   push        typetorch.json "notifications" (kinds, caps) to the backend, checked first with the same rules it uses
   templates   each kind's "text" (copy-ready), its {placeholders} and whether it has its "template" id yet, the Creator
-              Dashboard link and the steps: Roblox has no API that creates notification strings, so you paste each
-              text there once (Engagement -> Notifications) and give the message id back with
+              Dashboard link and the steps: paste each text there once (Engagement -> Notifications; or declare it in
+              typetorch.json "infra.notifications" and try \`typetorch infra apply\`: Roblox's Experimental
+              notification-string API, marked first-party only, creating with an API key untested) and give the message id back with
   templates set <kind> <message_id>   writes notifications.kinds.<kind>.template into typetorch.json (only that value
               changes in the file); then \`typetorch notify push\`
   status      what the backend has: on / paused, dry run, rate, keys (set or not, never shown), the queue, the last

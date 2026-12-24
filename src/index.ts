@@ -53,6 +53,7 @@ import { REMOTE_CLAUDE_USAGE, remoteClaudeCommand } from "./commands/remote-clau
 import { rollbackCommand, rollbackFlags } from "./commands/rollback.ts";
 import { MCP_USAGE, mcpServe } from "./commands/mcp.ts";
 import { NOTIFY_USAGE, notifyCommand, notifyFlags } from "./commands/notify.ts";
+import { INFRA_USAGE, infraCommand, infraFlags } from "./commands/infra.ts";
 import { SERVE_USAGE, serveCommand, serveFlags, STUDIO_USAGE, studioCommand, studioFlags } from "./commands/serve.ts";
 import { UPDATE_USAGE, updateCommandRun, updateFlags } from "./commands/update.ts";
 import { gameDirFor, redact, Settings, useSettings } from "./env.ts";
@@ -415,6 +416,12 @@ ${ROLLOUT_USAGE}`,
 		summary: "moved: typetorch backend setup",
 		usage: FLEET_USAGE,
 		hidden: true,
+	},
+	infra: {
+		flags: infraFlags,
+		run: (args) => infraCommand(args),
+		summary: "infrastructure as code: plan / apply products, passes, badges, localization, notification strings",
+		usage: INFRA_USAGE,
 	},
 	notify: {
 		flags: notifyFlags,
