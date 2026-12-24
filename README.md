@@ -93,7 +93,9 @@ By hand, a game repo has `typetorch.json` next to `default.project.json`:
   // optional: the place's backup build (see "Backup build"); these are the defaults
   "backup": { "refresh": "auto", "healthyHours": 3 },
   // optional: "goblox" (needs `bun add -d goblox`) | "rbxtsc"; unset: goblox when installed, else rbxtsc (see "Compiler")
-  "compiler": "goblox"
+  "compiler": "goblox",
+  // optional, test/dev places only: lets `typetorch preview` run Luau on a live Team Test server (see "Preview")
+  "preview": { "enabled": true }
 }
 ```
 
@@ -134,7 +136,7 @@ get an allowlisted environment without any key. Keys are never printed.
 | `OPENCLOUD_ASSETS_KEY` | payload uploads and moderation (`deploy`, `upload`); the cloud test (`test --cloud`, the prod gate); hot assets (`assets sync`, `assets status`); doctor's place check | `asset:read` (also on the place), `asset:write`; `universe.place.luau-execution-session:read` + `:write` for the cloud test, hot assets and doctor |
 | `OPENCLOUD_DEPLOY_KEY` | deploy messages and the shared seq (`deploy`, `rollback`, `promote`, `keys resign`); the signed settings record (`settings`, `access push`, `backend setup`, `keys rotate` / `resign`) | `universe-messaging-service:publish`; `universe-datastores.objects:read` (+ `:create` and `:update` to claim seqs, store the durable head and write the settings; see "The shared seq", "The durable head" and "Settings"). No `universe:write` / `universe:read`: nothing is kept in ConfigService since CLI 0.8 / kernel 0.3.8 |
 | `OPENCLOUD_PLACE_KEY` | `kernel deploy`, `kernel restore` (manual only) | `universe.place.luau-execution-session:read` + `:write` (the default luau engine: Luau Execution tasks patch and save the place) and `asset:read` (place versions); `universe.place:write` only to publish files (`--place-file`, `kernel restore <file>`, `--replace-place`). **Roblox has no API-key route for downloading place files**: Asset Delivery needs `legacy-asset:manage`, which can't be granted to API keys, and `universe.place:read` shipped but only covers the place version history (`/place-version-history-api/v1/{placeId}/history`, `/contributors`; a key limited to one experience even gets 403 "Scope must be configured to allow all resources" there) |
-| `OPENCLOUD_GAMESERVERS_KEY` | Team Test servers through Roblox's Game Server API (`gameservers.ts`: the swap rehearsal, bisect, twin) | `universe.place.luau-execution-session:read` + `:write` and edit access to the universe; optional: else the assets key. Only TEAM_TEST servers are ever started with it (they forward no scopes; Team Create servers would) |
+| `OPENCLOUD_GAMESERVERS_KEY` | Team Test servers through Roblox's Game Server API (`gameservers.ts`: the swap rehearsal, bisect, twin, preview) | `universe.place.luau-execution-session:read` + `:write` and edit access to the universe; optional: else the assets key. Only TEAM_TEST servers are ever started with it (they forward no scopes; Team Create servers would) |
 | `OPENCLOUD_API_KEY` | any job without its own key | all of the above |
 | `TYPETORCH_API_KEY` | the backend's **fleet API key** (write-only: game servers send data with it; role `fleet` on the backend). You don't make it: `backend setup` creates it with the admin API key (named `fleet.u<universeId>.<time>`), writes it into the settings record (game servers post heartbeats, events and errors with it) and saves it here; the CLI posts alerts and chart marks with it. Set by hand only for a backend too old for API keys. `backend setup --new-key` rotates it (see "Fleet"). **Since CLI 0.9 never a Roblox key**: a value that is the same as an Open Cloud variable is refused | - |
 | `TYPETORCH_ADMIN_TOKEN` | the backend's **admin API key** (your CLI; role `admin` on the backend). On the server the same variable is the first-start / recovery admin key; `typetorch init` generates it. Used for `servers`, `report`, `alerts`, `--wait`, `backend setup` (it creates the fleet API key and adds typetorch.json's owners as users), `notify`, `experiment list`, `apikeys`, `roles`, `users`, `backend migrate`; never goes into the record, and never into an MCP server or agent (give those an API key with the `viewer` role) | - |
@@ -248,6 +250,7 @@ show whether signing is ready, with placeholders instead of real signatures. Any
 | `typetorch rollback [--branch] [--to <commit\|artifactId\|assetId\|#seq>] [--force] [--force-data] [--dry-run] [--message <text>] [--propose] [--test] [--wait [s]]` | point the branch at an earlier, already approved asset (no build or upload) and tell its servers; chooses from the live history (the DataStore heads and deployments plus this machine's log); no cloud test unless `--test` (it is an earlier build) |
 | `typetorch deployments [--branch] [--limit n]` | deployment history with git identity; `*` = each branch's live head; lists uploads that never went out |
 | `typetorch join-url --branch <b> [--asset id] [--web]` | a `roblox://` link (Win+R) that puts a dev straight on a new reserved server of that branch (framework 0.7.8+ in the build the landing server runs); `--web` = the roblox.com start link |
+| `typetorch preview <branch> [--keep <min>] [--detach] [--no-logs]` / `preview exec [code\|-f file] [--server <jobId>] [--timeout <s>]` / `logs [--since n] [--all]` / `list` / `stop [jobId\|--all]` | a live Team Test server running the branch, for you or an agent to run Luau on (one-shot or a REPL); stopped on exit, Ctrl-C or after `--keep` idle minutes. Test/dev places only (`"preview": { "enabled": true }`); see "Preview" |
 | `typetorch branch ls` | branches (the kernel's DataStore heads and this machine's log), channels, heads, signed or not, live servers per branch; warns from 28 of the kernel's 32 stored branches |
 | `typetorch branch rm <branch>` | removes a dev branch's head from the DataStore heads (y/N or `--yes`; `--dry-run`). Refuses the default and prod-channel branches, a branch live servers run (the fleet API; without it only with `--force`), and a head that changed meanwhile. Servers' MemoryStore copy keeps it until it expires (up to 45 days) |
 | `typetorch settings status` / `get [field\|game.<key>]` / `set game.<key> <json\|->` / `unset <field>` / `push` | the signed settings record (see "Settings"); `push` writes `defaultBranch`, `channels` and dev access from typetorch.json. `--dry-run`, `--force`, `--no-ping` |
@@ -290,7 +293,7 @@ show whether signing is ready, with placeholders instead of real signatures. Any
 | `typetorch studio status` / `reconnect [--anyway] [--target <id\|edit>]` / `play [--run]` / `stop` / `logs [--since <seq>] [--limit <n>] [--follow]` | drives the Studio the plugin attached: its sync state / resync from scratch / start / end a playtest / Studio's Output. `--timeout <s>`: how long to wait for Studio (default 20) |
 | `typetorch studio install-plugin [--from <dir>]` | builds the TypeTorch Studio plugin (the game's devDependency `@typetorch/studio-plugin`, or `--from` a checkout) with Rojo into Studio's plugins folder as `TypeTorchSync.rbxm` |
 | `typetorch assets types [--out <file>]` | writes `src/shared/assets.gen.ts`: the hot asset keys with their classes and a `HotAssetKey` type (sync refreshes it once it exists) |
-| `typetorch mcp` | an MCP server on stdio with `serve` and `studio` as tools, for agents |
+| `typetorch mcp` | an MCP server on stdio with `serve`, `studio` and `preview` as tools, for agents |
 | `typetorch migrate --from flamework [--dry-run] [--net compat\|native] [--report <file>] [--allow-dirty]` | the mechanical part of moving a Flamework 1.x game (see "Migrating from Flamework"); local only, no keys |
 | `typetorch update [<version>] [--check] [--yes]` | updates this CLI to the newest `@typetorch/cli` on npm (or `<version>`) the way it was installed: in the game's `package.json` with its package manager (bun, pnpm, yarn or npm, from the lockfile; a devDependency stays one), or globally (`npm i -g`, `bun add -g`, pnpm, yarn). Asks y/N first (`--yes` skips; without a terminal it prints the command). npx needs nothing (`npx @typetorch/cli@latest`); a git checkout gets the `git pull` to run. `--check` only shows the versions and the command. After any other command at a terminal, the CLI checks npm at most once a day (1.5 s timeout, cached in `~/.typetorch/update-check.json`) and, when a newer version is out, asks once whether to update now; after a no it reminds once a day. Never in CI, `--json` or non-interactive runs; `TYPETORCH_UPDATE_CHECK=off` turns it off |
 | `typetorch doctor [--show-ok]` | prints the **Config** section (every value the CLI reads and where it came from: typetorch.json, the game repo's `.env`, the environment, the settings record; secrets only as set / unset), then checks the runtime, bun, zstd, git, rojo 7.7.x, the compiler (goblox or rbxtsc and why; a warning when goblox is selected and the tsconfig lists a JS plugin other than `@typetorch/transformer`, which goblox ignores; with rbxtsc it suggests `bun add -d goblox`), roblox-ts, `typetorch.json`, the env file, each job's key, the approval policy, the state dir, the health window per channel and the auto-rollback threshold, the signing keys (key files vs typetorch.json, the key asset, the place; the place and the key asset's content through one Luau Execution task with the assets key; the same task warns when the place still holds `ServerStorage.TypeTorchDev`, the Studio local payload folder that live servers ignore), the backend (typetorch.json `backend.url` with your keys: url, `/healthz`, the fleet API key's and the admin API key's roles; the record's own backend section; a stale tunnel or a wrong key is a FAIL with the fix), whether typetorch.json's owners are backend users (else: run `backend setup`), **live servers** (FAIL when the published place has the kernel, the default branch has no verified head in the DataStore heads or the kernel's BootstrapHeads, and the place has no backup build: kernel 0.3.6+ then moves every player out after 15 s and kicks after 3 bounces; the fix names the git branch mapped to the default branch and `kernel restore --version <n>`), **old game build** (warn when a roblox-ts build such as `ServerScriptService.TS` or `ReplicatedStorage.rbxts_include` runs next to the kernel), and probes each key's scopes with harmless calls. Only problems and info lines print; `--show-ok` lists the passed checks too (`--json` always has every check) |
@@ -775,7 +778,8 @@ instead if you don't want the devDependency.
   or the Roblox Studio MCP's `execute_luau`) makes the plugin reconnect:
   `game:GetService("ServerStorage"):SetAttribute("TypeTorchReconnect", os.time())`.
 - **MCP.** `typetorch mcp` serves the same as tools over stdio (`serve_status`, `serve_start`, `serve_stop`,
-  `serve_logs`, `studio_logs`, `studio_reconnect`, `studio_play`, `studio_stop`). Claude Code, from the game repo:
+  `serve_logs`, `studio_logs`, `studio_reconnect`, `studio_play`, `studio_stop`, and the `preview_*` tools of
+  "Preview"). Claude Code, from the game repo:
   `claude mcp add typetorch -- bunx typetorch mcp`.
 - **Studios on other machines** (`serve --remote`). Every project's serve on a PC shares one **serve hub**: one
   gateway on `127.0.0.1:34890` (`--remote-port`) and one tunnel to it, so someone else's Studio can attach over the
@@ -1009,6 +1013,45 @@ Why Luau Execution and not Team Test servers (checked live 2026-12-24): Game Ser
 calling thread is sandboxed"), and the place's kernel boots its live head in those servers. Luau Execution's 5 task
 creations a minute are the same 5 at a time. Nothing is started that needs stopping; after Ctrl+C the open tasks end
 at their own timeout (`--seconds` + 90 s).
+
+### Preview: a live server to run Luau on
+
+`typetorch preview <branch>` starts one **Team Test** server of the place through the Game Server API (no players, no
+Studio; about 10-20 s), waits until the place's kernel booted its generation, and prints the JobId. While it runs it
+keeps the server alive (a log poll every 15 s, or a `return 1` ping every 75 s with `--no-logs`, so Roblox's 3-minute
+idle stop doesn't fire) and prints the server's log. It **stops the server** on Ctrl-C, on exit, after `--keep`
+minutes (default 10, max 120) without an `exec`, or when `preview stop` ran elsewhere. `--detach` starts it and returns:
+Roblox then stops it about 3 minutes after the last task.
+
+`typetorch preview exec` runs Luau on it (the newest preview of the place, or `--server <jobId prefix>`):
+
+- `preview exec 'print(#workspace:GetChildren())'`, or `-f file.luau`: one task, about 3 s. Prints, warnings and errors
+  in order, then the returned values (`= 8, "Workspace", {"a":1}`; Instances as `Instance(Class) Full.Name`, other
+  datatypes as `Vector3(1, 2, 3)`). A one-line expression returns its value without `return`. Errors come back with
+  their line in your code (`exec:2: ...`) and the traceback; exit code 1. `--json`: one object
+  (`{ ok, returns, output: [{kind, text}], error?, traceback?, ms }`).
+- `preview exec` without code: a **REPL** (history in the state dir, multiline input: an open `function`/`if`/`{` asks
+  for more; `.logs`, `.help`, `.exit`). Piped stdin works too: each entry is echoed and run, exit code 1 if any failed.
+- Each entry is its **own task**: tasks are sandboxed (no `_G`/`shared`, no `require` of the game's modules, they can't
+  call functions another task made), so locals end with the entry. `vars.name = value` keeps a JSON value or an
+  Instance between entries (`vars.keys()` lists them; stored on `ServerStorage.TypeTorchPreview.Vars`).
+
+`preview logs [--since n]` reads the server's log (a ring of its last 500 lines, the kernel's boot lines included),
+`preview list` the previews this machine started that still run, `preview stop [jobId|--all]` stops them.
+
+**Which build runs.** For now only the place's default branch: the kernel boots it on a Team Test server as on a
+reserved server, so the preview runs exactly the live head (artifact, kernel commit and place version are printed).
+Other branches are refused before a server starts: moving the kernel to another branch needs its signed-ticket swap
+(kernel 0.5.11's rehearsal box, typetorch/kernel#24 and typetorch/cli#59: merged but not wired into preview yet; `PreviewService.bootBranch` is where it slots in), and loading
+the branch with a stub kernel inside a task doesn't work there (a task can't `require` the modules it loads).
+
+**Safety.** Off unless the place's typetorch.json has `"preview": { "enabled": true }`: a Team Test server uses the
+place's real DataStores and MemoryStores and runs any Luau you send, so turn it on for a test/dev place only, never
+for a production game. Only TEAM_TEST servers are started (`OPENCLOUD_GAMESERVERS_KEY`, else the assets key).
+
+**Agents.** `typetorch mcp` has `preview_start { branch, keepMinutes? }`, `preview_exec { code, server?,
+timeoutSeconds? }`, `preview_logs { server?, since?, limit? }` and `preview_stop { server? }`. The MCP server keeps the
+servers it started alive until they are idle for `keepMinutes`, and stops all of them when it exits.
 
 ### Fleet: servers, reports, alerts, --wait and automatic rollback
 
