@@ -1159,9 +1159,10 @@ typetorch hotfix draft --latest        # or: typetorch hotfix draft <alert id> /
 commit (from the local deploy log; else HEAD), writes the evidence to `.typetorch/hotfix/<id>/evidence.md` (secret-looking
 runs removed, control and bidi characters dropped, every error text cut short and fenced as data), and starts **your
 local Claude Code** (`claude` on PATH; TypeTorch never installs it) on `claude-opus-5-5` (`--model` to change) in its
-asking permission mode (`manual`): every file edit and shell command waits for your yes, `typetorch deploy` /
-`approve` / `keys` / `kernel` / `upload` / `rollback` and `git push` are on its deny list, and `.env`, key files and
-`.typetorch/` can't be read or written. It writes the fix and a test and commits.
+asking permission mode (`manual`): it asks before file edits and shell commands (except what your own Claude Code
+settings already allow), `typetorch deploy` / `approve` / `keys` / `kernel` / `upload` / `rollback` and `git push` are
+on its deny list, `.env` and key files can't be read or written, and the state dir (`.typetorch/`: proposals, the
+draft's records) can be read but not written. It writes the fix and a test and commits.
 The session runs without the TypeTorch secrets in its environment and with `TYPETORCH_AGENT` set: under it the CLI
 refuses deploy, approve, reject, upload, promote, rollback, keys, kernel, access, settings, twin, bisect, hotfix and
 `preview` and the other commands that publish or change the game, and never counts as a person at a terminal.

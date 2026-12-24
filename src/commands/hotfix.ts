@@ -61,7 +61,7 @@ typetorch hotfix dismiss <draft id> [--reason <text>]
            4. --bisect: typetorch bisect from the build before it; --twin: typetorch twin of the server that logged the
               top error most; their output goes into the evidence;
            5. starts your local Claude Code (claude on PATH; never installed by TypeTorch) on ${HOTFIX_MODEL} (--model to
-              change), in its asking mode: every edit and shell command waits for your yes. It writes the fix and a test and commits on the
+              change), in its asking mode: it asks before edits and shell commands (except what your Claude Code settings already allow). It writes the fix and a test and commits on the
               branch. It runs without the TypeTorch secrets and with TYPETORCH_AGENT set, so the CLI refuses deploy,
               approve, keys, kernel, upload, rollback and the like inside it;
            6. after you exit Claude Code: the commits, y/N, then typetorch deploy --propose --test (build, upload, the cloud
@@ -102,6 +102,7 @@ export function defaultDeps(proj: Project, passthrough: string[] = []): HotfixRu
 		backend: backendOptions(proj, undefined, "hotfix drafts"),
 		root,
 		workDir: (id) => join(projectStateDir(proj), "hotfix", String(id)),
+		stateDir: projectStateDir(proj),
 		git: async (args) => {
 			const r = await capture(["git", ...args], root);
 			return { code: r.exitCode, stdout: r.stdout, stderr: r.stderr };
@@ -132,6 +133,7 @@ export function defaultDeps(proj: Project, passthrough: string[] = []): HotfixRu
 			}),
 		agentEnv: () => inheritedEnv(),
 		confirm: (q) => interaction().confirm(q),
+		canAsk: interaction().interactive,
 		out: (line) => info(line),
 		range: (artifact) => commitRange(proj, artifact),
 		secrets: settings().secrets(),

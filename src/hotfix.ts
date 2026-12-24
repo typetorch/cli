@@ -21,7 +21,7 @@
  * bidi characters), cut short, fenced, and never put in argv or the branch name.
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { adminRequest, BackendError, type BackendRequestOptions } from "./backend.ts";
 
 export const HOTFIX_MODEL = "claude-opus-5-5";
@@ -32,7 +32,12 @@ export const PROPOSED_BY = "hotfix/claude";
 export const EVIDENCE_FILE = "evidence.md";
 export const TOOL_OUTPUT_MAX = 12_000;
 /** Changed paths the review before the proposal points out (they change the build, the config or the tooling). */
-export const RISKY_PATH = /(^|\/)(package\.json|bun\.lockb?|typetorch[^/]*\.json|[^/]*\.project\.json|tsconfig[^/]*\.json|rokit\.toml|\.env[^/]*)$|(^|\/)(scripts|\.github|\.claude|\.typetorch)\//;
+export const RISKY_PATH = /(^|\/)(package\.json|bun\.lockb?|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bunfig\.toml|\.npmrc|typetorch[^/]*\.json|[^/]*\.project\.json|tsconfig[^/]*\.json|rokit\.toml|\.env[^/]*)$|(^|\/)(scripts|\.github|\.claude|\.husky|\.typetorch)\//;
+
+/** `git diff --name-status` lines (tab-separated, quotePath off): is any path in it a build / config / tooling path? */
+export function riskyLine(line: string): boolean {
+	return line.split("\t").slice(1).some((path) => RISKY_PATH.test(path));
+}
 const TEXT_MAX = 500;
 const STACK_MAX = 3000;
 
@@ -256,6 +261,8 @@ export interface LocalDraftState {
 	gitBranch: string;
 	base: string;
 	evidenceFile: string;
+	/** Claude Code was started for this draft: the y/N before the proposal is never skipped. */
+	agent?: boolean;
 }
 
 export function writeLocalState(dir: string, state: LocalDraftState): void {
@@ -304,15 +311,25 @@ Rules (the TypeTorch agent playbook):
 }
 
 /** Claude Code's argv: interactive (the developer watches and answers its permission prompts), Opus 5.5. */
-export function claudeArgs(prompt: string, model = HOTFIX_MODEL): string[] {
+export function claudeArgs(prompt: string, model = HOTFIX_MODEL, protect: { root: string; stateDir: string } = { root: ".", stateDir: "./.typetorch" }): string[] {
 	const denied = ["deploy", "approve", "reject", "keys", "kernel", "upload", "rollback", "promote", "pin", "access", "secrets", "settings", "apikeys"];
 	const tools = denied.flatMap((c) => [`Bash(typetorch ${c}:*)`, `Bash(tt ${c}:*)`, `Bash(bun run typetorch ${c}:*)`, `Bash(bunx typetorch ${c}:*)`, `Bash(npx typetorch ${c}:*)`]);
 	tools.push("Bash(git push:*)", "Bash(git checkout:*)", "Bash(git switch:*)", "Bash(npm install:*)", "Bash(bun add:*)", "Bash(curl:*)", "Bash(wget:*)");
-	// Secrets and the CLI's own records (proposals, the draft's base) are off limits to read or write.
-	for (const path of ["./.env", "./.env.*", "**/.env", "**/*.pem", "~/.config/typetorch/**", "./.typetorch/**"]) tools.push(`Read(${path})`, `Edit(${path})`, `Write(${path})`);
-	// "manual": Claude Code's asking mode (this CLI has no "default" choice): every edit and shell command waits for
-	// the developer's yes, whatever their own default mode is.
+	// Secrets: never read or written.
+	for (const path of ["./.env", "./.env.*", "**/.env", "**/.env.*", "**/*.pem", "~/.config/typetorch/**"]) tools.push(`Read(${path})`, `Edit(${path})`, `Write(${path})`);
+	// The CLI's own records (proposals, the draft's base, the evidence): readable, never written by the agent.
+	const state = statePattern(protect.root, protect.stateDir);
+	tools.push(`Edit(${state})`, `Write(${state})`);
+	// "manual": Claude Code's asking mode (this CLI has no "default" choice): edits and shell commands wait for the
+	// developer's yes (except what their own Claude Code settings already allow), whatever their default mode is.
 	return ["--model", model, "--permission-mode", "manual", "--disallowedTools", ...tools, "--", prompt];
+}
+
+/** A Claude Code path rule for everything under the state dir: ./rel/** inside the repo, //abs/** outside it. */
+export function statePattern(root: string, stateDir: string): string {
+	const rel = relative(resolve(root), resolve(root, stateDir)).split(sep).join("/");
+	if (rel && !rel.startsWith("..") && !isAbsolute(rel)) return `./${rel}/**`;
+	return `/${resolve(root, stateDir).split(sep).join("/")}/**`;
 }
 
 /** The deploy proposal's argv (after `typetorch`): always --propose, never approve. */
@@ -341,6 +358,8 @@ export interface HotfixRunDeps {
 	root: string;
 	/** Where the evidence file goes (inside the repo's state dir, so Claude Code can read it). */
 	workDir: (draftId: number) => string;
+	/** The CLI's state dir (the agent may read it, never write it). */
+	stateDir: string;
 	/** git, captured (argv after "git"). */
 	git: (args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
 	/** `claude` on PATH, or undefined. */
@@ -352,6 +371,8 @@ export interface HotfixRunDeps {
 	/** The environment for Claude Code (inheritedEnv: TypeTorch secrets removed). */
 	agentEnv: () => Record<string, string>;
 	confirm: (question: string) => Promise<boolean>;
+	/** A person can answer (stdin, stdout and stderr are terminals, no agent marker). */
+	canAsk: boolean;
 	out: (line: string) => void;
 	/** The commit range from the local deploy log. */
 	range: (artifact: string | null) => CommitRange;
@@ -399,7 +420,8 @@ export async function runHotfixDraft(d: HotfixRunDeps, o: HotfixRunOptions): Pro
 	if (o.resume) {
 		const local = readLocalState(d.workDir(draft.id));
 		if (!local) throw new Error(`--resume: no local state for draft ${draft.id} (${d.workDir(draft.id)}): run typetorch hotfix draft without --resume first`);
-		return finishDraft(d, o, draft, local.gitBranch, local.base, local.evidenceFile, false);
+		if (local.agent === true && !d.canAsk) throw new Error("--resume: Claude Code wrote this branch, so a person answers the y/N before the proposal: run it at a terminal");
+		return finishDraft(d, o, draft, local.gitBranch, local.base, local.evidenceFile, local.agent === true);
 	}
 	const range = d.range(draft.artifact);
 	const gitBranch = branchName(draft);
@@ -424,7 +446,7 @@ export async function runHotfixDraft(d: HotfixRunDeps, o: HotfixRunOptions): Pro
 	if (o.bisect) d.out(`  ${step++}. typetorch bisect --good ${range.goodArtifact ?? "?"} --bad ${draft.artifact ?? "?"} (output into the evidence)`);
 	const twinJob = top?.jobs[0]?.job;
 	if (o.twin) d.out(`  ${step++}. typetorch twin ${twinJob ?? "?"} (a Team Test copy of the server that logged it most; output into the evidence)`);
-	if (o.agent) d.out(`  ${step++}. ${claude ? `Claude Code (${o.model ?? HOTFIX_MODEL}, asks before every edit and shell command) writes the fix + a test and commits on the branch` : "Claude Code isn't installed: you write the fix on the branch yourself"}`);
+	if (o.agent) d.out(`  ${step++}. ${claude ? `Claude Code (${o.model ?? HOTFIX_MODEL}, asks before edits and shell commands) writes the fix + a test and commits on the branch` : "Claude Code isn't installed: you write the fix on the branch yourself"}`);
 	else d.out(`  ${step++}. you write the fix on the branch (--no-agent), then run this again with --resume`);
 	d.out(`  ${step++}. after it exits: the commits, y/N, then typetorch deploy --propose${o.test ? " --test" : ""}${o.to ? ` --branch ${o.to}` : ""} (build, upload, cloud test, a PROPOSAL)`);
 	d.out("  nothing is approved, signed or published: a person approves the proposal with typetorch approve");
@@ -458,10 +480,11 @@ export async function runHotfixDraft(d: HotfixRunDeps, o: HotfixRunOptions): Pro
 	if (extra.length) evidenceFile = writeEvidence(dir, evidenceMarkdown(draft, range, extra, secrets));
 
 	if (o.agent && claude) {
+		writeLocalState(dir, { draftId: draft.id, alertId: draft.alertId, gitBranch, base, evidenceFile, agent: true });
 		const env = { ...d.agentEnv(), [AGENT_VAR]: AGENT_VALUE };
 		const prompt = agentPrompt({ draftId: draft.id, evidenceFile, gitBranch, base });
 		d.out(`starting Claude Code (${o.model ?? HOTFIX_MODEL}) on ${gitBranch}; exit it when the fix is committed`);
-		const code = await d.interactive(claude, claudeArgs(prompt, o.model ?? HOTFIX_MODEL), env);
+		const code = await d.interactive(claude, claudeArgs(prompt, o.model ?? HOTFIX_MODEL, { root: d.root, stateDir: d.stateDir }), env);
 		if (code !== 0) d.out(`Claude Code exited with ${code}`);
 	} else {
 		d.out(`branch ${gitBranch} and ${evidenceFile} are ready: commit the fix, then run typetorch hotfix draft --draft ${draft.id} --resume`);
@@ -488,11 +511,11 @@ export async function finishDraft(d: HotfixRunDeps, o: HotfixRunOptions, draft: 
 		d.out(`${gitBranch} has uncommitted changes: commit or drop them, then run typetorch hotfix draft --draft ${draft.id} --resume`);
 		return { draft, gitBranch, ...(evidenceFile ? { evidenceFile } : {}), stopped: "uncommitted changes" };
 	}
-	const files = (await d.git(["diff", "--name-status", `${base}..HEAD`])).stdout.trim();
+	const files = (await d.git(["-c", "core.quotePath=false", "diff", "--name-status", `${base}..HEAD`])).stdout.trim();
 	d.out(`commits on ${gitBranch}:`);
 	for (const line of log.split("\n")) d.out(`  ${cleanText(line, 200)}`);
 	d.out("files:");
-	for (const line of files.split("\n").filter(Boolean)) d.out(`  ${cleanText(line, 200).replace(/\s+/g, " ")}${RISKY_PATH.test(line.split(/\s+/).at(-1) ?? "") ? "   <- build / config / tooling: read it" : ""}`);
+	for (const line of files.split("\n").filter(Boolean)) d.out(`  ${cleanText(line, 200).replace(/\s+/g, " ")}${riskyLine(line) ? "   <- build / config / tooling: read it" : ""}`);
 	d.out("review the diff (git diff " + base + "..HEAD) before you go on.");
 	// After an agent wrote the code, a person always answers this one (--yes doesn't skip it).
 	if ((agentRan || !o.yes) && !(await d.confirm(`Build, cloud-test and PROPOSE this as a deploy${o.to ? ` to ${o.to}` : ""} (nothing is published)?`))) {

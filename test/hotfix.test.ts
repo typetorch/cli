@@ -19,6 +19,8 @@ import {
 	evidenceMarkdown,
 	HOTFIX_MODEL,
 	proposalFromOutput,
+	riskyLine,
+	statePattern,
 	proposeArgs,
 	readLocalState,
 	runHotfixDraft,
@@ -118,6 +120,10 @@ describe("the evidence and the agent's inputs", () => {
 		expect(args[args.indexOf("--permission-mode") + 1]).toBe("manual");
 		expect(args).toContain("Read(./.env)");
 		expect(args).toContain("Edit(./.typetorch/**)");
+		// The agent can read its evidence (under the state dir): no Read rule covers the state dir.
+		expect(args.some((a) => a.startsWith("Read(") && a.includes("typetorch/**") && !a.includes(".config"))).toBe(false);
+		expect(statePattern("/r", "/elsewhere/state")).toBe("//elsewhere/state/**");
+		expect(statePattern("/r", "/r/.typetorch")).toBe("./.typetorch/**");
 		expect(args).toContain("Bash(typetorch deploy:*)");
 		expect(args).toContain("Bash(typetorch approve:*)");
 		expect(args.at(-1)).toBe(prompt);
@@ -134,6 +140,10 @@ describe("the evidence and the agent's inputs", () => {
 		expect(a[a.indexOf("--message") + 1]!.length).toBeLessThan(220);
 		expect(proposalFromOutput('noise\n{"proposal":{"id":"0123abcd","branch":"hotfix-41-b42-abcdef1"},"approve":"typetorch approve 0123abcd"}\n')).toEqual({ id: "0123abcd", branch: "hotfix-41-b42-abcdef1" });
 		expect(proposalFromOutput("not json")).toBeUndefined();
+		expect(riskyLine("M\tsrc/a.ts")).toBe(false);
+		expect(riskyLine("M\tscripts/a b.ts")).toBe(true);
+		expect(riskyLine("R100\tpackage.json\tsrc/x.json")).toBe(true);
+		expect(riskyLine("A\t.npmrc")).toBe(true);
 	});
 
 	test("cleanText cuts and cleans", () => {
@@ -207,6 +217,8 @@ git commit -q -m "Guard a missing Humanoid in hit()"
 			backend: { url: "https://backend.example.invalid", adminToken: SECRET, fetch: fakeFetch },
 			root: repo,
 			workDir: (id) => join(repo, ".typetorch", "hotfix", String(id)),
+			stateDir: join(repo, ".typetorch"),
+			canAsk: false,
 			git: async (args) => {
 				const r = git(args);
 				return { code: r.status ?? 1, stdout: r.stdout, stderr: r.stderr };
@@ -279,6 +291,15 @@ git commit -q -m "Guard a missing Humanoid in hit()"
 		expect(asked[0]).toContain("PROPOSE");
 		expect(r.stopped).toBe("declined before the proposal");
 		expect(selfCalls).toEqual([]);
+	});
+
+	test("--resume after an agent run needs a terminal and still asks", async () => {
+		expect(readLocalState(join(repo, ".typetorch", "hotfix", "3"))?.agent).toBe(true);
+		await expect(runHotfixDraft(deps([true]), { draftId: 3, agent: true, test: true, yes: true, dryRun: false, resume: true })).rejects.toThrow("run it at a terminal");
+		const asked: string[] = [];
+		const r = await runHotfixDraft({ ...deps(), canAsk: true, confirm: async (q) => (asked.push(q), false) }, { draftId: 3, agent: true, test: true, yes: true, dryRun: false, resume: true });
+		expect(asked).toHaveLength(1);
+		expect(r.stopped).toBe("declined before the proposal");
 	});
 
 	test("a dirty tree or an existing branch stops before anything", async () => {
