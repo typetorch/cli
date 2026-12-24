@@ -217,7 +217,7 @@ interface Call {
 }
 
 /** A small fake Roblox: products and passes in memory, badges public, the localization table, notification strings. */
-function fakeRoblox(options: { failCreate?: string; translationRefused?: boolean; badgeQuota?: number } = {}) {
+function fakeRoblox(options: { failCreate?: string; translationRefused?: boolean; badgeQuota?: number; entries?: unknown[] } = {}) {
 	const calls: Call[] = [];
 	const products: any[] = [];
 	const passes: any[] = [];
@@ -250,7 +250,7 @@ function fakeRoblox(options: { failCreate?: string; translationRefused?: boolean
 		if (url === `https://badges.roblox.com/v1/universes/${U}/free-badges-quota`) return json(200, options.badgeQuota ?? 5);
 		if (method === "POST" && url.endsWith(`/legacy-badges/v1/universes/${U}/badges`)) return json(200, { id: nextId++ });
 		if (url.includes("/autolocalizationtable")) return json(200, { autoLocalizationTableId: "c8eaf87e-82b4-497d-95bc-174728e21564" });
-		if (method === "GET" && url.includes("/localization-table/tables/") && url.includes("/entries")) return json(200, { data: [], nextPageCursor: null });
+		if (method === "GET" && url.includes("/localization-table/tables/") && url.includes("/entries")) return json(200, { data: options.entries ?? [], nextPageCursor: null });
 		if (method === "PATCH" && url.includes("/localization-table/tables/")) {
 			const failed = options.translationRefused ? call.json.entries.filter((e: any) => e.translations?.length).map((e: any) => ({ error: { errorMessage: "LocalizationTargetNotSupported" }, identifier: e.identifier, translations: e.translations })) : [];
 			return json(200, { failedEntriesAndTranslations: failed, modifiedEntriesAndTranslations: [] });
@@ -297,6 +297,29 @@ describe("applyInfra", () => {
 		expect(lock.localization).toEqual({ tableId: "c8eaf87e-82b4-497d-95bc-174728e21564", entries: [entryId("hi", "")] }); // the entry exists
 		expect(result.failed.map((f) => f.error).join()).toContain("add it in Creator Hub > Localization > Languages");
 		expect(lock.badges.win).toBeGreaterThan(0);
+	});
+
+	test("an entry first seen at apply (no table id at plan time) is never duplicated or claimed; a refused translation claims nothing", async () => {
+		const foreign = { identifier: { key: "hi", context: "", source: "Not ours" }, translations: [] };
+		const { calls } = fakeRoblox({ entries: [foreign] });
+		const api = new InfraApi(new OpenCloud(FAKE_KEY), U);
+		const infra: InfraConfig = { localization: { entries: { hi: { source: "Hi" } } } };
+		const lock = emptyLock(U);
+		const live = await (await import("../src/infra")).readLive(api, infra, lock);
+		expect(live.entries).toBeUndefined(); // plan didn't look the table up
+		const changes = planInfra({ infra, lock, branch: "prod", prune: true, live });
+		const result = await applyInfra({ api, changes, lock, paymentSourceType: 1, save: () => {} });
+		expect(result.failed[0].error).toContain("infra didn't make");
+		expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+		expect(lock.localization.entries).toEqual([]);
+		// Same source, not ours, translation refused: nothing was written, so nothing is claimed.
+		fakeRoblox({ entries: [{ identifier: { key: "hi", context: "", source: "Hi" }, translations: [] }], translationRefused: true });
+		const lock2 = emptyLock(U);
+		const infra2: InfraConfig = { localization: { entries: { hi: { source: "Hi", translations: { tr: "Selam" } } } } };
+		const changes2 = planInfra({ infra: infra2, lock: lock2, branch: "prod", prune: false, live: await (await import("../src/infra")).readLive(api, infra2, lock2) });
+		const result2 = await applyInfra({ api, changes: changes2, lock: lock2, paymentSourceType: 1, save: () => {} });
+		expect(result2.failed).toHaveLength(1);
+		expect(lock2.localization.entries).toEqual([]);
 	});
 
 	test("the configured table id is the one apply writes to (no lookup)", async () => {

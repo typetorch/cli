@@ -855,6 +855,19 @@ export async function applyInfra(input: { api: InfraApi; changes: Change[]; lock
 				touched.push({ change, id, isNew: false });
 				continue;
 			}
+			// The plan may not have seen the table (no table id yet): re-check against what is really there. Another
+			// source under this (key, context) that the plan didn't name is never duplicated, claimed or deleted.
+			const unexpected = group.filter((e) => e.source !== d.source && !(d.deleteSources ?? []).includes(e.source));
+			if (unexpected.length) {
+				const managed = lock.localization.entries.includes(id);
+				result.failed.push({
+					change,
+					error: managed
+						? `the table has "${d.key}" with another source ("${unexpected[0].source}"): Roblox keys entries by source, so this replaces the entry; run with --prune to do it`
+						: `the table already has "${d.key}" with another source ("${unexpected[0].source}") that infra didn't make: change or delete it in Creator Hub first`,
+				});
+				continue;
+			}
 			const current = group.find((e) => e.source === d.source);
 			if (!current) structure.push({ identifier: { key: d.key, context: d.context, source: d.source! }, translations: [] });
 			const translations = Object.entries(d.translations ?? {})
@@ -874,11 +887,15 @@ export async function applyInfra(input: { api: InfraApi; changes: Change[]; lock
 			for (const { change } of touched) result.failed.push({ change, error: applyErrorWords("localization", error) });
 			return result;
 		}
-		// Step 1 went through: record it before the translations, so a failure there loses nothing.
-		for (const { change, id } of touched) {
+		// Step 1 went through: record what it made or removed before the translations, so a failure there loses nothing.
+		// An entry that already existed is claimed only once a write to it succeeds (below).
+		const claim = (id: string) => {
+			if (!lock.localization.entries.includes(id)) lock.localization.entries.push(id);
+		};
+		for (const { change, id, isNew } of touched) {
 			if (failedEntry.has(id)) continue;
 			if (change.action === "prune") lock.localization.entries = lock.localization.entries.filter((e) => e !== id);
-			else if (!lock.localization.entries.includes(id)) lock.localization.entries.push(id);
+			else if (isNew) claim(id);
 		}
 		save(lock);
 		const sendTranslations = translationsOut.filter((t) => !failedEntry.has(entryId(t.identifier.key, t.identifier.context)));
@@ -891,11 +908,15 @@ export async function applyInfra(input: { api: InfraApi; changes: Change[]; lock
 		const translated = new Set(sendTranslations.map((t) => entryId(t.identifier.key, t.identifier.context)));
 		for (const { change, id, isNew } of touched) {
 			const failure = failedEntry.get(id) ?? failedTranslation.get(id) ?? (translationError && translated.has(id) ? translationError : undefined);
-			if (!failure) result.done.push(change);
+			if (!failure) {
+				if (change.action !== "prune") claim(id);
+				result.done.push(change);
+			}
 			else if (failedEntry.has(id)) result.failed.push({ change, error: failure });
 			// The entry exists (made now or before): infra manages it from here, even when a translation was refused.
 			else result.failed.push({ change, error: `${isNew ? "the entry was added, but " : ""}${failure}` });
 		}
+		save(lock);
 	}
 	return result;
 }
