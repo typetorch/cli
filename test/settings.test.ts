@@ -139,6 +139,20 @@ describe("writes", () => {
 		const resigned = await writeSettings(cloud.oc, 42, signer, (body) => body, { now: AT, resign: true });
 		expect(resigned).toMatchObject({ outcome: "written", seq: 3 });
 	});
+	test("alsoTrust: a record an old (still trusted) main key signed is re-signed with its fields kept (keys rotate after both keys changed)", async () => {
+		const old = newSigner();
+		const fresh = newSigner();
+		const cloud = fakeDataStoreCloud({ settings: signSettings(old, 8, "x", { game: { a: 1 } }) });
+		expect((await writeSettings(cloud.oc, 42, fresh, (body) => body, { resign: true })).untrusted).toBe(true);
+		const wrongKey = await writeSettings(cloud.oc, 42, fresh, (body) => body, { resign: true, alsoTrust: [newSigner().main.publicKey] });
+		expect(wrongKey.untrusted).toBe(true);
+		// The old FALLBACK key isn't enough: only a trusted main key's sig vouches.
+		const fallbackOnly = await writeSettings(cloud.oc, 42, fresh, (body) => body, { resign: true, alsoTrust: [old.fallback.publicKey] });
+		expect(fallbackOnly.untrusted).toBe(true);
+		const resigned = await writeSettings(cloud.oc, 42, fresh, (body) => body, { resign: true, alsoTrust: [old.main.publicKey] });
+		expect(resigned).toMatchObject({ outcome: "written", seq: 9, after: { game: { a: 1 } } });
+		expect(verifySettingsRecord(cloud.values.settings as SettingsRecord, { main: fresh.main.publicKey })).toBe("sig");
+	});
 	test("a record other keys signed, or junk, is refused; --force replaces it", async () => {
 		const mine = newSigner();
 		const theirs = newSigner();

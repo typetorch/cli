@@ -591,6 +591,11 @@ export interface WriteSettingsOptions {
 	force?: boolean;
 	/** Re-sign with a new seq even when nothing changed (`keys rotate`). */
 	resign?: boolean;
+	/**
+	 * More main keys whose `sig` makes the stored record ours (`keys rotate`: the old main key, still trusted by the key
+	 * asset, after the key file moved to the new one; needed when the fallback was replaced too, so sigF can't vouch).
+	 */
+	alsoTrust?: readonly string[];
 	now?: () => Date;
 }
 
@@ -614,7 +619,10 @@ export async function writeSettings(
 		if (value !== undefined) {
 			const parsed = parseRecord(value);
 			if (parsed.record && parsed.body) {
-				const by = verifySettingsRecord(parsed.record, { main: signer.main.publicKey, fallback: signer.fallback.publicKey });
+				const record = parsed.record;
+				const by =
+					verifySettingsRecord(record, { main: signer.main.publicKey, fallback: signer.fallback.publicKey }) ??
+					((options.alsoTrust ?? []).some((key) => verifySettingsRecord(record, { main: key }) === "sig") ? "sig" : undefined);
 				if (!by && !options.force) {
 					refusal = "the stored settings record isn't signed by your keys (neither sig with your main key nor sigF with your fallback key); if you lost both keys, or game code wrote it, run again with --force to replace it (its fields are dropped)";
 					result.untrusted = true;

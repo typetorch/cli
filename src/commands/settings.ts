@@ -76,6 +76,8 @@ export interface ChangeSettingsInput {
 	force?: boolean;
 	/** Re-sign with a new seq even when nothing changed (keys rotate / resign). */
 	resign?: boolean;
+	/** More main keys that vouch for the stored record (writeSettings `alsoTrust`). */
+	alsoTrust?: readonly string[];
 	noPing?: boolean;
 	now?: () => Date;
 	/** The owner-list PUT to the backend (tests pass a fake). */
@@ -129,7 +131,7 @@ export async function changeSettings(input: ChangeSettingsInput): Promise<Change
 		}
 		return unchecked ? undefined : next;
 	};
-	const write = await writeSettings(input.oc, proj.config.universeId, input.signer, mutate, { force: input.force, resign: input.resign, now: input.now });
+	const write = await writeSettings(input.oc, proj.config.universeId, input.signer, mutate, { force: input.force, resign: input.resign, alsoTrust: input.alsoTrust, now: input.now });
 	if (unchecked) throw new Error(`${input.what}: internal error: this change writes settings.${unchecked} without checking its endpoint first (endpoints.ts); nothing was written`);
 	if (write.scopeMissing) throw new Error(`can't write the settings record: the deploy key needs ${DS_READ_SCOPE} and ${DS_WRITE_SCOPES} (${write.error})`);
 	if (write.error) throw new Error(`${input.what}: ${write.error}`);
