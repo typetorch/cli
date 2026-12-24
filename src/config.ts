@@ -153,6 +153,10 @@ export interface NotifyKindConfig {
 	allowTemplate?: boolean;
 	/** Outranks these kinds only within its last `withinHours` (off by default). */
 	beats?: { kinds: string[]; withinHours: number };
+	/** Hand sends to Roblox early with a scheduleTime (the player's usual hour); a rollback can cancel them. */
+	schedule?: boolean;
+	/** A "new update" kind: a deploy / promote of `branch` queues it for recent players, a rollback cancels it. */
+	release?: { branch: string; on?: ("deploy" | "promote")[]; seenWithinDays?: number; delayMinutes?: number; windowHours?: number };
 }
 
 export interface NotificationsConfig {
@@ -165,7 +169,8 @@ export interface NotificationsConfig {
 }
 
 const NOTIFY_TOP_KEYS = ["dailyCap", "quietAfterLeaveMinutes", "lapse", "unopenedBackoff", "kinds"];
-const NOTIFY_KIND_KEYS = ["text", "template", "priority", "repeat", "send", "perWeek", "maxWaitHours", "category", "allowTemplate", "beats"];
+const NOTIFY_KIND_KEYS = ["text", "template", "priority", "repeat", "send", "perWeek", "maxWaitHours", "category", "allowTemplate", "beats", "schedule", "release"];
+const NOTIFY_RELEASE_KEYS = ["branch", "on", "seenWithinDays", "delayMinutes", "windowHours"];
 
 /**
  * Validates typetorch.json "notifications" with the contract's rules (plans/29-contract.md "Config"; the backend's copy of
@@ -240,6 +245,23 @@ export function validateNotifications(raw: unknown): { notifications?: Notificat
 				if (!isRecord(beats) || !Array.isArray(beats.kinds) || !beats.kinds.every((k) => typeof k === "string" && NOTIFY_KIND_PATTERN.test(k)) || !isPositive(beats.withinHours)) {
 					errors.push(`${path(".beats")} must be { "kinds": ["<kind>", ...], "withinHours": <hours above 0> }`);
 				} else for (const key of Object.keys(beats)) if (key !== "kinds" && key !== "withinHours") errors.push(`${path(`.beats.${key}`)} is not a setting (kinds, withinHours)`);
+			}
+			if (kind.schedule !== undefined && typeof kind.schedule !== "boolean") errors.push(`${path(".schedule")} must be true or false`);
+			if (kind.release !== undefined) {
+				const rel = kind.release;
+				if (!isRecord(rel)) errors.push(`${path(".release")} must be { "branch": "<branch>", "on"?: ["promote"], "seenWithinDays"?, "delayMinutes"?, "windowHours"? }`);
+				else {
+					for (const key of Object.keys(rel)) if (!NOTIFY_RELEASE_KEYS.includes(key)) errors.push(`${path(`.release.${key}`)} is not a setting (${NOTIFY_RELEASE_KEYS.join(", ")})`);
+					if (typeof rel.branch !== "string" || !/^[A-Za-z0-9._/-]{1,64}$/.test(rel.branch)) errors.push(`${path(".release.branch")} must be a branch name (e.g. "prod")`);
+					if (rel.on !== undefined && !(Array.isArray(rel.on) && rel.on.length > 0 && rel.on.every((x) => x === "deploy" || x === "promote"))) errors.push(`${path(".release.on")} must be a list of "deploy", "promote"`);
+					if (rel.seenWithinDays !== undefined && !isInt(rel.seenWithinDays, 1, 365)) errors.push(`${path(".release.seenWithinDays")} must be a whole number from 1 to 365`);
+					if (rel.delayMinutes !== undefined && !isInt(rel.delayMinutes, 0, 1440)) errors.push(`${path(".release.delayMinutes")} must be a whole number from 0 to 1440`);
+					if (rel.windowHours !== undefined && !isInt(rel.windowHours, 2, 168)) errors.push(`${path(".release.windowHours")} must be a whole number from 2 to 168`);
+					// One send per release, and nothing the game would fill in: the backend sends it on its own.
+					if (kind.repeat !== "per_key") errors.push(`${path(".repeat")} must be "per_key" for a release kind (one send per release)`);
+					if (typeof kind.text === "string" && templatePlaceholders(kind.text).names.length) errors.push(`${path(".text")} can't have {placeholders} in a release kind (the backend has no params to fill them)`);
+					if (kind.allowTemplate === true) errors.push(`${path(".allowTemplate")} can't be set on a release kind`);
+				}
 			}
 		}
 	if (errors.length) return { errors };

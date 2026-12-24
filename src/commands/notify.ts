@@ -346,10 +346,45 @@ async function notifyStatusCommand(args: ParsedArgs, deps: NotifyDeps) {
 			info(`    ${kind.kind.padEnd(width)}  ${state}  ${kind.template ? "template" : dim("no template (never sent)")}  ${kind.pending} pending`);
 		}
 	}
+	for (const line of scheduleLines(status)) info(line);
+	const optin = optinWarning(status);
+	if (optin) warn(optin);
 	if (pushed.error) warn(`the pushed config wasn't read (${pushed.error})`);
 	else if (pushed.matches === true) info(dim(`  pushed config matches typetorch.json${pushed.updatedAt ? ` (${pushed.updatedAt}${pushed.by ? ` by ${pushed.by}` : ""})` : ""}`));
 	else if (pushed.matches === false) warn(proj.config.notifications ? "the backend's config differs from typetorch.json (or none was pushed): run `typetorch notify push`" : "the backend holds a config but typetorch.json has no notifications section");
 	for (const line of halted) warn(line);
+}
+
+/** The opt-in check's warning when the key lacks its scope (also shown by doctor); undefined when fine or off. */
+export function optinWarning(status: Pick<NotifyStatus, "optinCheck">): string | undefined {
+	const check = status.optinCheck;
+	if (!check?.on || check.scope !== "missing") return undefined;
+	return `the Open Cloud key can't read notification opt-in (scope user.user-notification:read${check.error ? `; Roblox said: ${check.error}` : ""}): opt-in is learned from failed sends instead (a 7-day mute). Add the scope to the key on the Creator Hub; the backend asks again within the hour`;
+}
+
+/** The opt-in check, Roblox-held scheduled sends and the latest release fan-outs (with what a rollback cancelled). */
+export function scheduleLines(status: Pick<NotifyStatus, "optinCheck" | "scheduled" | "releases">, now = Date.now()): string[] {
+	const lines: string[] = [];
+	const check = status.optinCheck;
+	if (check) lines.push(`  opt-in    ${!check.on ? dim("check off (learned from send answers)") : check.scope === "ok" ? "checked with Roblox" : check.scope === "missing" ? yellow("scope missing: learned from send answers") : dim("check on, not asked yet")}`);
+	const sched = status.scheduled;
+	if (sched) {
+		const off = sched.off && sched.off.until > now ? `, ${yellow(`scheduling off until ${new Date(sched.off.until).toISOString()}`)} (${sched.off.why})` : "";
+		lines.push(`  scheduled ${sched.pending} held by Roblox, ${sched.cancelQueue} waiting to cancel${off}`);
+	}
+	if (status.releases.length) {
+		lines.push("  releases");
+		for (const r of status.releases.slice(0, 5)) {
+			const head = `    #${r.seq} ${r.deployKind} ${r.branch} ${r.kind}: ${r.intents} planned, ${new Date(r.at).toISOString()}`;
+			if (r.cancelledAt === null) lines.push(head);
+			else {
+				const notYet = r.cancelQueued > 0 ? `, ${r.cancelQueued} cancelling` : "";
+				const failed = r.cancelFailed > 0 ? red(`, ${r.cancelFailed} not cancelled`) : "";
+				lines.push(`${head}  ${yellow("rolled back")}: ${r.cancelledSends} sends cancelled, ${r.cancelledIntents} waiting dropped${notYet}${failed}`);
+			}
+		}
+	}
+	return lines;
 }
 
 async function notifySendCommand(sub: "test" | "send", args: ParsedArgs, deps: NotifyDeps) {
