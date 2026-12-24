@@ -263,6 +263,7 @@ show whether signing is ready, with placeholders instead of real signatures. Any
 | `typetorch deployments [--branch] [--limit n]` | deployment history with git identity; `*` = each branch's live head; lists uploads that never went out |
 | `typetorch join-url --branch <b> [--asset id] [--web]` | a `roblox://` link (Win+R) that puts a dev straight on a new reserved server of that branch (framework 0.7.8+ in the build the landing server runs); `--web` = the roblox.com start link |
 | `typetorch preview <branch> [--keep <min>] [--detach] [--no-logs]` / `preview exec [code\|-f file] [--server <jobId>] [--timeout <s>]` / `logs [--since n] [--all]` / `list` / `stop [jobId\|--all]` | a live Team Test server running the branch, for you or an agent to run Luau on (one-shot or a REPL); stopped on exit, Ctrl-C or after `--keep` idle minutes. Test/dev places only (`"preview": { "enabled": true }`); see "Preview" |
+| `typetorch twin <jobId> [--keep <min>] [--run <file.luau>]... [--save <file>] [--capture-only]` / `twin --from-file <file> [...]` | copy a live server's state (the kernel's persist store and the game's `TypeTorch.twin` hooks) into a new Team Test server running the same build, to reproduce a bug there; kernel 0.5.13+, framework 0.7.9+; see "Twin" |
 | `typetorch branch ls` | branches (the kernel's DataStore heads and this machine's log), channels, heads, signed or not, live servers per branch; warns from 28 of the kernel's 32 stored branches |
 | `typetorch branch rm <branch>` | removes a dev branch's head from the DataStore heads (y/N or `--yes`; `--dry-run`). Refuses the default and prod-channel branches, a branch live servers run (the fleet API; without it only with `--force`), and a head that changed meanwhile. Servers' MemoryStore copy keeps it until it expires (up to 45 days) |
 | `typetorch settings status` / `get [field\|game.<key>]` / `set game.<key> <json\|->` / `unset <field>` / `push` | the signed settings record (see "Settings"); `push` writes `defaultBranch`, `channels` and dev access from typetorch.json. `--dry-run`, `--force`, `--no-ping` |
@@ -1104,6 +1105,42 @@ for a production game. Only TEAM_TEST servers are started (`OPENCLOUD_GAMESERVER
 **Agents.** `typetorch mcp` has `preview_start { branch, keepMinutes? }`, `preview_exec { code, server?,
 timeoutSeconds? }`, `preview_logs { server?, since?, limit? }` and `preview_stop { server? }`. The MCP server keeps the
 servers it started alive until they are idle for `keepMinutes`, and stops all of them when it exits.
+
+### Twin: a live server's state in a sandbox (plans/41)
+
+`typetorch twin <jobId>` copies one live server's state into a fresh **Team Test** server running the same build, so
+a bug seen on that server can be reproduced on demand (kernel 0.5.13+ on the place, framework 0.7.9+ for the game's
+own state). `typetorch servers` lists the JobIds.
+
+1. **Capture.** A Game Server API task on `<jobId>` hands the kernel's attribute box (the swap rehearsal's protocol)
+   a `capture` ticket signed with the place's prod keys (`--key-file` / `--fallback-key-file`, as for a prod deploy;
+   one-time nonce, expires in 14 minutes, bound to that JobId). The kernel snapshots its persist store (minus its own
+   keys) and every hook the game registered with `TypeTorch.twin.register(name, { snapshot, restore })`, replaces
+   every secret it knows with `"<redacted>"`, `SerializeValue`s and zstd-compresses each part (Vector3, CFrame and
+   the other datatypes survive; Instances and functions are dropped and listed) into one TTW1 container: at most
+   4 MiB a part, 24 MiB in all. It holds it in memory for 10 minutes; the task reads it back in chunks (more tasks
+   when it is over 3 MiB) and the CLI checks its SHA-256.
+2. **Restore.** A Team Test server starts on the snapshot's place version (`GameServers.withServer`: always stopped,
+   on a failure and on Ctrl+C too). When its kernel has a generation running, a `restore` ticket (this JobId, the
+   build, the container's SHA-256 and length) opens the upload; the kernel checks the hash, puts the persist store
+   back, swaps to the snapshot's build through its real swap path and calls each hook's `restore`. The CLI prints
+   what each hook said and what the capture dropped. Exit code 1 when the restore or a `--run` failed.
+3. **Use it.** `--run file.luau` runs a file on the twin like `preview exec -f` (prints, returns, errors; sandboxed:
+   no `require` of game modules). `--keep <min>` keeps it as a **preview**: `typetorch preview exec --server <jobId>`
+   reaches it from another terminal (places with `"preview": { "enabled": true }`), and it is stopped after `<min>`
+   minutes without an exec (at most 120 in all), on Ctrl+C or on `preview stop`.
+
+`--save <file>` keeps the snapshot (mode 0600), `--capture-only --save <file>` captures without a twin, and
+`--from-file <file>` restores a saved one later. A snapshot of another place is refused.
+
+**Player data.** A snapshot holds whatever the persist store and the hooks hold, often player data. TypeTorch stores
+none of it at rest: no DataStore, MemoryStore or backend copy; the CLI's own copy is a 0600 file in the state dir,
+deleted when the command ends unless `--save`. Roblox keeps each task's results (the snapshot's chunks) for 24 hours,
+readable with the universe's `luau-execution-session:read` scope, whose holders can run code on its servers anyway.
+Keep `--save` files private and delete them once the bug is found; for an erasure request, delete them too (nothing
+else holds the copy after 24 hours). A twin is a Team Test server of the **same place**: it uses the place's real
+DataStores, so a game's restore hook and its saving code must check `TypeTorch.twin.isTwin()` and never write
+restored player data back to them.
 
 ### Fleet: servers, reports, alerts, --wait and automatic rollback
 
