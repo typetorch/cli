@@ -48,8 +48,8 @@ typetorch preview stop [<jobId>] [--all] [--json]
   <branch>  starts the server (about 10 s), boots the branch and keeps the server alive while you work: it streams
             the server's log here, and stops the server after --keep minutes (default ${DEFAULT_KEEP_MINUTES}) without an
             exec, on Ctrl+C, or on \`preview stop\`. The place's real kernel boots the default branch's head; another
-            branch is swapped in with a ticket signed with the place's prod key files (kernel 0.5.11+; for now only
-            prod-channel builds: the kernel keeps the server's prod rules).
+            branch is swapped in with a ticket signed with the place's prod key files for that branch (kernel 0.5.13+):
+            the server then runs under the branch's name and rules.
             --detach: start, print the JobId and return; Roblox stops the server after 3 idle minutes (exec calls
             count as use), or \`preview stop\` now. --no-logs: only a keep-alive ping every ${PING_SECONDS} s.
   exec      runs one snippet on the newest preview (or --server) and prints its prints, warnings, errors and
@@ -268,6 +268,7 @@ export function printExec(result: ExecResult, options: { quietOk?: boolean } = {
 		else if (line.kind === "info") info(cyan(line.text));
 		else info(line.text);
 	}
+	if (result.warning) info(yellow(`warning: ${result.warning}`));
 	if (result.ok) {
 		if (result.returns.length) info(`${dim("=")} ${result.returns.map(formatValue).join(", ")}`);
 		else if (!options.quietOk) info(dim(`ok (${result.ms} ms)`));

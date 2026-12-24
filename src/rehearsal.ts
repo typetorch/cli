@@ -116,13 +116,15 @@ export interface RehearsalTicket {
 	t: number;
 	x: number;
 	n: string;
+	/** Kernel 0.5.13+: the branch the server takes `t` under (preview). */
+	b?: string;
 	sig: string;
 	sigF: string;
 }
 
 /** A ticket for this server and these two builds, signed with the place's prod keys. */
-export function signTicket(signer: DualSigner, jobId: string, from: number, to: number, nonce: string, now = Date.now()): RehearsalTicket {
-	const fields = { j: jobId, f: from, t: to, x: Math.floor(now / 1000) + TICKET_SECONDS, n: nonce };
+export function signTicket(signer: DualSigner, jobId: string, from: number, to: number, nonce: string, now = Date.now(), branch?: string): RehearsalTicket {
+	const fields = { j: jobId, f: from, t: to, x: Math.floor(now / 1000) + TICKET_SECONDS, n: nonce, ...(branch !== undefined ? { b: branch } : {}) };
 	return { ...fields, ...signRehearsalDual(signer, fields) };
 }
 

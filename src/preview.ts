@@ -8,11 +8,11 @@
  *
  * How the branch boots (`PreviewMode`):
  *   - "kernel": the place's real kernel boots the default branch's head on every new server (a Team Test server looks
- *     like a reserved server with no stored branch). That is the one branch a preview can run today.
- *   - "swap": any other branch. The kernel's rehearsal box (kernel 0.5.11+, rehearsal.ts) takes a ticket signed with the
- *     place's prod keys for this server's JobId, the build it runs and the branch's live head, then swaps to that head
- *     the real way (swapTo). The kernel keeps the server's own branch for that swap (the default branch): on a
- *     prod-channel default branch it takes only prod-channel builds, so a dev-channel head is refused (kernel 0.5.11).
+ *     like a reserved server with no stored branch). That is the branch every preview starts on.
+ *   - "swap": any other branch. The kernel's rehearsal box (kernel 0.5.13+, branch tickets) takes a ticket signed with
+ *     the place's prod keys for this server's JobId, the build it runs, the branch's live head and the branch itself
+ *     (`b`), then swaps to that head the real way (swapTo) UNDER that branch: its name, channel and rules (a prod-channel
+ *     branch still takes only prod-channel builds). Nothing is stored; the server follows that branch's deploys.
  *   Not possible: loading another branch with a stub kernel inside a task (the classic cloud test's way). Checked live
  *   2026-12-24: a task can LoadAsset a build but can't `require` it (the new instances aren't sandboxed, and tasks lack
  *   CapabilityControl to change that); and the kernel reads a reserved server's stored branch only at boot, before
@@ -247,17 +247,19 @@ const EXEC_PRELUDE = [
 
 const EXEC_EPILOGUE = `
 end, function(e) return { e = tostring(e), tb = debug.traceback(nil, 2) } end))
+local __ttAok, __ttA = pcall(function() local root = game:GetService("ReplicatedStorage"):FindFirstChild("TypeTorch") return root and root:GetAttribute("ArtifactId") end)
+__ttA = if __ttAok and typeof(__ttA) == "string" then __ttA else nil
 if not __ttR[1] then
 	local f = __ttR[2]
 	if typeof(f) ~= "table" then f = { e = tostring(f) } end
-	return { tt = 1, ok = false, err = f.e, tb = f.tb }
+	return { tt = 1, ok = false, err = f.e, tb = f.tb, a = __ttA }
 end
 local __ttV = {}
 for i = 2, __ttR.n do
 	local ok, text = pcall(__ttH.JSONEncode, __ttH, __ttS(__ttR[i], 0, {}))
 	__ttV[i - 1] = if ok then text else __ttH:JSONEncode("<" .. typeof(__ttR[i]) .. ": not serializable>")
 end
-return { tt = 1, ok = true, n = __ttR.n - 1, v = __ttV }`;
+return { tt = 1, ok = true, n = __ttR.n - 1, v = __ttV, a = __ttA }`;
 
 /** The task body for one snippet: `return <expr>` for an expression, else the code as a function body. */
 export function execScript(code: string, options: { expression?: boolean } = {}): string {
@@ -284,6 +286,10 @@ export interface ExecResult {
 	state: string;
 	code?: string;
 	ms: number;
+	/** The build the kernel ran when the snippet finished (ReplicatedStorage.TypeTorch.ArtifactId). */
+	runs?: string;
+	/** Set when that isn't the build the preview started on (a deploy, rollback or reload swapped the server since). */
+	warning?: string;
 }
 
 const KINDS: ExecOutputLine["kind"][] = ["print", "info", "warn", "error"];
@@ -314,7 +320,8 @@ export function parseExec(task: GameServerTask, logs: GameServerLog[], jobId: st
 	const output = logs
 		.filter((line) => !(failedMessage && line.severity === 3 && line.message === failedMessage))
 		.map((line) => ({ kind: KINDS[line.severity] ?? "print", text: renumber(line.message, task.taskId) }));
-	const base = { jobId, taskId: task.taskId, output, state: task.state, ms };
+	const runs = body && typeof body.a === "string" ? { runs: body.a as string } : {};
+	const base = { jobId, taskId: task.taskId, output, state: task.state, ms, ...runs };
 	if (!taskSucceeded(task) || !body || body.tt !== 1) {
 		const why = failedMessage ?? (task.done ? `the task ended ${task.state} without a result` : `the task is still ${task.state}`);
 		return { ...base, ok: false, returns: [], error: renumber(why, task.taskId), ...(task.error?.code ? { code: task.error.code } : {}) };
@@ -472,13 +479,19 @@ export interface SwapSource {
 	now?: () => number;
 }
 
-/** Asks the kernel's rehearsal box to begin (the signed ticket) and swap to the branch's head. Input as JSON (no code built from it). */
+/**
+ * Asks the kernel's rehearsal box (0.5.13+, `BranchTickets`) to begin (the ticket, signed with `b` = the branch) and swap
+ * to the branch's head, which the kernel then runs under that branch. Input as JSON (no code built from it).
+ */
 const SWAP_SCRIPT = String.raw`--!nonstrict
 local HttpService = game:GetService("HttpService")
 local CONFIG = HttpService:JSONDecode([==[__CONFIG__]==])
 local box = game:GetService("ServerStorage"):WaitForChild(CONFIG.hook, 30)
 if not box or not box:IsA("Configuration") then
-	return { stage = "box", error = "the place's kernel has no rehearsal box (needs kernel 0.5.11+)" }
+	return { stage = "box", error = "the place's kernel has no rehearsal box (needs kernel 0.5.13+)" }
+end
+if box:GetAttribute("BranchTickets") ~= true then
+	return { stage = "box", error = "the place's kernel (" .. tostring(box:GetAttribute("Kernel")) .. ") doesn't take branch tickets (needs kernel 0.5.13+)" }
 end
 local seq = 0
 local function call(body, timeout)
@@ -508,12 +521,12 @@ if swap.ok ~= true then
 end
 return { stage = "done", seconds = swap.seconds, generation = swap.generation }`;
 
-export function swapScript(nonce: string, ticket: unknown, to: { assetId: number; artifactId?: string }): string {
+export function swapScript(nonce: string, ticket: unknown, to: { assetId: number; artifactId?: string; seq?: number }): string {
 	const json = JSON.stringify({
 		hook: REHEARSAL_HOOK,
 		idPrefix: `preview-${nonce}`,
 		begin: JSON.stringify({ action: "begin", args: { ticket } }),
-		swap: JSON.stringify({ action: "swap", args: { assetId: String(to.assetId), artifactId: to.artifactId ?? null } }),
+		swap: JSON.stringify({ action: "swap", args: { assetId: String(to.assetId), artifactId: to.artifactId ?? null, ...(to.seq !== undefined ? { seq: to.seq } : {}) } }),
 	});
 	if (json.includes("]==]")) throw new PreviewError("the swap input can't be embedded in the task script");
 	return SWAP_SCRIPT.replace("__CONFIG__", () => json);
@@ -572,25 +585,25 @@ export class PreviewService {
 		if (from === undefined) throw new PreviewError(`can't tell which asset the kernel runs (${running.artifactId}), so no ticket can name it`);
 		const signer = source.signer();
 		const nonce = source.nonce?.() ?? `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 13)}`;
-		const ticket = signTicket(signer, server.jobId, from, head.assetId, nonce, source.now?.() ?? Date.now());
+		// `b` = the branch: the kernel (0.5.13+) runs the head under it (its name, channel and rules), never stored.
+		const ticket = signTicket(signer, server.jobId, from, head.assetId, nonce, source.now?.() ?? Date.now(), branch);
 		const task = await this.o.gs.runTask(server, swapScript(nonce, ticket, head), 220);
 		if (!taskSucceeded(task)) throw new PreviewError(`the swap task failed: ${task.error?.message ?? task.state}`);
 		const raw = typeof task.results[0] === "string" ? JSON.parse(task.results[0] as string) : (task.results[0] as any);
 		if (raw?.stage !== "done") {
 			const why = String(raw?.error ?? "no answer");
-			const channel = /-channel; this server only takes prod/.test(why)
-				? ` The kernel${view.kernelCommit ? ` (${view.kernelCommit})` : ""}${view.placeVersion !== undefined ? ` in place version ${view.placeVersion}` : ""} swaps under the server's own branch (${running.branch ?? "the default branch"}, prod-channel), so it takes only prod-channel builds; previewing a dev-channel branch needs a kernel change.`
-				: "";
-			throw new PreviewError(`the kernel refused to ${raw?.stage === "begin" ? "accept the preview ticket" : `swap to ${branch}'s build ${head.artifactId ?? head.assetId}`}: ${why}.${channel}`);
+			const where = `${view.kernelCommit ? ` (kernel ${view.kernelCommit}` : " ("}${view.placeVersion !== undefined ? `, place version ${view.placeVersion})` : ")"}`;
+			const what = raw?.stage === "box" ? "take the preview ticket" : raw?.stage === "begin" ? "accept the preview ticket" : `swap to ${branch}'s build ${head.artifactId ?? head.assetId}`;
+			throw new PreviewError(`the place's kernel refused to ${what}${where === " ()" ? "" : where}: ${why}`);
 		}
 		const after = parseView(await this.o.gs.runTask(server, INSPECT_SCRIPT, 30));
 		const active = after.active;
-		if (!active || (head.artifactId && active.artifactId !== head.artifactId)) {
-			throw new PreviewError(`the kernel said it swapped, but it runs ${active?.artifactId ?? "nothing"}, not ${head.artifactId ?? head.assetId}`);
+		if (!active || (head.artifactId && active.artifactId !== head.artifactId) || (active.branch !== undefined && active.branch !== branch)) {
+			throw new PreviewError(`the kernel said it swapped, but it runs ${active?.artifactId ?? "nothing"} on ${active?.branch ?? "?"}, not ${head.artifactId ?? head.assetId} on ${branch}`);
 		}
 		return {
 			mode: "swap",
-			label: `the place's kernel swapped this server to ${branch}'s live build ${active.artifactId}${head.seq !== undefined ? ` (#${head.seq})` : ""} (this machine's last deploy of it) with a signed ticket, in ${Number(raw.seconds ?? 0).toFixed(2)} s. The server keeps the ${running.branch ?? "default"} branch's name and rules: a deploy or rollback of that branch switches it back, and after the ticket's 14 min the kernel stops counting ${branch}'s build`,
+			label: `the place's kernel swapped this server to ${branch}'s live build ${active.artifactId}${head.seq !== undefined ? ` (#${head.seq})` : ""} (this machine's last deploy of it) with a ticket signed for ${branch}, in ${Number(raw.seconds ?? 0).toFixed(2)} s; it now runs under ${branch}'s name and rules (${active.rules ?? "?"} rules) and follows ${branch}'s deploys`,
 			view: after,
 			artifactId: active.artifactId,
 			assetId: head.assetId,
@@ -598,8 +611,8 @@ export class PreviewService {
 	}
 
 	/**
-	 * Why `branch` can't be previewed on this place, judged before a server starts (undefined: it can). Today only the
-	 * branch the kernel boots on a new reserved server: the default branch.
+	 * Why `branch` can't be previewed on this place, judged before a server starts (undefined: it can): another branch
+	 * needs a live build and keys to sign its ticket. (Whether the kernel takes branch tickets shows only on the server.)
 	 */
 	branchRefusal(branch: string): string | undefined {
 		const fallback = this.o.proj.config.defaultBranch;
@@ -607,14 +620,6 @@ export class PreviewService {
 		if (this.o.swap) {
 			const head = this.o.swap.head(branch);
 			if (!head) return `${branch} has no live build to preview (no deploy of it in this machine's deployments log)`;
-			// Kernel 0.5.11 swaps under the server's own (default, prod) branch and mounts only prod-channel builds, so
-			// a dev-channel head would start a server just to be refused. The kernel still checks it.
-			if (head.channel !== undefined && head.channel !== "prod") {
-				return (
-					`${branch}'s live build ${head.artifactId ?? head.assetId} is ${head.channel}-channel, and the place's kernel (0.5.11) swaps a preview ` +
-					`server only to prod-channel builds (it keeps the server's own ${fallback} branch and its rules); previewing a dev-channel branch needs a kernel change`
-				);
-			}
 			try {
 				this.o.swap.signer();
 			} catch (error) {
@@ -623,13 +628,13 @@ export class PreviewService {
 			return undefined;
 		}
 		return (
-			`only ${fallback} can be previewed for now: the place's kernel boots the default branch on a Team Test server, and moving it to ${branch} needs ` +
-			`the kernel's signed-ticket swap (kernel 0.5.11's rehearsal box, typetorch/kernel#24 + typetorch/cli#59: merged, not wired into preview yet). Loading ${branch} with a stub kernel inside a task doesn't ` +
+			`only ${fallback} can be previewed here: the place's kernel boots the default branch on a Team Test server, and moving it to ${branch} needs ` +
+			`a branch ticket signed with the place's prod keys (none can be made here). Loading ${branch} with a stub kernel inside a task doesn't ` +
 			`work on Game Servers (tasks are sandboxed and can't run the modules they load).`
 		);
 	}
 
-	/** Picks how the branch runs. The signed-ticket swap (cli#59) slots in here as a second mode. */
+	/** Picks how the branch runs: the kernel's own boot ("kernel"); another branch goes through swapBranch ("swap"). */
 	bootBranch(branch: string, view: ServerView): BootInfo {
 		const running = view.active;
 		if (running && running.branch === branch) {
@@ -715,7 +720,11 @@ export class PreviewService {
 			// the result still counts without its prints
 		}
 		touchPreview(this.o.stateDir, record.jobId, this.now());
-		return parseExec(task, logs, record.jobId, ms);
+		const result = parseExec(task, logs, record.jobId, ms);
+		if (result.runs && record.artifactId && result.runs !== record.artifactId) {
+			result.warning = `this server now runs ${result.runs}, not the previewed build ${record.artifactId} (${record.branch}): a deploy, rollback or reload swapped it since`;
+		}
+		return result;
 	}
 
 	async logs(options: { jobId?: string; since?: number; limit?: number } = {}) {

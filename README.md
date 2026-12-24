@@ -1095,13 +1095,13 @@ Roblox then stops it about 3 minutes after the last task.
 
 **Which build runs.** The default branch: the kernel boots it on a Team Test server as on a reserved server, so the
 preview runs exactly the live head (artifact, kernel commit and place version are printed). **Another branch**
-(kernel 0.5.11+): the CLI signs a ticket with the place's prod keys (the key files, as for a prod deploy) for this
-server's JobId, the build it runs and the branch's live head (this machine's deployments log), and the kernel's
-rehearsal box swaps the server to that head the real way. The server keeps the default branch's name and rules, so
-on a prod-channel default branch the kernel takes **only prod-channel builds**: a dev-channel branch is refused
-before a server starts (that needs a kernel change; if one slips through, the kernel refuses it and the server is
-stopped). A deploy or rollback of the default branch switches a swapped server back, and after the ticket's 14 min
-the kernel stops counting the branch's build. No live build or no key files: refused before a server starts.
+(kernel 0.5.13+): the CLI signs a ticket with the place's prod keys (the key files, as for a prod deploy) for this
+server's JobId, the build it runs, the branch's live head (this machine's deployments log) and the branch (`b`,
+`tt1rehearsal2`), and the kernel's rehearsal box swaps the server to that head the real way, **under that branch**:
+its name, channel and rules (a prod-channel branch still takes only prod-channel builds). Nothing is stored; the
+server then follows that branch's deploys. `exec` warns when the server no longer runs the previewed build (a deploy,
+rollback or reload swapped it). An older kernel (no `BranchTickets`) refuses with its reason and the server is
+stopped. No live build or no key files: refused before a server starts.
 Loading a branch with a stub kernel inside a task doesn't work there (a task can't `require` the modules it loads).
 
 **Safety.** Off unless the place's typetorch.json has `"preview": { "enabled": true }`: a Team Test server uses the

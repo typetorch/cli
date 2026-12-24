@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { deployMessage, encodeDeployMessage, encodePinMessage, encodeRekeyMessage, pinMessage } from "../src/opencloud";
 import {
 	canonicalPinString,
+	canonicalRehearsalString,
+	signRehearsalDual,
 	canonicalString,
 	generateSigningKey,
 	isTestVectorKey,
@@ -242,5 +244,25 @@ describe("message size and shape", () => {
 	});
 	test("the rekey hint is {t}", () => {
 		expect(encodeRekeyMessage(1759580000000)).toBe('{"t":1759580000000}');
+	});
+});
+
+// Kernel 0.5.13 branch tickets: the same vector as kernel scripts/test-signing.luau ("branch ticket canonical").
+describe("rehearsal tickets with a branch (tt1rehearsal2)", () => {
+	const signer = { main: parseSigningKey(TEST_VECTOR_MAIN_SEED), fallback: parseSigningKey(TEST_VECTOR_FALLBACK_SEED) };
+	const plain = { j: "5f0c1a2b-0000-4000-8000-000000000001", f: 75420456542441, t: 134192491895548, x: 1766600000, n: "a1b2c3d4e5f60718" };
+	test("the plain form is unchanged; b switches to its own tag", () => {
+		expect(canonicalRehearsalString(plain)).toBe("tt1rehearsal\n5f0c1a2b-0000-4000-8000-000000000001\n75420456542441\n134192491895548\n1766600000\na1b2c3d4e5f60718");
+		expect(canonicalRehearsalString({ ...plain, b: "dev" })).toBe("tt1rehearsal2\n5f0c1a2b-0000-4000-8000-000000000001\n75420456542441\n134192491895548\n1766600000\na1b2c3d4e5f60718\ndev");
+	});
+	test("the kernel's vector signatures", () => {
+		expect(signRehearsalDual(signer, { ...plain, b: "dev" })).toEqual({
+			sig: "E6yWHIGjGXEHrRWznQepBjOcy+T0ZLLLOQNwarW0HKKNowoKP+pi5ZVRhLCafNhs8sQ6D94GIf6Y9uHKymNLCQ==",
+			sigF: "geGGRXRM0nxpn4lEQzFMGb7ya20IyMjFMRglbKA74m00tOVzUg+gnMRZUMGSULdSXd1wsnqfyp0uvasw8JW7Dw==",
+		});
+	});
+	test("b follows the kernel's branch rule", () => {
+		for (const bad of ["", "a".repeat(65), "de\nv", "de\tv", "x\u007f"]) expect(() => canonicalRehearsalString({ ...plain, b: bad })).toThrow("not a branch name");
+		expect(canonicalRehearsalString({ ...plain, b: "feature/x-1" })).toEndWith("\nfeature/x-1");
 	});
 });
