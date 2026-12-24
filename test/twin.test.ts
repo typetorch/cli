@@ -227,7 +227,7 @@ function fakeServers(kernel: FakeKernel): GameServers {
 				const bytes = Buffer.from(kernel.upload, "base64");
 				const hash = createHash("sha256").update(bytes).digest("hex");
 				if (kernel.upload.length !== kernel.begun!.l || hash !== kernel.begun!.h) out.restore = { ok: false, error: "the snapshot doesn't match the ticket" };
-				else out.restore = { ok: true, seconds: 0.5, generation: "g2", persist: 3, parts: 2, notes: [], hooks: kernel.hooks, artifact: JSON.parse(cfg.restore).args.artifactId };
+				else out.restore = { ok: true, seconds: 0.5, generation: "g2", persist: 3, parts: 2, notes: 0, hooks: kernel.hooks, artifact: JSON.parse(cfg.restore).args.artifactId };
 			}
 			return task([JSON.stringify(out)]);
 		},
@@ -387,7 +387,7 @@ describe("typetorch twin", () => {
 		expect(kernel.scripts).toEqual([]);
 	});
 
-	test("captures, restores, runs --run files, keeps it as a preview until idle, always stops, and deletes its temp snapshot", async () => {
+	test("captures, restores, runs --run files, keeps it as a preview until idle, always stops, and writes no snapshot file", async () => {
 		const proj = project();
 		writeFileSync(join(proj.root, "check.luau"), "--user\nreturn 1");
 		const kernel = fakeKernel(small());
@@ -430,11 +430,12 @@ describe("typetorch twin", () => {
 		expect(kernel.stopped).toEqual(["twin-job-01"]);
 	});
 
-	test("--capture-only --save writes a 0600 file and starts no server; --from-file restores it", async () => {
+	test("--capture-only --save writes a 0600 file (replacing an old one) and starts no server; --from-file restores it", async () => {
 		const proj = project();
 		const kernel = fakeKernel(small());
-		await run(proj, ["source-job-0042", "--capture-only", "--save", "snap.ttw"], kernel);
 		const file = join(proj.root, "snap.ttw");
+		writeFileSync(file, "an older, world-readable file", { mode: 0o644 });
+		await run(proj, ["source-job-0042", "--capture-only", "--save", "snap.ttw"], kernel);
 		expect(readFileSync(file).equals(kernel.source)).toBe(true);
 		expect(statSync(file).mode & 0o777).toBe(0o600);
 		expect(kernel.started).toEqual([]);
@@ -444,7 +445,7 @@ describe("typetorch twin", () => {
 		expect(process.exitCode).toBe(0);
 	});
 
-	test("a failed restore still stops the server, removes the temp file and exits 1", async () => {
+	test("a failed restore still stops the server, writes no snapshot file and exits 1", async () => {
 		const proj = project();
 		const kernel = fakeKernel(small());
 		const fake = fakeServers(kernel);

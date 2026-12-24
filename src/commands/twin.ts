@@ -1,6 +1,6 @@
 /** `typetorch twin <jobId>`: copy a live server's state into a Team Test server running the same build (src/twin.ts). */
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { flagBool, flagList, flagString, UsageError, type ParsedArgs } from "../args.ts";
 import { GameServers, type GameServer } from "../gameservers.ts";
 import type { ExecResult } from "../preview.ts";
@@ -58,7 +58,9 @@ const JOB_ID = /^[A-Za-z0-9-]{1,64}$/;
 
 function writePrivate(file: string, bytes: Buffer) {
 	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-	writeFileSync(file, bytes, { mode: 0o600 });
+	// A fresh file (never through an old one's looser mode, or a link someone left there).
+	rmSync(file, { force: true });
+	writeFileSync(file, bytes, { mode: 0o600, flag: "wx" });
 	chmodSync(file, 0o600);
 }
 
@@ -119,120 +121,105 @@ export async function twinCommand(args: ParsedArgs, deps: TwinDeps = {}) {
 	const probe = await gs.probe(place);
 	if (!probe.ok) throw new TwinError(`the Game Server API isn't usable here: ${probe.reason}`);
 
-	// The snapshot: captured (a temp file unless --save) or read from --from-file.
+	// The snapshot: captured (kept in memory; on disk only with --save) or read from --from-file.
 	let snapshot: Snapshot;
 	let captured: CaptureReport | undefined;
-	let tempFile: string | undefined;
-	const cleanup = () => {
-		if (tempFile && existsSync(tempFile)) rmSync(tempFile, { force: true });
-	};
-	const unregister = onInterrupt(async () => cleanup());
-	try {
-		if (fromFile) {
-			snapshot = parseSnapshot(readFileSync(resolve(fromFile)));
-		} else {
-			captured = await captureServer(gs, place, jobId!, signer, { onWait });
-			snapshot = captured.snapshot;
-			if (save) {
-				writePrivate(resolve(save), snapshot.bytes);
-			} else {
-				tempFile = join(projectStateDir(proj), "twin", `${jobId}-${Date.now()}.ttw`);
-				writePrivate(tempFile, snapshot.bytes);
-			}
-		}
-		if (snapshot.header.meta.placeId !== undefined && snapshot.header.meta.placeId !== place.placeId) {
-			throw new TwinError(`the snapshot is of place ${snapshot.header.meta.placeId}, not typetorch.json's ${place.placeId}`);
-		}
-		if (!isJson()) {
-			info(bold(fromFile ? `snapshot ${fromFile}` : `captured ${jobId}${captured?.kernel ? ` (kernel ${captured.kernel})` : ""}${save ? `: saved to ${save} (0600, holds player data)` : ""}`));
-			for (const line of describeSnapshot(snapshot)) info(line);
-		}
-		if (captureOnly) {
-			if (isJson()) emitJson({ ok: true, captured: true, saved: save, meta: snapshot.header.meta, parts: snapshot.header.parts, notes: snapshot.header.notes, hash: snapshot.hash });
-			return;
-		}
-		snapshotAssetId(snapshot);
+	if (fromFile) {
+		snapshot = parseSnapshot(readFileSync(resolve(fromFile)));
+	} else {
+		captured = await captureServer(gs, place, jobId!, signer, { onWait });
+		snapshot = captured.snapshot;
+		if (save) writePrivate(resolve(save), snapshot.bytes);
+	}
+	if (snapshot.header.meta.placeId !== undefined && snapshot.header.meta.placeId !== place.placeId) {
+		throw new TwinError(`the snapshot is of place ${snapshot.header.meta.placeId}, not typetorch.json's ${place.placeId}`);
+	}
+	if (!isJson()) {
+		info(bold(fromFile ? `snapshot ${fromFile}` : `captured ${jobId}${captured?.kernel ? ` (kernel ${captured.kernel})` : ""}${save ? `: saved to ${save} (0600, holds player data)` : ""}`));
+		for (const line of describeSnapshot(snapshot)) info(line);
+	}
+	if (captureOnly) {
+		if (isJson()) emitJson({ ok: true, captured: true, saved: save, meta: snapshot.header.meta, parts: snapshot.header.parts, notes: snapshot.header.notes, hash: snapshot.hash });
+		return;
+	}
+	snapshotAssetId(snapshot);
 
-		let report: TwinServerReport | undefined;
-		const runResults: (ExecResult & { file: string })[] = [];
-		const stateDir = projectStateDir(proj);
-		let recorded: string | undefined;
-		let stopRequested = false;
-		const unregisterKeep = onInterrupt(async () => {
-			stopRequested = true;
-		});
-		try {
-			await gs.withServer(
-				place,
-				snapshot.header.meta.placeVersion,
-				async (server: GameServer) => {
-					report = await restoreOnServer(gs!, server, snapshot, signer, { onWait });
+	let report: TwinServerReport | undefined;
+	const runResults: (ExecResult & { file: string })[] = [];
+	const stateDir = projectStateDir(proj);
+	let recorded: string | undefined;
+	let stopRequested = false;
+	const unregisterKeep = onInterrupt(async () => {
+		stopRequested = true;
+	});
+	try {
+		await gs.withServer(
+			place,
+			snapshot.header.meta.placeVersion,
+			async (server: GameServer) => {
+				report = await restoreOnServer(gs!, server, snapshot, signer, { onWait });
+				if (!isJson()) {
+					const r = report.restore;
+					info(bold(`${r.ok ? green("twin ready") : red("twin restore failed")}: Team Test server ${server.jobId}${report.kernel ? ` (kernel ${report.kernel})` : ""}`));
+					if (r.error) info(red(`  ${r.error}`));
+					info(`  ${r.persist ?? 0} persist key(s) restored, ${r.parts ?? 0} part(s); generation ${r.generation ?? "?"}${r.seconds !== undefined ? ` swapped in ${r.seconds.toFixed(2)} s` : ""}`);
+					for (const [name, hook] of Object.entries(r.hooks ?? {})) info(hook.ok ? `  hook ${name}: ${green("restored")}` : `  hook ${name}: ${red(hook.error ?? "failed")}`);
+				}
+				if (!report.restore.ok) return;
+				for (const run of runs) {
+					const result = await runOnTwin(gs!, server, run.text);
+					runResults.push({ ...result, file: run.file });
 					if (!isJson()) {
-						const r = report.restore;
-						info(bold(`${r.ok ? green("twin ready") : red("twin restore failed")}: Team Test server ${server.jobId}${report.kernel ? ` (kernel ${report.kernel})` : ""}`));
-						if (r.error) info(red(`  ${r.error}`));
-						info(`  ${r.persist ?? 0} persist key(s) restored, ${r.parts ?? 0} part(s); generation ${r.generation ?? "?"}${r.seconds !== undefined ? ` swapped in ${r.seconds.toFixed(2)} s` : ""}`);
-						for (const [name, hook] of Object.entries(r.hooks ?? {})) info(hook.ok ? `  hook ${name}: ${green("restored")}` : `  hook ${name}: ${red(hook.error ?? "failed")}`);
+						info(bold(`--run ${run.file}: ${result.ok ? green("ok") : red("failed")}`));
+						printExec(result);
 					}
-					if (!report.restore.ok) return;
-					for (const run of runs) {
-						const result = await runOnTwin(gs!, server, run.text);
-						runResults.push({ ...result, file: run.file });
-						if (!isJson()) {
-							info(bold(`--run ${run.file}: ${result.ok ? green("ok") : red("failed")}`));
-							printExec(result);
-						}
+				}
+				if (keep > 0) {
+					// A preview record: `typetorch preview exec --server <jobId>` finds the twin; each exec there resets the idle clock.
+					const now = new Date().toISOString();
+					const record: PreviewRecord = {
+						jobId: server.jobId,
+						universeId: place.universeId,
+						placeId: place.placeId,
+						branch: `twin:${snapshot.header.meta.branch ?? "?"}`,
+						mode: "kernel",
+						...(snapshot.header.meta.artifactId ? { artifactId: snapshot.header.meta.artifactId } : {}),
+						assetId: snapshotAssetId(snapshot),
+						startedAt: now,
+						lastUsedAt: now,
+						keepMinutes: keep,
+						owner: "cli",
+						pid: process.pid,
+					};
+					savePreview(stateDir, record);
+					recorded = server.jobId;
+					if (!isJson()) {
+						info(yellow(`keeping twin ${server.jobId} until ${keep} minute(s) pass without an exec (at most ${TWIN_KEEP_HARD_MINUTES}); Ctrl+C stops it now`));
+						info(dim(`  run Luau on it: typetorch preview exec --server ${server.jobId} '<code>'  (needs "preview": { "enabled": true } in typetorch.json)`));
 					}
-					if (keep > 0) {
-						// A preview record: `typetorch preview exec --server <jobId>` finds the twin; each exec there resets the idle clock.
-						const now = new Date().toISOString();
-						const record: PreviewRecord = {
-							jobId: server.jobId,
-							universeId: place.universeId,
-							placeId: place.placeId,
-							branch: `twin:${snapshot.header.meta.branch ?? "?"}`,
-							mode: "kernel",
-							...(snapshot.header.meta.artifactId ? { artifactId: snapshot.header.meta.artifactId } : {}),
-							assetId: snapshotAssetId(snapshot),
-							startedAt: now,
-							lastUsedAt: now,
-							keepMinutes: keep,
-							owner: "cli",
-							pid: process.pid,
-						};
-						savePreview(stateDir, record);
-						recorded = server.jobId;
-						if (!isJson()) {
-							info(yellow(`keeping twin ${server.jobId} until ${keep} minute(s) pass without an exec (at most ${TWIN_KEEP_HARD_MINUTES}); Ctrl+C stops it now`));
-							info(dim(`  run Luau on it: typetorch preview exec --server ${server.jobId} '<code>'  (needs "preview": { "enabled": true } in typetorch.json)`));
-						}
-						const current = () => readPreviews(stateDir).find((r) => r.jobId === server.jobId);
-						await keepAlive(gs!, server, TWIN_KEEP_HARD_MINUTES, {
-							sleep: deps.sleep,
-							stop: () => {
-								if (stopRequested) return true;
-								const live = current();
-								// Gone: `preview stop` stopped it.
-								return !live || idleExpired(live);
-							},
-						});
-					}
-				},
-				(error, server) => warn(`couldn't stop Team Test server ${server.jobId} (${error.message.slice(0, 200)}); Roblox stops it after 3 idle minutes`),
-			);
-		} finally {
-			unregisterKeep();
-			if (recorded) forgetPreview(stateDir, recorded);
-		}
-		const ok = report?.restore.ok === true && runResults.every((r) => r.ok);
-		if (!ok) process.exitCode = 1;
-		if (isJson()) {
-			emitJson({ ok, source: snapshot.header.meta, parts: snapshot.header.parts, notes: snapshot.header.notes, hash: snapshot.hash, twin: report ? { jobId: report.server.jobId, kernel: report.kernel ?? null, restore: report.restore } : null, runs: runResults, saved: save ?? null });
-		} else {
-			info(dim("twin server stopped"));
-		}
+					const current = () => readPreviews(stateDir).find((r) => r.jobId === server.jobId);
+					await keepAlive(gs!, server, TWIN_KEEP_HARD_MINUTES, {
+						sleep: deps.sleep,
+						stop: () => {
+							if (stopRequested) return true;
+							const live = current();
+							// Gone: `preview stop` stopped it.
+							return !live || idleExpired(live);
+						},
+					});
+				}
+			},
+			(error, server) => warn(`couldn't stop Team Test server ${server.jobId} (${error.message.slice(0, 200)}); Roblox stops it after 3 idle minutes`),
+		);
 	} finally {
-		unregister();
-		cleanup();
+		unregisterKeep();
+		if (recorded) forgetPreview(stateDir, recorded);
+	}
+	const ok = report?.restore.ok === true && runResults.every((r) => r.ok);
+	if (!ok) process.exitCode = 1;
+	if (isJson()) {
+		emitJson({ ok, source: snapshot.header.meta, parts: snapshot.header.parts, notes: snapshot.header.notes, hash: snapshot.hash, twin: report ? { jobId: report.server.jobId, kernel: report.kernel ?? null, restore: report.restore } : null, runs: runResults, saved: save ?? null });
+	} else {
+		info(dim("twin server stopped"));
 	}
 }

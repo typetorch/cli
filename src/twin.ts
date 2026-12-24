@@ -409,7 +409,8 @@ export interface RestoreAnswer {
 	generation?: string;
 	persist?: number;
 	parts?: number;
-	notes?: string[];
+	/** How many notes the snapshot carries (the notes themselves are in its header). */
+	notes?: number;
 	hooks?: Record<string, { ok: boolean; error?: string }>;
 }
 
@@ -453,7 +454,7 @@ export async function restoreOnServer(gs: GameServers, server: GameServer, snaps
 				...(typeof answer.generation === "string" ? { generation: answer.generation } : {}),
 				...(typeof answer.persist === "number" ? { persist: answer.persist } : {}),
 				...(typeof answer.parts === "number" ? { parts: answer.parts } : {}),
-				notes: Array.isArray(answer.notes) ? answer.notes.map(String) : [],
+				...(typeof answer.notes === "number" ? { notes: answer.notes } : {}),
 				hooks: answer.hooks && typeof answer.hooks === "object" && !Array.isArray(answer.hooks) ? answer.hooks : {},
 			};
 		}
