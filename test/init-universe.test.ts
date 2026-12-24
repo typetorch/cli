@@ -8,11 +8,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs, UsageError } from "../src/args";
-import { initFlags, newExperienceOptions } from "../src/commands/init";
+import { initFlags, newExperienceOptions, runInit } from "../src/commands/init";
 import { useSettings } from "../src/env";
 import type { InitContext, InitDeps, InitOptionsForPhases } from "../src/init/common";
 import { robloxPhase, wantsNewExperience } from "../src/init/roblox";
-import { emptyState, PHASES, type InitState } from "../src/init/state";
+import { emptyState, INIT_STATE_FILE, PHASES, readState, writeState, type InitState } from "../src/init/state";
 import { BASEPLATE_TEMPLATE, createUniverse, describePlan, InitDryRun, parseGroupAnswer, parseOwner } from "../src/init/universe";
 import { OpenCloud } from "../src/opencloud";
 import { scriptedTui, type ScriptedTui } from "../src/tui";
@@ -86,6 +86,7 @@ describe("parsing", () => {
 		expect(parseGroupAnswer("8015542")).toEqual({ groupId: 8015542 });
 		expect(parseGroupAnswer("https://www.roblox.com/communities/8015542/LEDO")).toEqual({ groupId: 8015542 });
 		expect(parseGroupAnswer("someone")).toHaveProperty("error");
+		expect(parseGroupAnswer("0")).toHaveProperty("error");
 	});
 
 	test("--new-experience options; its options alone are refused", () => {
@@ -135,8 +136,10 @@ describe("the roblox phase with `new`", () => {
 		await robloxPhase(ctx);
 		const written = JSON.parse(readFileSync(join(ctx.dir, "typetorch.json"), "utf8"));
 		expect(written).toMatchObject({ project: "tt-test", universeId: 900, placeId: 901, creator: { userId: 77 }, members: { "77": "owner" } });
-		expect(ctx.state.answers).toMatchObject({ newUniverseId: 900, newRootPlaceId: 901, universeId: 900, placeId: 901, ownerId: 77 });
-		expect(saves.length).toBeGreaterThan(0); // the ids were kept right after the create
+		expect(ctx.state.answers).toMatchObject({ universeId: 900, placeId: 901, ownerId: 77 });
+		// Kept right after the create (a save), dropped once typetorch.json has them (a later run asks again).
+		expect(saves.length).toBeGreaterThan(0);
+		expect(ctx.state.answers.newUniverseId).toBeUndefined();
 		const create = calls.find((c) => c.url.includes("/universes/create"))!;
 		expect(create.url).not.toContain("groupId");
 		expect(JSON.parse(create.body!)).toEqual({ templatePlaceId: BASEPLATE_TEMPLATE, isPublish: false });
@@ -178,6 +181,38 @@ describe("the roblox phase with `new`", () => {
 		expect(tui.output.join("\n")).toContain("create a private experience");
 		expect(existsSync(join(ctx.dir, "typetorch.json"))).toBe(false);
 		expect(existsSync(join(ctx.dir, ".env"))).toBe(false);
+	});
+
+	test("--dry-run after an earlier create still creates and writes nothing", async () => {
+		const calls = openCloud();
+		const state = emptyState();
+		state.answers.newUniverseId = 900;
+		state.answers.newRootPlaceId = 901;
+		const { ctx } = context([], { newExperience: true, dryRun: true }, state);
+		await expect(robloxPhase(ctx)).rejects.toBeInstanceOf(InitDryRun);
+		expect(calls.filter((c) => c.method !== "GET").length).toBe(0);
+		expect(existsSync(join(ctx.dir, "typetorch.json"))).toBe(false);
+	});
+
+	test("runInit --dry-run runs the step even when done and saves no state; a real create is saved before typetorch.json exists", async () => {
+		openCloud();
+		const dir = temp();
+		writeState(dir, { version: 1, done: { roblox: { at: "2026-12-24T00:00:00Z" } }, answers: {} });
+		const before = readFileSync(join(dir, INIT_STATE_FILE), "utf8");
+		const tui = scriptedTui([]);
+		await expect(runInit({ dir, tui, only: ["roblox"], deps: { env: { OPENCLOUD_API_KEY: FAKE_KEY } }, phaseOptions: { newExperience: true, name: "TT", dryRun: true } })).rejects.toBeInstanceOf(InitDryRun);
+		expect(tui.output.join("\n")).toContain("create a private experience");
+		expect(readFileSync(join(dir, INIT_STATE_FILE), "utf8")).toBe(before);
+		// A real create whose follow-up fails: the ids are on disk although neither typetorch.json nor the project step exists.
+		const fresh = temp();
+		openCloud();
+		const failing = globalThis.fetch;
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			if (String(input).endsWith("/cloud/v2/universes/900")) return new Response("{}", { status: 500 });
+			return failing(input, init);
+		}) as typeof fetch;
+		await expect(runInit({ dir: fresh, tui: scriptedTui(["y"]), only: ["roblox"], deps: { env: { OPENCLOUD_API_KEY: FAKE_KEY } }, phaseOptions: { newExperience: true, name: "TT" } })).rejects.toThrow();
+		expect(readState(fresh).answers).toMatchObject({ newUniverseId: 900, newRootPlaceId: 901 });
 	});
 
 	test("a key without universe:write gets words to act on", async () => {

@@ -122,7 +122,7 @@ export const NEW_EXPERIENCE_SCOPES = "Universes:             universe:write, uni
  * `new` at the experience prompt: asks the owner and the name, shows what will be created, creates it once (the ids are
  * kept in the init state at once, so a resumed run reuses them), names it, and reads it back with the key.
  */
-async function newExperience(ctx: InitContext, key: string): Promise<(UniverseInfo & { visibility: string }) | undefined> {
+async function newExperience(ctx: InitContext, key: string): Promise<UniverseInfo & { visibility: string }> {
 	const { tui } = ctx;
 	const options = ctx.options ?? {};
 	const oc = new OpenCloud(key);
@@ -132,6 +132,10 @@ async function newExperience(ctx: InitContext, key: string): Promise<(UniverseIn
 	if (typeof keptUniverse === "number" && typeof keptPlace === "number") {
 		created = { universeId: keptUniverse, rootPlaceId: keptPlace };
 		tui.note(`continuing with the experience this setup created earlier: universe ${keptUniverse}, place ${keptPlace}`);
+		if (options.dryRun) {
+			tui.note("dry run: nothing created (this setup already created that experience)");
+			throw new InitDryRun();
+		}
 	} else {
 		let groupId = options.groupId;
 		if (groupId === undefined && !options.newExperience) {
@@ -260,13 +264,13 @@ export async function robloxPhase(ctx: InitContext): Promise<void> {
 		// The key comes first: it makes the experience.
 		key = await obtainKey(ctx, [...SCOPES_TABLE, NEW_EXPERIENCE_SCOPES]);
 		const created = await newExperience(ctx, key);
-		if (!created) return;
 		info = created;
 		ref = { universeId: created.universeId, placeId: created.rootPlaceId };
 	}
 	if (!info || !ref) throw new Error("no experience");
 	const placeId = ref.placeId ?? info.rootPlaceId;
-	const creatorWords = "groupId" in info.creator ? `group ${info.creatorName} (${info.creator.groupId})` : `user ${info.creatorName} (${info.creator.userId})`;
+	const named = (id: number) => (info!.creatorName ? `${info!.creatorName} (${id})` : String(id));
+	const creatorWords = "groupId" in info.creator ? `group ${named(info.creator.groupId)}` : `user ${named(info.creator.userId)}`;
 	tui.note(`${info.name}: universe ${info.universeId}, place ${placeId}, owned by ${creatorWords}`);
 	if (!wantNew && !(await tui.confirm("Is that the right experience?", true))) throw new Error("run `typetorch init` again and paste the right experience");
 	ctx.state.answers.universeId = info.universeId;
@@ -301,6 +305,9 @@ export async function robloxPhase(ctx: InitContext): Promise<void> {
 	for (const line of text.trimEnd().split("\n")) tui.note(`  ${line}`);
 	if (!(await tui.confirm(`Write ${CONFIG_FILE}?`, true))) throw new Error("not written; run `typetorch init` again to change the answers");
 	writeFileSync(join(ctx.dir, CONFIG_FILE), text);
+	// The new experience is in typetorch.json now: a later run of this step asks again instead of reusing it.
+	delete ctx.state.answers.newUniverseId;
+	delete ctx.state.answers.newRootPlaceId;
 	// Later phases read this project and this .env.
 	useSettings(new Settings({ gameDir: ctx.dir, env: deps.env }));
 	const root = findProjectRoot(ctx.dir);

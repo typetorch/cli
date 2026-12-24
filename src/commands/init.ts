@@ -120,8 +120,11 @@ export async function runInit(options: InitOptions = {}): Promise<{ ran: PhaseNa
 		index: (phase) => PHASES.indexOf(phase) + 1,
 		options: options.phaseOptions,
 		save: () => {
-			// Nothing to keep before the project folder exists; from then on every finished phase is recorded.
-			if (existsSync(resolve(ctx.dir, "typetorch.json")) || isDone(ctx.state, "project")) writeState(ctx.dir, ctx.state);
+			// A dry run writes nothing.
+			if (options.phaseOptions?.dryRun) return;
+			// Nothing to keep before the project folder exists; from then on every finished phase is recorded. A universe
+			// this run created is kept regardless, so a resumed run doesn't create a second one.
+			if (existsSync(resolve(ctx.dir, "typetorch.json")) || isDone(ctx.state, "project") || typeof ctx.state.answers.newUniverseId === "number") writeState(ctx.dir, ctx.state);
 		},
 	};
 	const ran: PhaseName[] = [];
@@ -129,7 +132,8 @@ export async function runInit(options: InitOptions = {}): Promise<{ ran: PhaseNa
 		await backendTeardown(ctx);
 		return { ran, dir };
 	}
-	const pending = phases.filter((name) => !isDone(state, name));
+	// A dry run shows its plan even when the step is already done.
+	const pending = options.phaseOptions?.dryRun ? phases : phases.filter((name) => !isDone(state, name));
 	// A set-up game (every step done, or set up by hand before init existed) gets the repair menu, not every step again.
 	const setUp = existsSync(resolve(dir, "typetorch.json")) && (pending.length === 0 || Object.keys(state.done).length === 0);
 	if (setUp && !options.phase && !options.only) {

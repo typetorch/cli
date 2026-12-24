@@ -70,7 +70,7 @@ export async function createUniverse(oc: Pick<OpenCloud, "call">, plan: NewExper
 	const universeId = Number(body?.universeId);
 	const rootPlaceId = Number(body?.rootPlaceId);
 	if (!Number.isSafeInteger(universeId) || universeId <= 0 || !Number.isSafeInteger(rootPlaceId) || rootPlaceId <= 0) {
-		throw new Error(`Roblox created something but answered without its ids: ${JSON.stringify(body).slice(0, 200)}`);
+		throw new Error(`Roblox created something but answered without its ids: ${(JSON.stringify(body) ?? "an empty body").slice(0, 200)}`);
 	}
 	return { universeId, rootPlaceId };
 }
@@ -93,7 +93,7 @@ export async function readUniverse(oc: Pick<OpenCloud, "call">, created: Created
 		rootPlaceId: created.rootPlaceId,
 		name: String(body?.displayName ?? ""),
 		creator: owner,
-		creatorName: "groupId" in owner ? `group ${owner.groupId}` : `user ${owner.userId}`,
+		creatorName: "",
 		visibility: String(body?.visibility ?? "VISIBILITY_UNSPECIFIED"),
 	};
 }
@@ -117,5 +117,7 @@ export function parseGroupAnswer(text: string): { groupId?: number } | { error: 
 	if (!trimmed || /^(me|user|mine)$/i.test(trimmed)) return {};
 	const match = /^(?:group[:= ]*)?(\d{1,20})$/i.exec(trimmed) ?? /roblox\.com\/(?:groups|communities)\/(\d+)/i.exec(trimmed);
 	if (!match) return { error: "press Enter for you (the key's owner), or type a group id or paste the group's URL" };
-	return { groupId: Number(match[1]) };
+	const groupId = Number(match[1]);
+	if (!Number.isSafeInteger(groupId) || groupId <= 0) return { error: "a group id is a positive number" };
+	return { groupId };
 }
