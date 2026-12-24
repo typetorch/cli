@@ -24,6 +24,7 @@
  *   // Safety thresholds (health.ts; kernel 0.3.7), all optional:
  *   "health": { "errors": 3, "window": 30, "rollback": true, "dev": { "rollback": false } }, // stamped on each build
  *   "autoRollback": { "failedPct": 20 },         // deploy --wait rolls the branch back at this % of failed servers
+ *   "preview": { "enabled": true },              // a test/dev place: typetorch preview may start Team Test servers here
  *   "dataVersion": 3,                            // raise it with a player-data migration: that deploy is one-way (floor.ts)
  *   // The backup build in the place (kernel 0.3.6, refreshed by the luau engine; commands/backup.ts):
  *   "backup": { "refresh": "auto", "healthyHours": 3 }, // "off": only kernel deploy / typetorch backup refresh
@@ -93,6 +94,11 @@ export interface ProjectConfig {
 	 * refuse anything older without --force-data). A deploy below the floor is refused the same way.
 	 */
 	dataVersion?: number;
+	/**
+	 * `typetorch preview` (preview.ts): true marks this place as a test/dev place where Team Test servers may be started
+	 * and any Luau run on them. Off by default: a Team Test server uses the place's real DataStores.
+	 */
+	preview?: { enabled: boolean };
 }
 
 // Experience notifications (plans/29, plans/29-contract.md "Config") ---------------------------------------------------
@@ -331,6 +337,7 @@ const KNOWN_KEYS = new Set([
 	"notifications",
 	"minify",
 	"dataVersion",
+	"preview",
 ]);
 
 function positiveInt(value: unknown): number | undefined {
@@ -493,6 +500,10 @@ export function validateConfig(raw: unknown): { config?: ProjectConfig; errors: 
 	}
 	if (raw.minify !== undefined && typeof raw.minify !== "boolean") errors.push(`"minify" must be true or false`);
 	if (raw.dataVersion !== undefined && !(Number.isSafeInteger(raw.dataVersion) && (raw.dataVersion as number) >= 0)) errors.push(`"dataVersion" must be a whole number (0 or more): the player-data format version, raised with a migration`);
+	const preview = raw.preview as { enabled?: unknown } | undefined;
+	if (preview !== undefined && !(typeof preview === "object" && preview !== null && !Array.isArray(preview) && typeof preview.enabled === "boolean" && Object.keys(preview).every((k) => k === "enabled"))) {
+		errors.push(`"preview" must be { "enabled": true | false } (true: this is a test/dev place where typetorch preview may start Team Test servers)`);
+	}
 	if (raw.autoRollback !== undefined) {
 		const checked = validateAutoRollback(raw.autoRollback);
 		errors.push(...checked.errors);
@@ -534,6 +545,7 @@ export function validateConfig(raw: unknown): { config?: ProjectConfig; errors: 
 			...(notifications ? { notifications } : {}),
 			...(typeof raw.minify === "boolean" ? { minify: raw.minify } : {}),
 			...(typeof raw.dataVersion === "number" ? { dataVersion: raw.dataVersion } : {}),
+			...(preview !== undefined ? { preview: { enabled: preview.enabled === true } } : {}),
 		},
 	};
 }

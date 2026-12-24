@@ -8,6 +8,7 @@ import { findProjectRoot } from "../config.ts";
 import { ServeClientError } from "../serve/client.ts";
 import { serveLogs, serveStatus, serveStop, startDetached, studioSend } from "../serve/ops.ts";
 import { RECONNECT_LUAU, type CommandKind } from "../serve/protocol.ts";
+import { PREVIEW_TOOLS, stopMcpPreviews } from "./preview-mcp.ts";
 
 export const MCP_USAGE = `typetorch mcp
 
@@ -21,6 +22,11 @@ export const MCP_USAGE = `typetorch mcp
     studio_reconnect  makes the Studio plugin resync from scratch (anyway: also into another experience's place)
     studio_play       starts a playtest (mode: play or run)
     studio_stop       ends the playtest
+    preview_start     a live Team Test server for a branch (typetorch preview; only where typetorch.json has
+                      "preview": { "enabled": true })
+    preview_exec      runs Luau on it: returns, prints, warnings, errors
+    preview_logs      its server log
+    preview_stop      stops it (the MCP server also stops its servers when it exits or they sit unused)
   When no Studio is attached, the tools say how to unstick it, including the Luau for the Roblox Studio MCP:
     ${RECONNECT_LUAU}`;
 
@@ -112,6 +118,7 @@ export const TOOLS: Tool[] = [
 		inputSchema: { type: "object", properties: { target } },
 		run: command("stop"),
 	},
+	...PREVIEW_TOOLS,
 ];
 
 function num(value: unknown): number | undefined {
@@ -133,7 +140,7 @@ export async function handleMessage(message: Message, root: string | undefined, 
 				capabilities: { tools: {} },
 				serverInfo: { name: "typetorch", version },
 				instructions:
-					"typetorch serve runs the Roblox Studio dev loop (compiler, Rojo, the TypeTorch Studio plugin's control API). Check serve_status first; if Studio's sync is down, call studio_reconnect.",
+					"typetorch serve runs the Roblox Studio dev loop (compiler, Rojo, the TypeTorch Studio plugin's control API). Check serve_status first; if Studio's sync is down, call studio_reconnect. preview_start / preview_exec / preview_stop give a live Team Test server for a branch without Studio; stop what you start.",
 			});
 		case "ping":
 			return reply({});
@@ -178,6 +185,9 @@ export async function mcpServe(version: string): Promise<number> {
 		inflight.add(job);
 		void job.finally(() => inflight.delete(job));
 	};
+	const onSignal = (code: number) => () => void stopMcpPreviews().finally(() => process.exit(code));
+	process.once("SIGINT", onSignal(130));
+	process.once("SIGTERM", onSignal(143));
 	process.stdin.setEncoding("utf8");
 	for await (const chunk of process.stdin) {
 		buffer += chunk;
@@ -190,5 +200,6 @@ export async function mcpServe(version: string): Promise<number> {
 	}
 	handleLine(buffer);
 	await Promise.all(inflight);
+	await stopMcpPreviews();
 	return 0;
 }
