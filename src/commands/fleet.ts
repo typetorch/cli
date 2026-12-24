@@ -26,6 +26,7 @@ import { ADMIN_TOKEN_VAR, BACKEND_KEY_VAR } from "../env.ts";
 import {
 	ALERT_LEVELS,
 	FleetError,
+	formatAge,
 	formatAlert,
 	formatCounts,
 	formatServersTable,
@@ -35,6 +36,7 @@ import {
 	serverJson,
 	summarize,
 	type AlertRow,
+	type BuildCrashDumps,
 	type FleetClient,
 	type FleetSummary,
 	type RollbackDecision,
@@ -189,6 +191,7 @@ export async function reportCommand(args: ParsedArgs, deps: FleetDeps = {}) {
 	const now = (deps.now ?? Date.now)() / 1000;
 	const summary = summarize({ seq: reportSeq, branch, artifactId: deployment?.artifactId ?? reports.find((r) => r.seq === reportSeq)?.artifactId, reports, servers });
 	if (summary.bad) process.exitCode = 1;
+	const crashes = summary.artifactId && fleet.crashDumps ? await fleet.crashDumps({ artifact: summary.artifactId }) : undefined;
 	if (isJson()) {
 		return emitJson({
 			...summary,
@@ -197,11 +200,23 @@ export async function reportCommand(args: ParsedArgs, deps: FleetDeps = {}) {
 			deployment: deployment ?? null,
 			rollback: summary.bad ? rollbackCommand(summary.branch, deployment?.fromArtifactId) : null,
 			reportsList: reports.filter((r) => r.seq === reportSeq),
+			crashDumps: crashes ?? null,
 		});
 	}
 	for (const line of describeSummary(summary, { fromArtifactId: deployment?.fromArtifactId })) info(line);
 	if (!summary.reports && !summary.servers) info(dim("  no reports and no live servers on the branch (kernels before 0.3.2 post none)"));
 	else if (!summary.bad && summary.reports) info(green("  no failures"));
+	const crashLine = crashes ? describeCrashes(crashes, now) : undefined;
+	if (crashLine) info(crashes!.servers > 0 ? red(crashLine) : dim(crashLine));
+}
+
+/** The report's line about Roblox's crash dumps of the build, or undefined when there is nothing to say. */
+export function describeCrashes(c: BuildCrashDumps, nowSeconds: number): string | undefined {
+	if (!c.configured) return undefined;
+	if (c.crashes === 0) return c.error ? `  Roblox crash dumps: unknown (${c.error})` : "  Roblox crash dumps: none for this build";
+	const servers = c.servers === 1 ? "1 game server" : `${c.servers} game servers`;
+	const last = c.lastAt !== undefined ? `, last ${formatAge(nowSeconds - c.lastAt)} ago` : "";
+	return `  Roblox crash dumps: this build crashed ${servers} (${c.crashes} dump${c.crashes === 1 ? "" : "s"}${last}); details on the deploy's page in the explorer`;
 }
 
 export async function alertsCommand(args: ParsedArgs, deps: FleetDeps = {}) {

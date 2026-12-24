@@ -21,6 +21,7 @@ import { Settings, useSettings } from "../src/env";
 import {
 	alertBody,
 	formatServersTable,
+	parseCrashDumps,
 	httpFleetClient,
 	parseReport,
 	parseServer,
@@ -131,6 +132,21 @@ describe("rows from the fleet API", () => {
 		expect(error.message).not.toContain("admin-token");
 		expect(await httpFleetClient({ url: "https://fleet.example", fetch: fakeFetch }).postAlert({ level: "info", code: "x", message: "y" })).toBe(false);
 	});
+	test("crash dumps: read loosely; an older backend (404), crash dumps off or a refusal give undefined, not an error", async () => {
+		const at = (s: number) => new Date(s * 1000).toISOString();
+		const body = { state: { configured: true, error: null }, dumps: [{ dumpId: "d1", jobId: job(1), crashedAt: at(NOW - 600) }, { dumpId: "d2", jobId: job(1), crashedAt: at(NOW - 60) }, { dumpId: "d3", jobId: job(2), crashedAt: at(NOW - 300) }] };
+		expect(parseCrashDumps(body)).toEqual({ crashes: 3, servers: 2, lastAt: NOW - 60, configured: true });
+		expect(parseCrashDumps({ state: { configured: false }, dumps: [] })).toEqual({ crashes: 0, servers: 0, configured: false });
+		expect(parseCrashDumps({ error: "x" })).toBeUndefined();
+		const urls: string[] = [];
+		const ok = httpFleetClient({ url: "https://fleet.example", adminToken: "admin-token-0000", fetch: (async (url: string) => (urls.push(url), new Response(JSON.stringify(body)))) as unknown as typeof fetch });
+		expect(await ok.crashDumps!({ artifact: "4363e8c-d2b6d6" })).toMatchObject({ crashes: 3, servers: 2 });
+		expect(urls).toEqual(["https://fleet.example/v1/roblox/crash-dumps?artifact=4363e8c-d2b6d6&limit=500"]);
+		for (const status of [404, 403, 409, 500]) {
+			const client = httpFleetClient({ url: "https://fleet.example", adminToken: "admin-token-0000", fetch: (async () => new Response('{"error":"no"}', { status })) as unknown as typeof fetch });
+			expect(await client.crashDumps!({ artifact: "a" })).toBeUndefined();
+		}
+	});
 });
 
 describe("summaries and the rollback decision", () => {
@@ -210,6 +226,26 @@ describe("commands", () => {
 		expect(text).toContain("error [x1] boom");
 		expect(text).toContain("typetorch rollback --branch dev --to 8803f18-08ba71");
 		expect(process.exitCode).toBe(1);
+	});
+	test("report: Roblox's crash dumps of the build, when the backend has them", async () => {
+		const proj = project();
+		appendLocalLog(join(proj.root, ".typetorch"), { seq: 42, at: new Date().toISOString(), action: "deploy", branch: "dev", channel: "dev", artifactId: "4363e8c-d2b6d6", assetId: 1234567890, commit: "4363e8c", commitHash: "", dirty: false, by: "me", fromArtifactId: "8803f18-08ba71" });
+		const { fleet } = fakeFleet([{ servers: [server(1, { q: 42 })], reports: [report(42, 1, "swapped")] }]);
+		const asked: string[] = [];
+		const flags = { branch: "string", "no-registry": "boolean" } as const;
+		const run = () => inProject(proj, () => capture(() => reportCommand(parseArgs(["latest", "--no-registry"], flags), { fleet, now: () => NOW * 1000 })));
+		fleet.crashDumps = async (q) => (asked.push(q.artifact), { crashes: 4, servers: 3, lastAt: NOW - 120, configured: true });
+		let text = await run();
+		expect(asked).toEqual(["4363e8c-d2b6d6"]);
+		expect(text).toContain("no failures");
+		expect(text).toContain("Roblox crash dumps: this build crashed 3 game servers (4 dumps, last 2m ago)");
+		fleet.crashDumps = async () => ({ crashes: 0, servers: 0, configured: true });
+		expect(await run()).toContain("Roblox crash dumps: none for this build");
+		// crash dumps off on the backend, or an older backend: no line at all
+		fleet.crashDumps = async () => ({ crashes: 0, servers: 0, configured: false });
+		expect(await run()).not.toContain("crash dumps");
+		fleet.crashDumps = async () => undefined;
+		expect(await run()).not.toContain("crash dumps");
 	});
 	test("alerts: newest last, --follow prints only new ones", async () => {
 		const proj = project();
