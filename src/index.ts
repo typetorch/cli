@@ -487,6 +487,8 @@ ${API_KEYS_USAGE}`,
 		usage: `typetorch assets sync [--dry-run] [--deploy <branch>] [--place-version <n>] [--moderation-timeout <s>]
 typetorch assets status [--place-version <n>]
 typetorch assets sync|status --studio-export <file>
+typetorch assets rollback <key>... (--ref <git rev> | --to <n>) [--dry-run]
+typetorch assets rollback --all --ref <git rev> [--dry-run]
 typetorch assets list
 typetorch assets types [--out <file>]
 
@@ -507,6 +509,15 @@ typetorch assets types [--out <file>]
                      --no-registry and the key file flags are passed on). A prod-channel branch needs the lockfile
                      committed first, so --deploy refuses it when the sync changes the lockfile.
   status  export + diff, nothing uploaded or written
+  rollback  pins keys back to an older version in the lockfile; nothing is uploaded. Servers load the pinned
+          assetVersionId, so the lockfile is the rollback (commit it, then deploy; a deploy rollback brings older
+          assets back with its payload by itself).
+    --ref <rev>   the key's entry from the lockfile at that git commit (--all: that whole lockfile)
+    --to <n>      the key's version n, from any committed lockfile; when none recorded it, Roblox's versions:rollback
+                  (Beta, asset:write) makes it the latest version and a resolve task reads its assetVersionId
+    A per-key rollback records place version 0 (the place's copies no longer match every entry: new servers load
+    every key whose place copy carries no matching hash). The next sync uploads the place's copies again: fix the
+    place first.
   list    the lockfile
   types   writes src/shared/assets.gen.ts (or --out): HOT_ASSETS (key -> class) and the HotAssetKey type, from the
           lockfile; sync refreshes it once it exists

@@ -277,6 +277,7 @@ show whether signing is ready, with placeholders instead of real signatures. Any
 | `typetorch reject <id> [--reason]` / `typetorch proposals [--all]` | drop a proposal / list them |
 | `typetorch assets sync [--dry-run] [--deploy <branch>] [--place-version <n> \| --studio-export <file>]` | hot assets: export the instances marked `TypeTorchAsset` from the place's latest published version (or the Studio plugin's export), upload new and changed ones, write `typetorch.assets.lock.json`; see "Hot assets" |
 | `typetorch assets status` / `typetorch assets list` | export + diff without uploading / the lockfile |
+| `typetorch assets rollback <key>... (--ref <rev> \| --to <n>) [--dry-run]` / `--all --ref <rev>` | pin hot assets back to an older version in the lockfile; nothing is uploaded; see "Hot assets" |
 | `typetorch remote-claude [--users <ids>] [...]` | runs `typetorch-dev-server remote-claude` ([`@typetorch/dev-server`](https://github.com/typetorch/dev-server)) with the same arguments in this terminal, and exits with its code: devs prompt Claude Code on this machine from the in-game DEV > Claude tab (dev-channel branches only). `--users` is remembered once given; until then the dev-server (0.3+) defaults to the owners in typetorch.json `members`. Found in `TYPETORCH_DEV_SERVER` (an entry), `node_modules/@typetorch/dev-server` in the game repo or a parent, next to this CLI (`npm i -g @typetorch/dev-server`; with npx: `npx -p @typetorch/cli -p @typetorch/dev-server typetorch remote-claude ...`), or a sibling `../dev-server` checkout; else a clear error. It gets the real environment (the dev-server reads the key, `--env-file` / `TYPETORCH_ENV_FILE` and `.env` itself) |
 | `typetorch dev [--users <ids>] [...]` | the same as `typetorch remote-claude` |
 | `typetorch serve [--detach] [--project <file>] [--port <n>] [--no-watch] [--no-live] [--with <scripts>] [--dev-branch <b>]` | the Studio dev loop in one process: rbxtsc -w, `rojo serve`, the game's `live` script (on by default when package.json has one; `--no-live` off), extra package.json scripts, and the control API the TypeTorch Studio plugin attaches to by itself; `--dev-branch`: where the plugin's "Publish to dev" deploys hot assets (default `dev`); see "Studio: typetorch serve" |
@@ -870,6 +871,27 @@ versions without a restart (the framework's `hotAsset`). Guide: [Hot assets](htt
      `--moderation-timeout` and the key file flags are passed on) when the Assets attribute changes. A prod-channel
      branch only takes clean builds, so `--deploy` to one is refused while the sync changes the lockfile: sync, commit,
      then deploy.
+- **`typetorch assets rollback`:** servers never load a hot asset's latest version: they load the `ver` the lockfile
+  pins (`LoadAssetVersion`), so rolling back is a lockfile change, and rolling back a deploy (`typetorch rollback`)
+  already brings back the older assets with the older payload. To roll back assets without a deploy rollback:
+  - `--ref <git rev> <key>...` takes each key's entry from the lockfile at that commit; `--all --ref <rev>` restores
+    that whole lockfile (its place version too: it was true for that version).
+  - `--to <n> <key>` finds version `n` of the key's asset in the current lockfile or any committed one (last 200
+    commits). Only when none recorded it does the CLI call Roblox: `POST /assets/v1/assets/{id}/versions:rollback`
+    (Beta, `asset:write`) makes version `n` the asset's latest (Roblox's newest version must be the one the lockfile
+    pins, else it refuses: sync first; a run whose resolve failed is finished by running it again, without a second
+    rollback), and a Luau Execution task reads that version's assetVersionId and
+    `TypeTorchAssetHash` (Open Cloud has no lookup from a version number to the assetVersionId `LoadAssetVersion`
+    needs). Version 1 (the sync's placeholder) is refused.
+  - A per-key rollback writes **place version 0**: the place's own copies no longer match every entry, and new servers
+    would otherwise adopt the place's (newer) copy of a rolled-back key. New servers then adopt a place copy only when
+    its `TypeTorchAssetHash` matches its entry (published places carry none), so they load the hot assets from their
+    pinned versions, as after a Studio export (the upload path; see
+    [the 2026-10-13 incident](docs/incidents/2026-10-13-backup-refresh-hot-assets.md)); running servers swap only the
+    rolled-back keys. The backup's `HotAssetsPlaceVersion` vouch never matches version 0.
+  - The place still holds the newer copies, so the next `typetorch assets sync` uploads them again: revert them in the
+    place (and publish) before syncing. Then commit the lockfile and deploy. `--dry-run` shows the plan and sends
+    nothing. Logged to `assets.jsonl` (`rolledback`).
 - **`typetorch assets status`:** export + diff only (`upToDate` in `--json`). In `--json`, every change that isn't
   `unchanged` carries a `diff` (`src/assetdiff.ts`, what the plugin's Diff button shows): `entries` of instances
   `added`, `removed` or `changed` (path inside the asset, class, and for changed ones the properties with their old

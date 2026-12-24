@@ -41,6 +41,7 @@ import {
 	writeAssetsLock,
 	type AssetChange,
 	type AssetsLock,
+	type LockEntry,
 	type ExportResult,
 	type HotAssetUpload,
 	type ResolveItem,
@@ -55,6 +56,16 @@ import { branchChannel, branchNameError } from "../naming.ts";
 import { ApiError, type OpenCloud } from "../opencloud.ts";
 import { ASSETS_SYNC_LOCK, withStateLock } from "../state.ts";
 import { diffAsset, keepBaselines, readBaseline, type AssetDiff } from "../assetdiff.ts";
+import {
+	findRecorded,
+	lockAtRev,
+	lockHistory,
+	parseRollbackResolve,
+	pinnedEntry,
+	rollbackResolveScript,
+	rolledBackLock,
+	versionNumberOf,
+} from "../assetrollback.ts";
 import { KEY_FILE_FLAGS, openCloud, project, projectStateDir } from "./common.ts";
 import { deployCommand } from "./deploy.ts";
 
@@ -70,6 +81,10 @@ export const assetsFlags = {
 	propose: "boolean",
 	"proposed-by": "string",
 	"no-registry": "boolean",
+	// rollback
+	ref: "string",
+	to: "string",
+	all: "boolean",
 	...KEY_FILE_FLAGS,
 } as const;
 
@@ -508,10 +523,192 @@ function typesCommand(args: ParsedArgs) {
 
 export async function assetsCommand(args: ParsedArgs, deps: AssetsDeps = {}) {
 	const [sub, extra] = args.positionals;
+	if (sub === "rollback") return rollbackCommand(args, deps);
 	if (extra !== undefined) throw new UsageError(`unexpected argument "${extra}"`);
 	if (sub === "list") return listCommand(args);
 	if (sub === "types") return typesCommand(args);
 	if (sub === "status") return syncCommand(args, deps, "status");
 	if (sub === "sync") return syncCommand(args, deps, "sync");
-	throw new UsageError(`unknown assets subcommand "${sub ?? ""}" (sync, status, list, types)`);
+	throw new UsageError(`unknown assets subcommand "${sub ?? ""}" (sync, status, rollback, list, types)`);
+}
+
+// Rollback -----------------------------------------------------------------------------------------------------------
+
+interface RollbackRow {
+	key: string;
+	from: { n: number; ver: number; hash: string };
+	to: { n: number; ver: number; hash: string };
+	/** Where the old version's assetVersionId came from. */
+	source: string;
+}
+
+/**
+ * `typetorch assets rollback <key>... | --all (--ref <rev> | --to <n>) [--dry-run]` (see ../assetrollback.ts): pins
+ * keys back to an older version in the lockfile; nothing is uploaded. Only `--to <n>` with a version no committed
+ * lockfile recorded calls Roblox (versions:rollback, then a resolve task).
+ */
+async function rollbackCommand(args: ParsedArgs, deps: AssetsDeps) {
+	const proj = project(args);
+	const { universeId, placeId } = proj.config;
+	const keys = args.positionals.slice(1);
+	const all = flagBool(args, "all");
+	const ref = flagString(args, "ref");
+	const toFlag = flagString(args, "to");
+	const dryRun = flagBool(args, "dry-run");
+	if ((ref === undefined) === (toFlag === undefined)) throw new UsageError("rollback needs exactly one of --ref <git rev> or --to <version number>");
+	if (all && keys.length) throw new UsageError("--all or keys, not both");
+	if (!all && keys.length === 0) throw new UsageError("name the keys to roll back (or --all with --ref)");
+	if (toFlag !== undefined && (all || keys.length !== 1)) throw new UsageError("--to <n> rolls back one key");
+	const lock = readAssetsLock(proj.root);
+	if (!lock) throw new UsageError(`no ${ASSETS_LOCK_FILE}: nothing to roll back`);
+	for (const key of keys) if (!lock.assets[key]) throw new UsageError(`"${key}" isn't in ${ASSETS_LOCK_FILE}`);
+
+	const rows: RollbackRow[] = [];
+	const pins = new Map<string, LockEntry>();
+	let whole: AssetsLock | undefined;
+	let remote: { key: string; entry: LockEntry; n: number; resumeN?: number } | undefined;
+	const row = (key: string, from: LockEntry, to: LockEntry, source: string): RollbackRow => ({
+		key,
+		from: { n: from.n, ver: from.ver, hash: from.hash },
+		to: { n: to.n, ver: to.ver, hash: to.hash },
+		source,
+	});
+
+	if (ref !== undefined) {
+		const { lock: old, error } = lockAtRev(proj.root, ref);
+		if (!old) throw new UsageError(error!);
+		if (all) {
+			whole = old;
+			for (const key of new Set([...Object.keys(lock.assets), ...Object.keys(old.assets)])) {
+				const a = lock.assets[key];
+				const b = old.assets[key];
+				if (a && b && a.ver === b.ver && a.hash === b.hash) continue;
+				if (a && b) rows.push(row(key, a, b, `--ref ${ref}`));
+				else info(dim(`  ${key}: ${a ? `not in ${ASSETS_LOCK_FILE} at ${ref}: leaves the lockfile` : `only at ${ref}: comes back`}`));
+			}
+		} else {
+			for (const key of keys) {
+				const entry = old.assets[key];
+				if (!entry) throw new UsageError(`"${key}" isn't in ${ASSETS_LOCK_FILE} at ${ref}`);
+				const current = lock.assets[key];
+				if (current.ver === entry.ver && current.hash === entry.hash) {
+					info(dim(`  ${key}: v${current.n} at ${ref} too: unchanged`));
+					continue;
+				}
+				pins.set(key, pinnedEntry(current, entry));
+				rows.push(row(key, current, entry, `--ref ${ref}`));
+			}
+		}
+	} else {
+		const key = keys[0];
+		const current = lock.assets[key];
+		const n = Number(toFlag);
+		if (!Number.isSafeInteger(n) || n < 1) throw new UsageError(`--to: "${toFlag}" isn't a version number`);
+		if (n === current.n) {
+			info(dim(`${key} is already at version ${n}: nothing to do`));
+			if (isJson()) emitJson({ dryRun, rolledBack: [], written: false, lock: { placeVersion: lock.placeVersion } });
+			return;
+		}
+		const found = findRecorded([{ rev: "the current lockfile", lock }, ...lockHistory(proj.root)], key, current.id, n);
+		if (found) {
+			pins.set(key, pinnedEntry(current, found.entry));
+			rows.push(row(key, current, found.entry, found.rev === "the current lockfile" ? found.rev : `git ${found.rev.slice(0, 7)}`));
+		} else {
+			// Version 1 of an asset the sync created is its placeholder.
+			if (n === 1) throw new UsageError(`${key}: version 1 is the placeholder \`typetorch assets sync\` creates, not a real version`);
+			remote = { key, entry: current, n };
+		}
+	}
+
+	const oc = remote ? (deps.assets ?? openCloud("assets")!) : undefined;
+	if (remote && oc) {
+		// Roblox must not hold versions the lockfile doesn't know: the resolve step tells the new version by "not the
+		// one the lockfile pins".
+		const { key, entry, n } = remote;
+		let newest: number | undefined;
+		try {
+			newest = versionNumberOf((await oc.call("GET", `/assets/v1/assets/${entry.id}/versions?maxPageSize=1`))?.assetVersions?.[0]?.path);
+		} catch (error) {
+			explainRefusal(error, `listing the versions of asset ${entry.id}`, "asset:read");
+		}
+		// A run whose versions:rollback went through but whose resolve failed: Roblox's newest version is that rollback,
+		// so finish it (resolve only) instead of rolling back again.
+		const earlier = readAssetLog(projectStateDir(proj), universeId).findLast((r) => r.event === "rolledback" && r.key === key && r.assetId === entry.id);
+		if (newest !== entry.n && newest !== undefined && earlier?.to === n && earlier.n === newest) {
+			remote.resumeN = newest;
+			info(`${key}: asset ${entry.id} v${newest} is an earlier rollback to v${n} this machine made; ${dryRun ? "would resolve" : "resolving"} it without rolling back again`);
+		} else if (newest !== entry.n) {
+			throw new AssetsError(`${key}: Roblox's newest version of asset ${entry.id} is ${newest ?? "unknown"}, the lockfile pins ${entry.n}. Run \`typetorch assets sync\` first, or roll back with --ref <commit>`);
+		}
+		else if (n > newest!) throw new UsageError(`${key}: asset ${entry.id} has no version ${n} (newest: ${newest})`);
+		else info(`${key}: version ${n} isn't in any committed ${ASSETS_LOCK_FILE}; ${dryRun ? "would ask" : "asking"} Roblox to roll asset ${entry.id} back to it (versions:rollback)`);
+	}
+
+	const next = remote ? undefined : rolledBackLock(lock, pins, whole);
+	if (!remote && rows.length === 0 && (!whole || formatAssetsLock(whole) === formatAssetsLock(lock))) {
+		if (isJson()) return emitJson({ dryRun, rolledBack: [], written: false, lock: { placeVersion: lock.placeVersion } });
+		return info(dim(`${ASSETS_LOCK_FILE} already pins those versions: nothing to do`));
+	}
+	if (dryRun) {
+		if (isJson()) return emitJson({ dryRun: true, rolledBack: rows, remote: remote ? { key: remote.key, assetId: remote.entry.id, to: remote.n } : null, lock: { placeVersion: next?.placeVersion ?? 0 } });
+		if (rows.length) info(table(["key", "from", "to", "source"], rows.map((r) => [r.key, `v${r.from.n} ${r.from.hash}`, `v${r.to.n} ${r.to.hash}`, r.source])));
+		info(bold(`dry run: nothing written${remote ? " and nothing sent to Roblox" : ""}`));
+		return;
+	}
+
+	const stateDir = projectStateDir(proj);
+	const written = await withStateLock(
+		stateDir,
+		`assets rollback ${proj.config.project}`,
+		async () => {
+			if (remote && oc) {
+				const { key, entry, n, resumeN } = remote;
+				let version: any;
+				if (resumeN === undefined) {
+					try {
+						version = await oc.call("POST", `/assets/v1/assets/${entry.id}/versions:rollback`, { json: { assetVersion: `assets/${entry.id}/versions/${n}` }, label: "asset rollback" });
+					} catch (error) {
+						explainRefusal(error, `rolling back asset ${entry.id}`, "asset:write");
+					}
+				}
+				const newN = resumeN ?? versionNumberOf(version?.path) ?? n;
+				if (resumeN === undefined) appendAssetLog(stateDir, { event: "rolledback", universeId, project: proj.config.project, key, assetId: entry.id, to: n, n: newN });
+				let moderation: string | undefined = resumeN === undefined ? version?.moderationResult?.moderationState : (await oc.waitForModeration(entry.id, flagInt(args, "moderation-timeout", 600))).state;
+				if (moderation !== undefined && moderation !== "Approved") moderation = (await oc.waitForModeration(entry.id, flagInt(args, "moderation-timeout", 600))).state;
+				if (moderation !== undefined && moderation !== "Approved") throw new AssetsError(`${key}: asset ${entry.id} v${newN} is ${moderation}; ${ASSETS_LOCK_FILE} NOT written`);
+				const item = { key, id: entry.id, notVer: entry.ver };
+				let run;
+				try {
+					run = await oc.runLuau(universeId, placeId, rollbackResolveScript([item]), 120);
+				} catch (error) {
+					explainRefusal(error, "creating the Luau Execution resolve task", LUAU_SCOPES);
+				}
+				const resolved = run.state === "COMPLETE" ? parseRollbackResolve(run.results, item) : { error: `the resolve task ended ${run.state}` };
+				if (resolved.error || resolved.ver === undefined || resolved.hash === undefined) {
+					appendAssetLog(stateDir, { event: "failed", universeId, project: proj.config.project, key, assetId: entry.id, error: `rollback resolve: ${resolved.error}`.slice(0, 500) });
+					throw new AssetsError(`${key}: Roblox rolled asset ${entry.id} back (version ${newN}), but its version id couldn't be confirmed: ${resolved.error}. ${ASSETS_LOCK_FILE} NOT written; nothing serves the latest version, so live servers are unaffected. Run \`typetorch assets rollback ${key} --to ${n}\` again in a minute: it resolves without rolling back again`);
+				}
+				const pinned = pinnedEntry(entry, { id: entry.id, ver: resolved.ver, n: newN, hash: resolved.hash });
+				pins.set(key, pinned);
+				rows.push(row(key, entry, pinned, `versions:rollback to v${n}`));
+			}
+			const result = rolledBackLock(lock, pins, whole);
+			if (formatAssetsLock(result) === formatAssetsLock(lock)) return undefined;
+			writeAssetsLock(proj.root, result);
+			if (existsSync(join(proj.root, ASSETS_TYPES_FILE))) writeTypes(proj.root, result);
+			appendAssetLog(stateDir, { event: "rolledback", universeId, project: proj.config.project, keys: rows.map((r) => r.key), placeVersion: result.placeVersion, ref: ref ?? null });
+			return result;
+		},
+		{ file: ASSETS_SYNC_LOCK, staleMs: 60 * 60_000 },
+	);
+
+	if (isJson()) return emitJson({ dryRun: false, rolledBack: rows, written: Boolean(written), lock: { placeVersion: (written ?? lock).placeVersion } });
+	if (!written) return info(dim(`${ASSETS_LOCK_FILE} already pins those versions: nothing written`));
+	info(table(["key", "from", "to", "source"], rows.map((r) => [r.key, `v${r.from.n} ${r.from.hash}`, `v${r.to.n} ${r.to.hash}`, r.source])));
+	info(bold(`wrote ${ASSETS_LOCK_FILE}${written.placeVersion === STUDIO_PLACE_VERSION ? " (place version 0)" : ` (place v${written.placeVersion})`}`));
+	if (written.placeVersion === STUDIO_PLACE_VERSION) {
+		warn("place version 0: new servers no longer adopt the place's copies by place version, only a copy whose TypeTorchAssetHash matches its entry (published places carry none, so most keys load their pinned version); rolled-back keys always load their pinned version, and running servers swap only those");
+	}
+	warn("the place still holds the newer copies: the next `typetorch assets sync` uploads them again. revert them in the place and publish before you sync");
+	info(`next: commit ${ASSETS_LOCK_FILE}, then \`typetorch deploy --branch <branch>\``);
 }
