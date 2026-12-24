@@ -30,6 +30,8 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sig
 export const CANONICAL_VERSION = "tt1";
 export const PIN_CANONICAL_VERSION = "tt1pin";
 export const REHEARSAL_CANONICAL_VERSION = "tt1rehearsal";
+/** Twin tickets (kernel 0.5.13, plans/41): a capture or a restore order for one server. */
+export const TWIN_CANONICAL_VERSION = "tt1twin";
 /** `r` on a head that `keys rotate` re-signed: same artifact, new seq, no swap. */
 export const RESIGN = "resign";
 
@@ -145,6 +147,35 @@ export function canonicalRehearsalString(fields: RehearsalFields): string {
 	return [REHEARSAL_CANONICAL_VERSION, fields.j, decimal("f", fields.f), decimal("t", fields.t), decimal("x", fields.x), fields.n].join("\n");
 }
 
+/**
+ * A twin ticket (kernel 0.5.13, Signing.twinCanonical). "capture": the server `j` snapshots its state for reading back
+ * (a = 0, h = "", l = 0). "restore": the Team Test server `j` becomes a twin of the snapshot with SHA-256 `h` (lowercase
+ * hex of the container) and base64 length `l`, running build `a`.
+ */
+export interface TwinFields {
+	o: "capture" | "restore";
+	j: string;
+	a: number;
+	h: string;
+	l: number;
+	x: number;
+	n: string;
+}
+
+/** The exact ticket bytes: "tt1twin\n" .. o .. "\n" .. j .. "\n" .. a .. "\n" .. h .. "\n" .. l .. "\n" .. x .. "\n" .. n */
+export function canonicalTwinString(fields: TwinFields): string {
+	if (!JOB_ID_PATTERN.test(fields.j)) throw new SigningError(`not a JobId: ${fields.j}`);
+	if (!/^[A-Za-z0-9-]{8,64}$/.test(fields.n)) throw new SigningError("n must be 8-64 letters, digits or dashes");
+	if (fields.o === "capture") {
+		if (fields.a !== 0 || fields.h !== "" || fields.l !== 0) throw new SigningError("a capture ticket names no build or snapshot (a = 0, h = \"\", l = 0)");
+	} else if (fields.o === "restore") {
+		if (fields.a === 0 || !/^[0-9a-f]{64}$/.test(fields.h) || fields.l === 0) throw new SigningError("a restore ticket needs a build, a SHA-256 (64 lowercase hex) and a length");
+	} else {
+		throw new SigningError(`unknown twin order ${String((fields as { o: unknown }).o)}`);
+	}
+	return [TWIN_CANONICAL_VERSION, fields.o, fields.j, decimal("a", fields.a), fields.h, decimal("l", fields.l), decimal("x", fields.x), fields.n].join("\n");
+}
+
 function base64Bytes(text: string, what: string): Buffer {
 	const trimmed = text.trim();
 	if (!/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) || trimmed.length % 4 !== 0) throw new SigningError(`${what} is not base64`);
@@ -247,6 +278,11 @@ export function signPinDual(signer: DualSigner, fields: PinFields): Signatures {
 
 export function signRehearsalDual(signer: DualSigner, fields: RehearsalFields): Signatures {
 	const text = canonicalRehearsalString(fields);
+	return { sig: signCanonical(signer.main, text), sigF: signCanonical(signer.fallback, text) };
+}
+
+export function signTwinDual(signer: DualSigner, fields: TwinFields): Signatures {
+	const text = canonicalTwinString(fields);
 	return { sig: signCanonical(signer.main, text), sigF: signCanonical(signer.fallback, text) };
 }
 

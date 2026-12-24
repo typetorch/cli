@@ -33,6 +33,7 @@ import {
 } from "./commands/fleet.ts";
 import { GATE_USAGE, TEST_USAGE, testCommand, testFlags } from "./commands/test.ts";
 import { BISECT_USAGE, bisectCommand, bisectFlags } from "./commands/bisect.ts";
+import { TWIN_USAGE, twinCommand, twinFlags } from "./commands/twin.ts";
 import { ROLLOUT_USAGE, WIDEN_USAGE } from "./rollout.ts";
 import { deploymentsCommand, deploymentsFlags } from "./commands/history.ts";
 import { JOIN_URL_USAGE, joinUrlCommand, joinUrlFlags } from "./commands/joinurl.ts";
@@ -385,6 +386,12 @@ ${ROLLOUT_USAGE}`,
 		run: (args) => bisectCommand(args),
 		summary: "find the first bad build, 5 builds tested at once",
 		usage: BISECT_USAGE,
+	},
+	twin: {
+		flags: twinFlags,
+		run: (args) => twinCommand(args),
+		summary: "copy a live server's state into a Team Test server (reproduce a bug)",
+		usage: TWIN_USAGE,
 	},
 	servers: {
 		flags: serversFlags,
