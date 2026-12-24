@@ -850,8 +850,8 @@ export async function applyInfra(input: { api: InfraApi; changes: Change[]; lock
 			const group = live.get(id) ?? [];
 			// Deletions only reach entries the plan named (managed, --prune): never an entry infra didn't make.
 			const doomed = d.deleteAll ? group : group.filter((e) => e.source !== d.source && (d.deleteSources ?? []).includes(e.source));
-			for (const e of doomed) structure.push({ identifier: { key: d.key, context: d.context, source: e.source }, delete: true });
 			if (change.action === "prune") {
+				for (const e of doomed) structure.push({ identifier: { key: d.key, context: d.context, source: e.source }, delete: true });
 				touched.push({ change, id, isNew: false });
 				continue;
 			}
@@ -868,6 +868,7 @@ export async function applyInfra(input: { api: InfraApi; changes: Change[]; lock
 				});
 				continue;
 			}
+			for (const e of doomed) structure.push({ identifier: { key: d.key, context: d.context, source: e.source }, delete: true });
 			const current = group.find((e) => e.source === d.source);
 			if (!current) structure.push({ identifier: { key: d.key, context: d.context, source: d.source! }, translations: [] });
 			const translations = Object.entries(d.translations ?? {})
@@ -913,7 +914,7 @@ export async function applyInfra(input: { api: InfraApi; changes: Change[]; lock
 				result.done.push(change);
 			}
 			else if (failedEntry.has(id)) result.failed.push({ change, error: failure });
-			// The entry exists (made now or before): infra manages it from here, even when a translation was refused.
+			// A translation was refused: a newly created entry stays claimed (step 1), an existing one stays unclaimed.
 			else result.failed.push({ change, error: `${isNew ? "the entry was added, but " : ""}${failure}` });
 		}
 		save(lock);
