@@ -927,7 +927,34 @@ versions without a restart (the framework's `hotAsset`). Guide: [Hot assets](htt
 
 ### Cloud test (the pre-publish gate)
 
-`typetorch test --cloud [<artifact>]` runs one Open Cloud Luau Execution task on the place's **latest published
+**Swap rehearsal (CLI 0.22, the default when it can run).** When the key may use Roblox's Game Server API
+(experimental, Dec 2026), `typetorch test --cloud` and the gate in `deploy` / `promote` / `rollback` / `approve` start a
+real **Team Test** server on the place's latest published version (`gameservers.ts`; never a Team Create server, which
+would forward the key's scopes to the task's cloud calls). There the place's **real kernel** boots, runs the branch's
+live build (its live head, what live servers run), gets a known value in its persist store, and hot-swaps to the
+candidate through its **real swap path** (the kernel's rehearsal box, `ServerStorage.TypeTorchRehearsal`, kernel
+0.5.11+, after it accepts a **ticket signed with the place's prod keys** for that server's JobId, the live build and
+the candidate, valid 14 minutes; the kernel swaps to no other build, and turns that server's fleet alerts, error
+reports and bundles off). It reports boot, errors during the run (fail), the **swap time**, the **persist handoff** (fail if the value
+didn't cross), the stop within the kernel's deadline (fail), errors after the stop and leftover instances (warnings)
+and server **memory** before and after. The server is always stopped (DELETE), also on a failure and on Ctrl+C;
+Roblox also stops an idle one after 3 minutes. Results go to `tests.jsonl` with `"mode": "rehearsal"` and
+`swapSeconds`.
+
+- **Fallback:** the classic test below runs instead, with one line saying why, when the Game Server API refuses the
+  key (401, 403, 404 or unavailable: one cheap list call first), the branch has no live build to swap from (or the
+  candidate is it), this machine has no signing key files for the place (`typetorch keys init` / `init --fallback`),
+  the server can't be created (the 5-per-place cap, rate limits), or the place's kernel has no rehearsal box (before
+  0.5.11). It falls back only **before** the rehearsal starts: a rehearsal that ran and failed fails the gate.
+- **`--classic-test`** (on `test`, `deploy`, `promote`, `rollback`, `approve` and `deploy --reupload`): the classic
+  test only, never the rehearsal.
+- **Key:** `OPENCLOUD_GAMESERVERS_KEY`, else the assets key (`OPENCLOUD_ASSETS_KEY`, then `OPENCLOUD_API_KEY`), with
+  `universe.place.luau-execution-session:read` + `:write` and edit access to the universe. Rate limits per key owner:
+  server starts 1/s (12/min), other calls 45/min; the client paces itself and waits on 429.
+- **Run it after `typetorch kernel deploy`** of kernel 0.5.11+; it also reports a kernel that rolled the candidate back
+  on its own during the run (its health check) as a failure.
+
+**Classic test.** `typetorch test --cloud --classic-test [<artifact>]` (or the fallback) runs one Open Cloud Luau Execution task on the place's **latest published
 version** (what live servers run). Measured on the test place: 9-11 s (the task itself about 7 s).
 
 1. `InsertService:LoadAsset` the payload (the path live servers use) and the kernel's mount checks: a payload root,

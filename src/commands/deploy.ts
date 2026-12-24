@@ -432,6 +432,8 @@ export async function deployCommand(args: ParsedArgs) {
 			artifact: { artifactId: meta.artifactId, assetId: upload.assetId },
 			test: testFlag,
 			skipTest,
+			classicTest: flagBool(args, "classic-test"),
+			keyPaths,
 			via: "deploy",
 			by,
 			retryHint: `The upload is approved and recorded: after a fix, deploy again (or once it passes: typetorch test --cloud ${upload.assetId}, then typetorch promote ${branch} ${upload.assetId})`,

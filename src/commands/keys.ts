@@ -684,7 +684,9 @@ export async function resignSettings(ctx: KeysContext, options: { alsoTrust?: re
 				return { outcome: "skipped", seq: read.record.seq };
 			}
 		}
-		const result = await changeSettings({ proj: ctx.proj, oc, signer, what: "re-sign the settings", mutate: (body) => body, resign: true });
+		// The old main keys typetorch.json still trusts vouch for the stored record too (the key file holds the new one).
+		const alsoTrust = mergeKeys(ctx.proj.config.signingPublicKeys, options.alsoTrust);
+		const result = await changeSettings({ proj: ctx.proj, oc, signer, what: "re-sign the settings", mutate: (body) => body, resign: true, alsoTrust });
 		info(`  settings     re-signed with the current keys as #${result.seq}${result.pinged ? " (servers pinged)" : ""}`);
 		return { outcome: "resigned", seq: result.seq };
 	} catch (error) {
