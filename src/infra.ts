@@ -145,6 +145,8 @@ export function validateInfra(raw: unknown): { infra?: InfraConfig; errors: stri
 					}
 					unknown(override, OVERRIDE_KEYS, overridePath);
 					text(override.name, `${overridePath}.name`, false, 50);
+					if (typeof override.name === "string" && override.name.trim() === "") errors.push(`${at(`${overridePath}.name`)} can't be empty`);
+					if (override.forSale === true && override.price === undefined && item.price === undefined) errors.push(`${at(`${overridePath}.forSale`)}: an item on sale needs a "price"`);
 					text(override.description, `${overridePath}.description`, false);
 					price(override.price, `${overridePath}.price`);
 					bool(override.forSale, `${overridePath}.forSale`);
@@ -185,6 +187,7 @@ export function validateInfra(raw: unknown): { infra?: InfraConfig; errors: stri
 	keyed(raw.notifications, ".notifications", (_key, item, path) => {
 		unknown(item, ["name", "content"], path);
 		text(item.name, `${path}.name`, false, 100);
+		if (typeof item.name === "string" && item.name.trim() === "") errors.push(`${at(`${path}.name`)} can't be empty`);
 		text(item.content, `${path}.content`, true, NOTIFICATION_TEXT_MAX);
 	});
 	if (errors.length) return { errors };
@@ -275,7 +278,6 @@ export class InfraApi {
 	constructor(
 		private readonly oc: Pick<OpenCloud, "call">,
 		readonly universeId: number,
-		private readonly fetchFn: () => typeof fetch = () => globalThis.fetch,
 	) {}
 
 	private saleBase(kind: SaleKind): string {
@@ -293,6 +295,7 @@ export class InfraApi {
 			token = body?.nextPageToken || undefined;
 			if (!token) break;
 		}
+		if (token) throw new Error("more pages than infra reads: refusing a partial list (a partial list would make items look gone)");
 		return out;
 	}
 
@@ -306,7 +309,7 @@ export class InfraApi {
 	}
 
 	private async publicJson(url: string): Promise<any> {
-		const response = await this.fetchFn()(url, { signal: AbortSignal.timeout(30_000) });
+		const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
 		const text = await response.text();
 		if (!response.ok) throw new Error(`GET ${url} answered ${response.status}${text ? `: ${text.slice(0, 200)}` : ""}`);
 		return text ? JSON.parse(text) : undefined;
@@ -321,6 +324,7 @@ export class InfraApi {
 			cursor = body?.nextPageCursor || undefined;
 			if (!cursor) break;
 		}
+		if (cursor) throw new Error("more pages than infra reads: refusing a partial list (a partial list would make items look gone)");
 		return out;
 	}
 
@@ -371,6 +375,7 @@ export class InfraApi {
 			cursor = body?.nextPageCursor || undefined;
 			if (!cursor) break;
 		}
+		if (cursor) throw new Error("more pages than infra reads: refusing a partial list (a partial list would make items look gone)");
 		return out;
 	}
 
@@ -389,6 +394,7 @@ export class InfraApi {
 			cursor = body?.nextPageCursor || undefined;
 			if (!cursor) break;
 		}
+		if (cursor) throw new Error("more pages than infra reads: refusing a partial list (a partial list would make items look gone)");
 		return out;
 	}
 
@@ -499,6 +505,16 @@ export function entryId(key: string, context: string): string {
 	return `${key}\u0000${context}`;
 }
 
+/** Live entries by (key, context); several when one key holds entries with different sources. */
+export function groupEntries(entries: LiveEntry[]): Map<string, LiveEntry[]> {
+	const out = new Map<string, LiveEntry[]>();
+	for (const e of entries) {
+		const id = entryId(e.key, e.context);
+		out.set(id, [...(out.get(id) ?? []), e]);
+	}
+	return out;
+}
+
 /** The diff between the config and the live state; pure (tests drive it with fixtures). */
 export function planInfra(input: { infra: InfraConfig; lock: InfraLock; live: LiveState; branch: string; prune: boolean }): Change[] {
 	const { infra, lock, live, branch, prune } = input;
@@ -507,7 +523,7 @@ export function planInfra(input: { infra: InfraConfig; lock: InfraLock; live: Li
 	for (const kind of ["products", "passes"] as const) {
 		if (!infra[kind] && Object.keys(lock[kind]).length === 0) continue;
 		if (live.errors[kind] || !live[kind]) {
-			for (const { key } of resolveSale(infra[kind], branch)) changes.push({ kind, key, action: "unknown", fields: [], note: live.errors[kind] });
+			for (const key of new Set([...resolveSale(infra[kind], branch).map((r) => r.key), ...Object.keys(lock[kind])])) changes.push({ kind, key, action: "unknown", fields: [], note: live.errors[kind] });
 			continue;
 		}
 		const items = live[kind]!;
@@ -521,9 +537,11 @@ export function planInfra(input: { infra: InfraConfig; lock: InfraLock; live: Li
 			let note: string | undefined;
 			if (lockedId !== undefined && !item) note = `the locked id ${lockedId} isn't in this universe any more: a new one is created`;
 			if (!item && lockedId === undefined) {
-				const sameName = items.filter((i) => i.name === spec.name && !claimed.has(i.id));
+				// A branch variant never adopts by name: it could be the product another branch sells.
+				const sameName = key.includes("@") ? [] : items.filter((i) => i.name === spec.name && !claimed.has(i.id));
 				if (sameName.length === 1) {
 					item = sameName[0];
+					claimed.add(item.id);
 					action = "adopt";
 					note = `adopts the existing "${spec.name}" (${item.id}) into the lockfile`;
 				} else if (sameName.length > 1) note = `${sameName.length} existing items are named "${spec.name}": a new one is created; put the right id in ${INFRA_LOCK_FILE} to adopt one`;
@@ -565,7 +583,7 @@ export function planInfra(input: { infra: InfraConfig; lock: InfraLock; live: Li
 	}
 
 	if (infra.badges || Object.keys(lock.badges).length) {
-		if (live.errors.badges || !live.badges) for (const key of Object.keys(infra.badges ?? {})) changes.push({ kind: "badges", key, action: "unknown", fields: [], note: live.errors.badges });
+		if (live.errors.badges || !live.badges) for (const key of new Set([...Object.keys(infra.badges ?? {}), ...Object.keys(lock.badges)])) changes.push({ kind: "badges", key, action: "unknown", fields: [], note: live.errors.badges });
 		else {
 			const badges = live.badges;
 			const claimed = new Set(Object.values(lock.badges));
@@ -580,6 +598,7 @@ export function planInfra(input: { infra: InfraConfig; lock: InfraLock; live: Li
 					const sameName = badges.filter((b) => b.name === spec.name && !claimed.has(b.id));
 					if (sameName.length === 1) {
 						badge = sameName[0];
+						claimed.add(badge.id);
 						action = "adopt";
 						note = `adopts the existing badge "${spec.name}" (${badge.id})`;
 					}
@@ -613,50 +632,63 @@ export function planInfra(input: { infra: InfraConfig; lock: InfraLock; live: Li
 
 	if (infra.localization || lock.localization.entries.length) {
 		const specs = infra.localization?.entries ?? {};
-		if (live.errors.localization) for (const key of Object.keys(specs)) changes.push({ kind: "localization", key, action: "unknown", fields: [], note: live.errors.localization });
-		else {
+		const managedIds = new Set(lock.localization.entries);
+		if (live.errors.localization) {
+			const keys = new Set([...Object.keys(specs), ...lock.localization.entries.map((e) => e.split("\u0000")[0])]);
+			for (const key of keys) changes.push({ kind: "localization", key, action: "unknown", fields: [], note: live.errors.localization });
+		} else {
 			const known = live.entries !== undefined;
-			const byId = new Map((live.entries ?? []).map((e) => [entryId(e.key, e.context), e]));
+			// Roblox keys an entry by key, context AND source, so one (key, context) can hold several entries.
+			const byId = groupEntries(live.entries ?? []);
 			for (const [key, spec] of Object.entries(specs)) {
 				const context = spec.context ?? "";
+				const id = entryId(key, context);
 				const translations = spec.translations ?? {};
-				const entry = byId.get(entryId(key, context));
+				const all = byId.get(id) ?? [];
+				const entry = all.find((e) => e.source === spec.source);
+				const others = all.filter((e) => e.source !== spec.source);
+				const managed = managedIds.has(id);
+				if (others.length && !managed) {
+					changes.push({ kind: "localization", key, action: "blocked", fields: [], note: `the table already has "${key}" with another source ("${others[0].source}") that infra didn't make: change or delete it in Creator Hub first` });
+					continue;
+				}
+				if (others.length && !prune) {
+					changes.push({ kind: "localization", key, action: "noop", fields: [{ field: "source", from: others[0].source, to: spec.source }], note: "source changed: Roblox keys entries by their source, so this replaces the entry; run with --prune to do it" });
+					continue;
+				}
+				const deleteSources = others.map((e) => e.source);
 				if (!entry) {
 					changes.push({
 						kind: "localization",
 						key,
-						action: "create",
-						fields: [{ field: "source", from: undefined, to: spec.source }, ...Object.entries(translations).map(([locale, to]) => ({ field: locale, from: undefined, to }))],
-						note: known ? undefined : "the table isn't looked up by plan (Roblox's lookup creates one when missing): apply finds it, and records its id",
-						desired: { key, context, source: spec.source, translations },
+						action: deleteSources.length ? "update" : "create",
+						fields: [{ field: "source", from: deleteSources[0], to: spec.source }, ...Object.entries(translations).map(([locale, to]) => ({ field: locale, from: undefined, to }))],
+						note: deleteSources.length ? "source changed: the old entry is replaced" : known ? undefined : "the table isn't looked up by plan (Roblox's lookup creates one when missing): apply finds it, and records its id",
+						desired: { key, context, source: spec.source, translations, deleteSources },
 					});
 					continue;
 				}
 				const fields: FieldChange[] = [];
-				let note: string | undefined;
-				if (entry.source !== spec.source) {
-					fields.push({ field: "source", from: entry.source, to: spec.source });
-					note = prune ? "source changed: the old entry is replaced" : "source changed: a new entry is added; --prune removes the old one";
-				}
 				for (const [locale, text] of Object.entries(translations)) if (entry.translations[locale] !== text) fields.push({ field: locale, from: entry.translations[locale], to: text });
-				changes.push({ kind: "localization", key, action: fields.length ? "update" : "noop", fields, note, desired: { key, context, source: spec.source, translations, replaceOld: prune && entry.source !== spec.source } });
+				if (deleteSources.length) fields.push({ field: "old source", from: deleteSources.join(", "), to: undefined });
+				changes.push({ kind: "localization", key, action: fields.length ? "update" : "noop", fields, desired: { key, context, source: spec.source, translations, deleteSources } });
 			}
 			// Prune: only entries the lockfile says infra made.
 			for (const managed of lock.localization.entries) {
 				const [key, context = ""] = managed.split("\u0000");
 				if (specs[key] && (specs[key].context ?? "") === context) continue;
-				const entry = byId.get(managed);
-				if (!entry && known) {
-					if (prune) changes.push({ kind: "localization", key, action: "prune", fields: [], note: "already gone: dropped from the lockfile", desired: { key, context, gone: true } });
+				const entries = byId.get(managed) ?? [];
+				if (!entries.length && known) {
+					if (prune) changes.push({ kind: "localization", key, action: "prune", fields: [], note: "already gone: dropped from the lockfile", desired: { key, context, deleteSources: [] } });
 					continue;
 				}
-				changes.push({ kind: "localization", key, action: prune ? "prune" : "noop", fields: [], note: prune ? "deleted from the table" : "no longer in typetorch.json: --prune deletes it from the table", desired: prune ? { key, context, source: entry?.source } : undefined });
+				changes.push({ kind: "localization", key, action: prune ? "prune" : "noop", fields: [], note: prune ? "deleted from the table" : "no longer in typetorch.json: --prune deletes it from the table", desired: prune ? { key, context, deleteAll: true } : undefined });
 			}
 		}
 	}
 
 	if (infra.notifications || Object.keys(lock.notifications).length) {
-		if (live.errors.notifications || !live.notifications) for (const key of Object.keys(infra.notifications ?? {})) changes.push({ kind: "notifications", key, action: "unknown", fields: [], note: live.errors.notifications });
+		if (live.errors.notifications || !live.notifications) for (const key of new Set([...Object.keys(infra.notifications ?? {}), ...Object.keys(lock.notifications)])) changes.push({ kind: "notifications", key, action: "unknown", fields: [], note: live.errors.notifications });
 		else {
 			const strings = live.notifications;
 			const claimed = new Set(Object.values(lock.notifications));
@@ -670,6 +702,7 @@ export function planInfra(input: { infra: InfraConfig; lock: InfraLock; live: Li
 					const sameName = strings.filter((s) => s.name === name && !claimed.has(s.id));
 					if (sameName.length === 1) {
 						item = sameName[0];
+						claimed.add(item.id);
 						action = "adopt";
 						note = `adopts the existing string "${name}"`;
 					}
@@ -776,7 +809,7 @@ export interface ApplyResult {
  * Sends the plan. Each create's id goes into the lockfile right away (`save` after every change that touched it), so a
  * failure half way leaves a lockfile that knows everything already created. Creates are never retried.
  */
-export async function applyInfra(input: { api: InfraApi; changes: Change[]; lock: InfraLock; paymentSourceType: 1 | 2; save: (lock: InfraLock) => void }): Promise<ApplyResult> {
+export async function applyInfra(input: { api: InfraApi; changes: Change[]; lock: InfraLock; paymentSourceType: 1 | 2; save: (lock: InfraLock) => void; tableId?: string }): Promise<ApplyResult> {
 	const { api, changes, lock, save } = input;
 	const result: ApplyResult = { done: [], failed: [] };
 	const sendable = changes.filter((c) => ["create", "update", "adopt", "prune"].includes(c.action));
@@ -792,66 +825,76 @@ export async function applyInfra(input: { api: InfraApi; changes: Change[]; lock
 		}
 	}
 	if (local.length) {
+		let tableId: string;
+		let live: Map<string, LiveEntry[]>;
 		try {
-			const tableId = lock.localization.tableId ?? (await api.localizationTable());
+			tableId = input.tableId ?? lock.localization.tableId ?? (await api.localizationTable());
 			if (lock.localization.tableId !== tableId) {
 				lock.localization.tableId = tableId;
 				save(lock);
 			}
 			// Entries known only after the table lookup: an entry the plan thought new may exist already.
-			const live = new Map((await api.listEntries(tableId)).map((e) => [entryId(e.key, e.context), e]));
-			// Two steps, so a refused translation is told apart from a refused entry: (1) deletions and the entries
-			// themselves (identifier only), (2) the translations of the entries that exist.
-			const structure: unknown[] = [];
-			const translationsOut: unknown[] = [];
-			const touched: { change: Change; id: string; isNew: boolean }[] = [];
-			for (const change of local) {
-				const d = change.desired as { key: string; context: string; source?: string; translations?: Record<string, string>; replaceOld?: boolean; gone?: boolean };
-				const id = entryId(d.key, d.context);
-				if (change.action === "prune") {
-					if (!d.gone && live.has(id)) structure.push({ identifier: { key: d.key, context: d.context, source: live.get(id)!.source }, delete: true });
-					touched.push({ change, id, isNew: false });
-					continue;
-				}
-				const current = live.get(id);
-				const sourceChanged = current !== undefined && current.source !== d.source;
-				if (sourceChanged && d.replaceOld) structure.push({ identifier: { key: d.key, context: d.context, source: current.source }, delete: true });
-				if (!current || sourceChanged) structure.push({ identifier: { key: d.key, context: d.context, source: d.source }, translations: [] });
-				const translations = Object.entries(d.translations ?? {})
-					.filter(([locale, text]) => !current || sourceChanged || current.translations[locale] !== text)
-					.map(([locale, translationText]) => ({ locale, translationText }));
-				if (translations.length) translationsOut.push({ identifier: { key: d.key, context: d.context, source: d.source }, translations });
-				touched.push({ change, id, isNew: !current || sourceChanged });
-			}
-			const failedEntry = new Map<string, string>();
-			const failedTranslation = new Map<string, string>();
-			const note = (map: Map<string, string>, failed: unknown[]) => {
-				for (const f of failed as any[]) map.set(entryId(String(f?.identifier?.key ?? ""), String(f?.identifier?.context ?? "")), localizationErrorWords(f));
-			};
-			if (structure.length) note(failedEntry, (await api.patchEntries(tableId, structure)).failed);
-			const sendTranslations = translationsOut.filter((t: any) => !failedEntry.has(entryId(t.identifier.key, t.identifier.context)));
-			if (sendTranslations.length) note(failedTranslation, (await api.patchEntries(tableId, sendTranslations)).failed);
-			for (const { change, id, isNew } of touched) {
-				if (change.action === "prune") {
-					if (failedEntry.has(id)) result.failed.push({ change, error: failedEntry.get(id)! });
-					else {
-						lock.localization.entries = lock.localization.entries.filter((e) => e !== id);
-						result.done.push(change);
-					}
-					continue;
-				}
-				if (failedEntry.has(id)) {
-					result.failed.push({ change, error: failedEntry.get(id)! });
-					continue;
-				}
-				// The entry exists (made now or before): infra manages it from here, even when a translation was refused.
-				if (!lock.localization.entries.includes(id)) lock.localization.entries.push(id);
-				if (failedTranslation.has(id)) result.failed.push({ change, error: `${isNew ? "the entry was added, but " : ""}${failedTranslation.get(id)!}` });
-				else result.done.push(change);
-			}
-			save(lock);
+			live = groupEntries(await api.listEntries(tableId));
 		} catch (error) {
 			for (const change of local) result.failed.push({ change, error: applyErrorWords("localization", error) });
+			return result;
+		}
+		// Two steps, so a refused translation is told apart from a refused entry: (1) deletions and the entries
+		// themselves (identifier only), (2) the translations of the entries that exist.
+		const structure: unknown[] = [];
+		const translationsOut: { identifier: { key: string; context: string; source: string }; translations: unknown[] }[] = [];
+		const touched: { change: Change; id: string; isNew: boolean }[] = [];
+		for (const change of local) {
+			const d = change.desired as { key: string; context: string; source?: string; translations?: Record<string, string>; deleteSources?: string[]; deleteAll?: boolean };
+			const id = entryId(d.key, d.context);
+			const group = live.get(id) ?? [];
+			// Deletions only reach entries the plan named (managed, --prune): never an entry infra didn't make.
+			const doomed = d.deleteAll ? group : group.filter((e) => e.source !== d.source && (d.deleteSources ?? []).includes(e.source));
+			for (const e of doomed) structure.push({ identifier: { key: d.key, context: d.context, source: e.source }, delete: true });
+			if (change.action === "prune") {
+				touched.push({ change, id, isNew: false });
+				continue;
+			}
+			const current = group.find((e) => e.source === d.source);
+			if (!current) structure.push({ identifier: { key: d.key, context: d.context, source: d.source! }, translations: [] });
+			const translations = Object.entries(d.translations ?? {})
+				.filter(([locale, text]) => current?.translations[locale] !== text)
+				.map(([locale, translationText]) => ({ locale, translationText }));
+			if (translations.length) translationsOut.push({ identifier: { key: d.key, context: d.context, source: d.source! }, translations });
+			touched.push({ change, id, isNew: !current });
+		}
+		const failedEntry = new Map<string, string>();
+		const failedTranslation = new Map<string, string>();
+		const note = (map: Map<string, string>, failed: unknown[]) => {
+			for (const f of failed as any[]) map.set(entryId(String(f?.identifier?.key ?? ""), String(f?.identifier?.context ?? "")), localizationErrorWords(f));
+		};
+		try {
+			if (structure.length) note(failedEntry, (await api.patchEntries(tableId, structure)).failed);
+		} catch (error) {
+			for (const { change } of touched) result.failed.push({ change, error: applyErrorWords("localization", error) });
+			return result;
+		}
+		// Step 1 went through: record it before the translations, so a failure there loses nothing.
+		for (const { change, id } of touched) {
+			if (failedEntry.has(id)) continue;
+			if (change.action === "prune") lock.localization.entries = lock.localization.entries.filter((e) => e !== id);
+			else if (!lock.localization.entries.includes(id)) lock.localization.entries.push(id);
+		}
+		save(lock);
+		const sendTranslations = translationsOut.filter((t) => !failedEntry.has(entryId(t.identifier.key, t.identifier.context)));
+		let translationError: string | undefined;
+		try {
+			if (sendTranslations.length) note(failedTranslation, (await api.patchEntries(tableId, sendTranslations)).failed);
+		} catch (error) {
+			translationError = applyErrorWords("localization", error);
+		}
+		const translated = new Set(sendTranslations.map((t) => entryId(t.identifier.key, t.identifier.context)));
+		for (const { change, id, isNew } of touched) {
+			const failure = failedEntry.get(id) ?? failedTranslation.get(id) ?? (translationError && translated.has(id) ? translationError : undefined);
+			if (!failure) result.done.push(change);
+			else if (failedEntry.has(id)) result.failed.push({ change, error: failure });
+			// The entry exists (made now or before): infra manages it from here, even when a translation was refused.
+			else result.failed.push({ change, error: `${isNew ? "the entry was added, but " : ""}${failure}` });
 		}
 	}
 	return result;

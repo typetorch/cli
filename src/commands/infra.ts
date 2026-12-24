@@ -9,7 +9,7 @@
  * The key: OPENCLOUD_INFRA_KEY, else OPENCLOUD_API_KEY (scopes per kind in infra.ts). Badge reads need no key.
  */
 import { flagBool, flagString, UsageError, type ParsedArgs } from "../args.ts";
-import { registerSecret, settings } from "../env.ts";
+import { INFRA_KEY_VAR, settings } from "../env.ts";
 import { InfraApi, INFRA_LOCK_FILE, applyInfra, formatPlan, hasWork, planInfra, readInfraLock, readLive, writeInfraLock, type InfraConfig } from "../infra.ts";
 import { interaction, NotInteractiveError } from "../interact.ts";
 import { bold, emitJson, info, isJson, warn } from "../log.ts";
@@ -19,7 +19,6 @@ import { project } from "./common.ts";
 
 export const infraFlags = { branch: "string", prune: "boolean", yes: "boolean" } as const;
 
-export const INFRA_KEY_VAR = "OPENCLOUD_INFRA_KEY";
 
 export const INFRA_USAGE = `typetorch infra plan [--branch <name>] [--prune] [--json]
 typetorch infra apply [--branch <name>] [--prune] [--yes]
@@ -83,6 +82,7 @@ export async function infraCommand(args: ParsedArgs, deps: InfraDeps = {}): Prom
 		return;
 	}
 	if (!flagBool(args, "yes")) {
+		if (isJson()) throw new UsageError("infra apply --json needs --yes (it can't ask)");
 		const confirm = deps.confirm ?? ((q: string) => interaction().confirm(q));
 		let yes: boolean;
 		try {
@@ -97,8 +97,7 @@ export async function infraCommand(args: ParsedArgs, deps: InfraDeps = {}): Prom
 		}
 	}
 	const paymentSourceType = "groupId" in proj.config.creator ? 2 : 1;
-	const result = await applyInfra({ api, changes, lock, paymentSourceType, save: (next) => writeInfraLock(proj.root, next) });
-	writeInfraLock(proj.root, lock);
+	const result = await applyInfra({ api, changes, lock, paymentSourceType, tableId: live.tableId, save: (next) => writeInfraLock(proj.root, next) });
 	if (isJson()) {
 		emitJson({
 			universeId: proj.config.universeId,
@@ -117,10 +116,7 @@ export async function infraCommand(args: ParsedArgs, deps: InfraDeps = {}): Prom
 function keyedCloud(): OpenCloud {
 	const s = settings();
 	const own = s.first([INFRA_KEY_VAR]);
-	if (own) {
-		registerSecret(own.value);
-		return new OpenCloud(own.value);
-	}
+	if (own) return new OpenCloud(own.value);
 	const shared = s.apiKey();
 	if (shared) return new OpenCloud(shared.key);
 	throw new Error(`no Open Cloud key for infra: set ${INFRA_KEY_VAR} or OPENCLOUD_API_KEY in ${s.describeSources()} (scopes: typetorch help infra)`);

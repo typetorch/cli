@@ -104,6 +104,8 @@ export const BASIN_NAMESPACE_DEFAULT = "typetorch";
  * (OPENCLOUD_ASSETS_KEY, then the shared key). Only TEAM_TEST servers are ever started with it (they forward no scopes).
  */
 export const GAMESERVERS_KEY_VAR = "OPENCLOUD_GAMESERVERS_KEY";
+/** `typetorch infra`'s own Open Cloud key (products, passes, badges, localization, notification strings), else OPENCLOUD_API_KEY. */
+export const INFRA_KEY_VAR = "OPENCLOUD_INFRA_KEY";
 
 /** CLI 0.2's plaintext signing seed variable: no longer read, but still a secret wherever it is left. */
 export const LEGACY_SIGNING_KEY_VAR = "TYPETORCH_SIGNING_KEY";
@@ -113,6 +115,7 @@ export const SECRET_VARS: readonly string[] = [
 	...Object.values(JOB_KEY_VARS),
 	NOTIFY_KEY_VAR,
 	GAMESERVERS_KEY_VAR,
+	INFRA_KEY_VAR,
 	BACKEND_KEY_VAR,
 	ADMIN_TOKEN_VAR,
 	...Object.keys(REMOVED_VARS),

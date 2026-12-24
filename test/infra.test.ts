@@ -168,10 +168,30 @@ describe("planInfra", () => {
 			["shop", "update"],
 			["old", "prune"],
 		]);
-		expect(changes[1].desired).toMatchObject({ replaceOld: true });
+		expect(changes[1].desired).toMatchObject({ deleteSources: ["Shop"] });
+		// Without --prune a source change replaces nothing (it would delete the old entry).
+		const noPrune = planInfra({ infra, lock, branch: "prod", prune: false, live: live({ entries, tableId: "t" }) });
+		expect(noPrune.find((c) => c.key === "shop")).toMatchObject({ action: "noop", note: expect.stringContaining("--prune") });
+		// An entry infra didn't make, with another source: blocked, never deleted, even with --prune.
+		const foreign = planInfra({ infra: { localization: { entries: { scraped: { source: "Mine" } } } }, lock: emptyLock(U), branch: "prod", prune: true, live: live({ entries, tableId: "t" }) });
+		expect(foreign.map((c) => [c.key, c.action, c.desired])).toEqual([["scraped", "blocked", undefined]]);
 		// Without a table id, plan doesn't look the table up (that lookup can create one).
 		const unknown = planInfra({ infra, lock: emptyLock(U), branch: "prod", prune: false, live: live({ entries: undefined }) });
 		expect(unknown[0].note).toContain("isn't looked up by plan");
+	});
+
+	test("adoption: one live item per key; a branch variant never adopts prod's item by name; a refused read lists locked keys too", () => {
+		const infra: InfraConfig = { products: { a: { name: "Same" }, b: { name: "Same" }, coins: { name: "Coins", branches: { dev: { name: "Coins" } } } } };
+		const items = [product(1, "Same"), product(2, "Coins", { price: 25, forSale: true })];
+		const prod = planInfra({ infra, lock: emptyLock(U), branch: "prod", prune: false, live: live({ products: items }) });
+		expect(prod.filter((c) => c.action === "adopt").map((c) => [c.key, c.id])).toEqual([["a", 1], ["coins", 2]]);
+		expect(prod.find((c) => c.key === "b")!.action).toBe("create");
+		const dev = planInfra({ infra, lock: emptyLock(U), branch: "dev", prune: false, live: live({ products: items }) });
+		expect(dev.find((c) => c.key === "coins@dev")!.action).toBe("create");
+		const lock = emptyLock(U);
+		lock.products = { removed: 9 };
+		const refused = planInfra({ infra: {}, lock, branch: "prod", prune: true, live: live({ products: undefined, errors: { products: "403" } }) });
+		expect(refused.map((c) => [c.key, c.action])).toEqual([["removed", "unknown"]]);
 	});
 
 	test("notification strings: create, update, adopt; a refused read is unknown, never applied", () => {
@@ -277,6 +297,19 @@ describe("applyInfra", () => {
 		expect(lock.localization).toEqual({ tableId: "c8eaf87e-82b4-497d-95bc-174728e21564", entries: [entryId("hi", "")] }); // the entry exists
 		expect(result.failed.map((f) => f.error).join()).toContain("add it in Creator Hub > Localization > Languages");
 		expect(lock.badges.win).toBeGreaterThan(0);
+	});
+
+	test("the configured table id is the one apply writes to (no lookup)", async () => {
+		const { calls } = fakeRoblox();
+		const api = new InfraApi(new OpenCloud(FAKE_KEY), U);
+		const infra: InfraConfig = { localization: { tableId: "11111111-2222-3333-4444-555555555555", entries: { hi: { source: "Hi" } } } };
+		const lock = emptyLock(U);
+		const live = await (await import("../src/infra")).readLive(api, infra, lock);
+		const changes = planInfra({ infra, lock, branch: "prod", prune: false, live });
+		await applyInfra({ api, changes, lock, paymentSourceType: 1, save: () => {}, tableId: live.tableId });
+		expect(calls.some((c) => c.url.includes("/autolocalizationtable"))).toBe(false);
+		expect(calls.filter((c) => c.method === "PATCH").every((c) => c.url.includes("/tables/11111111-2222-3333-4444-555555555555?"))).toBe(true);
+		expect(lock.localization.tableId).toBe("11111111-2222-3333-4444-555555555555");
 	});
 });
 
