@@ -377,7 +377,7 @@ describe("typetorch preview exec (the REPL)", () => {
 });
 
 describe("swap mode: another branch through the kernel's rehearsal box", () => {
-	const DEV = { assetId: 91119714743479, artifactId: "c6680eb-cdf2b2", seq: 99 };
+	const DEV = { assetId: 91119714743479, artifactId: "c6680eb-cdf2b2", seq: 99, channel: "prod" };
 	const keys = () => {
 		const a = generateSigningKey();
 		const b = generateSigningKey();
@@ -390,7 +390,7 @@ describe("swap mode: another branch through the kernel's rehearsal box", () => {
 	};
 
 	test("a signed ticket for this server, the running build and the branch's head; then the swap", async () => {
-		const viewAfter = { ...VIEW, active: { ...VIEW.active, artifactId: DEV.artifactId }, generations: [{ name: "g2", artifactId: DEV.artifactId, branch: "prod", channel: "dev", assetId: DEV.assetId }] };
+		const viewAfter = { ...VIEW, active: { ...VIEW.active, artifactId: DEV.artifactId }, generations: [{ name: "g2", artifactId: DEV.artifactId, branch: "prod", channel: "prod", assetId: DEV.assetId }] };
 		const fake = fakeGameServers({ uuidJobs: true, viewAfter });
 		const { svc, stateDir } = swapService(fake);
 		const { record, boot } = await svc.start("dev", { keepMinutes: 5, owner: "cli" });

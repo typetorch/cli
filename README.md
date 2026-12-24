@@ -1101,8 +1101,8 @@ rehearsal box swaps the server to that head the real way. The server keeps the d
 on a prod-channel default branch the kernel takes **only prod-channel builds**: a dev-channel branch is refused
 before a server starts (that needs a kernel change; if one slips through, the kernel refuses it and the server is
 stopped). A deploy or rollback of the default branch switches a swapped server back, and after the ticket's 14 min
-the kernel stops counting the branch's build. No live build or no key files: refused before a server starts. Loading a branch with a stub kernel inside a task doesn't work there (a task can't `require`
-the modules it loads).
+the kernel stops counting the branch's build. No live build or no key files: refused before a server starts.
+Loading a branch with a stub kernel inside a task doesn't work there (a task can't `require` the modules it loads).
 
 **Safety.** Off unless the place's typetorch.json has `"preview": { "enabled": true }`: a Team Test server uses the
 place's real DataStores and MemoryStores and runs any Luau you send, so turn it on for a test/dev place only, never
