@@ -286,8 +286,50 @@ export interface NotifyStatus {
 	 * top-level `halted` string, an object with `why`, or a `halted` list entry without a kind.
 	 */
 	halted?: string;
+	/**
+	 * Roblox's opt-in check (asked before sends; fills the opt-in list). Scope "missing": the key lacks
+	 * user.user-notification:read, so opt-in is learned from send answers (the 7-day mute), the old way. Null: an older backend.
+	 */
+	optinCheck: { on: boolean; scope: "ok" | "missing" | "unknown"; at: number | null; error: string | null } | null;
+	/** Sends handed to Roblox with a scheduleTime. Null: an older backend. */
+	scheduled: { pending: number; cancelQueue: number; off: { why: string; until: number } | null } | null;
+	/** The last "new update" fan-outs a deploy made, newest first, with what a rollback cancelled. */
+	releases: NotifyReleaseStatus[];
 	/** The reply as sent (for --json). */
 	raw: Record<string, unknown>;
+}
+
+export interface NotifyReleaseStatus {
+	seq: number;
+	kind: string;
+	branch: string;
+	artifact: string | null;
+	deployKind: string;
+	/** Unix ms. */
+	at: number;
+	intents: number;
+	cancelledAt: number | null;
+	cancelWhy: string | null;
+	cancelledIntents: number;
+	cancelledSends: number;
+	cancelQueued: number;
+	cancelFailed: number;
+}
+
+function optinCheckOf(o: Record<string, unknown>, numOrNull: (v: unknown) => number | null): NonNullable<NotifyStatus["optinCheck"]> {
+	const scope = o.scope === "ok" || o.scope === "missing" ? o.scope : "unknown";
+	return { on: o.on === true, scope, at: numOrNull(o.at), error: typeof o.error === "string" && o.error ? o.error : null };
+}
+
+function scheduledOf(
+	o: Record<string, unknown>,
+	num: (v: unknown) => number,
+	numOrNull: (v: unknown) => number | null,
+	obj: (v: unknown) => Record<string, unknown>,
+): NonNullable<NotifyStatus["scheduled"]> {
+	const off = o.off === null || o.off === undefined ? null : obj(o.off);
+	const until = off ? numOrNull(off.until) : null;
+	return { pending: num(o.pending), cancelQueue: num(o.cancelQueue), off: off && until !== null ? { why: String(off.why ?? "refused"), until } : null };
 }
 
 /** GET /v1/notify/status (admin). Missing fields read as 0 / false / null, never invented. */
@@ -327,6 +369,25 @@ export async function notifyStatus(options: BackendRequestOptions): Promise<Noti
 		queue: { pending: num(queue.pending), due1h: num(queue.due1h), sending: num(queue.sending) },
 		bucket: { rate: numOrNull(bucket.rate), tokens: numOrNull(bucket.tokens), last429At: typeof bucket.last429At === "string" || typeof bucket.last429At === "number" ? bucket.last429At : null },
 		sends24h: { sent: num(sends.sent), failed: num(sends.failed), dry: num(sends.dry) },
+		optinCheck: json.optinCheck === undefined ? null : optinCheckOf(obj(json.optinCheck), numOrNull),
+		scheduled: json.scheduled === undefined ? null : scheduledOf(obj(json.scheduled), num, numOrNull, obj),
+		releases: (Array.isArray(json.releases) ? json.releases : []).map(obj).map(
+			(r): NotifyReleaseStatus => ({
+				seq: num(r.seq),
+				kind: String(r.kind ?? "?"),
+				branch: String(r.branch ?? "?"),
+				artifact: typeof r.artifact === "string" ? r.artifact : null,
+				deployKind: String(r.deployKind ?? "?"),
+				at: num(r.at),
+				intents: num(r.intents),
+				cancelledAt: numOrNull(r.cancelledAt),
+				cancelWhy: typeof r.cancelWhy === "string" ? r.cancelWhy : null,
+				cancelledIntents: num(r.cancelledIntents),
+				cancelledSends: num(r.cancelledSends),
+				cancelQueued: num(r.cancelQueued),
+				cancelFailed: num(r.cancelFailed),
+			}),
+		),
 		raw: json,
 	};
 }

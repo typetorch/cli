@@ -39,6 +39,9 @@
  *                                                             shared key) on an EMPTY body, which can't send anything:
  *                                                             400 = scope ok (body refused), 401/403 = missing
  *                                                             user.user-notification:write (plans/29)
+ *   notification opt-in GET /cloud/v2/notification-opt-in?user=users/1   read-only, same key: 2xx/400/404 = ok,
+ *                                                             401/403 = missing user.user-notification:read (the backend
+ *                                                             then learns opt-in from failed sends, the 7-day mute)
  *   place download GET the place's Asset Delivery location    200 = ok, 403 = info, as expected: Roblox has no API-key
  *                                                             route for place files (legacy-asset:manage can't be granted;
  *                                                             universe.place:read only covers the version history), so
@@ -481,6 +484,18 @@ export function notifyScopeProbe(status: number, text: string, keyName: string):
 	return ["warn", `unexpected ${status} ${short(text)}`];
 }
 
+/** Roblox's scope for reading a player's notification opt-in (the backend asks before sends). */
+export const NOTIFY_READ_SCOPE = "user.user-notification:read";
+
+/** The opt-in probe: a read of user 1's opt-in for the universe (reads only). Past the scope check = ok. */
+export function optinScopeProbe(status: number, text: string, keyName: string): [Status, string] {
+	if ((status >= 200 && status < 300) || status === 400 || status === 404) return ["ok", `${NOTIFY_READ_SCOPE} on ${keyName} (the backend checks opt-in before sending)`];
+	if (status === 401 || status === 403) {
+		return ["warn", `missing ${NOTIFY_READ_SCOPE} on ${keyName}: the backend can't ask Roblox who opted in, so it learns it from failed sends (a 7-day mute) (${status} ${short(text)})`];
+	}
+	return ["warn", `unexpected ${status} ${short(text)}`];
+}
+
 /** The lines doctor prints: OK lines only with --show-ok (problems and info always); `hidden` counts the rest. */
 export function visibleChecks(checks: Check[], showOk: boolean): { shown: Check[]; hidden: number } {
 	const shown = showOk ? checks : checks.filter((check) => check.status !== "ok");
@@ -685,11 +700,18 @@ export async function doctorCommand(args: ParsedArgs, deps: DoctorDeps = {}) {
 				? Promise.resolve([])
 				: !notifyKey
 					? Promise.resolve({ name: "scope notifications", status: "warn" as Status, detail: `not probed: no ${NOTIFY_KEY_VAR} or ${API_KEY_VARS[0]} here (the backend needs one with ${NOTIFY_SCOPE})` })
-					: probe(
-							"scope notifications",
-							() => new OpenCloud(notifyKey.value).request("POST", "/cloud/v2/users/1/notifications", { json: {}, retry: false }),
-							(status, text) => notifyScopeProbe(status, text, notifyKey.name),
-						);
+					: Promise.all([
+							probe(
+								"scope notifications",
+								() => new OpenCloud(notifyKey.value).request("POST", "/cloud/v2/users/1/notifications", { json: {}, retry: false }),
+								(status, text) => notifyScopeProbe(status, text, notifyKey.name),
+							),
+							probe(
+								"scope notification opt-in",
+								() => new OpenCloud(notifyKey.value).request("GET", `/cloud/v2/notification-opt-in?user=users/1&universe=universes/${universeId}`, { retry: false }),
+								(status, text) => optinScopeProbe(status, text, notifyKey.name),
+							),
+						]);
 		const probes = await Promise.all([
 			!assetsKey ? skipped("scope assets", "assets") : probe(
 				"scope assets",

@@ -9,8 +9,8 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { flagList, parseArgs } from "../src/args";
-import { notifyScopeProbe } from "../src/commands/doctor";
-import { dashboardUrl, haltedLines, keyFingerprintOf, kindStub, NOTIFY_KINDS_DOCS, notificationsStub, paramMismatch, templateRows, newNotifyKey, notifyCommand, notifyFlags, parseData, parseParams, parseUserId } from "../src/commands/notify";
+import { notifyScopeProbe, optinScopeProbe } from "../src/commands/doctor";
+import { dashboardUrl, haltedLines, optinWarning, scheduleLines, keyFingerprintOf, kindStub, NOTIFY_KINDS_DOCS, notificationsStub, paramMismatch, templateRows, newNotifyKey, notifyCommand, notifyFlags, parseData, parseParams, parseUserId } from "../src/commands/notify";
 import { changeSettings } from "../src/commands/settings";
 import { templatePlaceholders, validateConfig, validateNotifications, type Project } from "../src/config";
 import { setJsonPath } from "../src/json";
@@ -719,5 +719,62 @@ describe("doctor's notifications scope probe", () => {
 		expect(notifyScopeProbe(403, "Insufficient scope", "OPENCLOUD_NOTIFY_KEY")[1]).toContain("missing user.user-notification:write");
 		expect(notifyScopeProbe(401, "", "K")[0]).toBe("warn");
 		expect(notifyScopeProbe(200, "{}", "K")).toEqual(["warn", expect.stringContaining("unexpected 200")]);
+	});
+});
+
+describe("scheduled sends, release kinds and the opt-in check (notify status, doctor, typetorch.json)", () => {
+	const base = { text: "A new update is out!", priority: 10, repeat: "per_key", send: "preferred_hour" };
+	test("a release kind: per_key, no placeholders, no allowTemplate, known fields and ranges", () => {
+		const ok = validateNotifications({ kinds: { update: { ...base, schedule: true, release: { branch: "prod", on: ["promote", "deploy"], seenWithinDays: 14, delayMinutes: 0, windowHours: 24 } } } });
+		expect(ok.errors).toEqual([]);
+		const bad = validateNotifications({
+			kinds: { update: { ...base, repeat: "daily", text: "Hi {name}", allowTemplate: true, schedule: "yes", release: { branch: "bad branch!", on: [], windowHours: 1, extra: 1 } } },
+		}).errors.join("\n");
+		expect(bad).toContain(".schedule\" must be true or false");
+		expect(bad).toContain(".release.extra\" is not a setting");
+		expect(bad).toContain(".release.branch\" must be a branch name");
+		expect(bad).toContain(".release.on\" must be a list");
+		expect(bad).toContain(".release.windowHours\" must be a whole number from 2 to 168");
+		expect(bad).toContain('must be "per_key" for a release kind');
+		expect(bad).toContain("can't have {placeholders} in a release kind");
+		expect(bad).toContain("can't be set on a release kind");
+		expect(validateNotifications({ kinds: { update: { ...base, release: "prod" } } }).errors.join()).toContain(".release\" must be {");
+	});
+
+	test("status lines: opt-in check, Roblox-held sends, rollback counts; older backends print nothing new", () => {
+		const now = Date.UTC(2026, 11, 24, 12);
+		expect(scheduleLines({ optinCheck: null, scheduled: null, releases: [] }, now)).toEqual([]);
+		const lines = scheduleLines(
+			{
+				optinCheck: { on: true, scope: "ok", at: now, error: null },
+				scheduled: { pending: 4, cancelQueue: 2, off: { why: "schedule_refused", until: now + 3_600_000 } },
+				releases: [
+					{ seq: 9, kind: "update", branch: "prod", artifact: "a", deployKind: "promote", at: now, intents: 30, cancelledAt: now, cancelWhy: "rollback #10", cancelledIntents: 20, cancelledSends: 8, cancelQueued: 1, cancelFailed: 1 },
+					{ seq: 7, kind: "update", branch: "prod", artifact: "b", deployKind: "promote", at: now - 1000, intents: 5, cancelledAt: null, cancelWhy: null, cancelledIntents: 0, cancelledSends: 0, cancelQueued: 0, cancelFailed: 0 },
+				],
+			},
+			now,
+		).join("\n");
+		expect(lines).toContain("opt-in    checked with Roblox");
+		expect(lines).toContain("scheduled 4 held by Roblox, 2 waiting to cancel");
+		expect(lines).toContain("scheduling off until");
+		expect(lines).toMatch(/#9 promote prod update: 30 planned.*rolled back.*8 sends cancelled, 20 waiting dropped, 1 cancelling.*1 not cancelled/);
+		expect(lines).toMatch(/#7 promote prod update: 5 planned, [0-9T:.-]+Z$/m);
+	});
+
+	test("the missing-scope warning (status) names the scope and what Roblox said", () => {
+		expect(optinWarning({ optinCheck: { on: true, scope: "ok", at: 1, error: null } })).toBeUndefined();
+		expect(optinWarning({ optinCheck: { on: false, scope: "missing", at: 1, error: "x" } })).toBeUndefined();
+		const warning = optinWarning({ optinCheck: { on: true, scope: "missing", at: 1, error: "403 Insufficient scope" } }) ?? "";
+		expect(warning).toContain("user.user-notification:read");
+		expect(warning).toContain("403 Insufficient scope");
+		expect(warning).toContain("7-day mute");
+	});
+
+	test("doctor's opt-in probe: past the scope check = ok, 401/403 = missing (warn)", () => {
+		expect(optinScopeProbe(200, '{"isOptedIn":false}', "OPENCLOUD_API_KEY")).toEqual(["ok", expect.stringContaining("user.user-notification:read on OPENCLOUD_API_KEY")]);
+		expect(optinScopeProbe(404, "", "K")[0]).toBe("ok");
+		expect(optinScopeProbe(403, "Insufficient scope", "K")).toEqual(["warn", expect.stringContaining("missing user.user-notification:read")]);
+		expect(optinScopeProbe(500, "", "K")).toEqual(["warn", expect.stringContaining("unexpected 500")]);
 	});
 });
