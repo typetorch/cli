@@ -250,10 +250,27 @@ export class Progress {
 		if (!this.hooks || this.sigint) return;
 		this.sigint = () => {
 			this.stop();
-			process.exit(130);
+			void exitAfterCleanup(130);
 		};
 		process.once("SIGINT", this.sigint);
 	}
+}
+
+// Ctrl+C cleanups (e.g. stopping a Team Test server, gameservers.ts withServer): every SIGINT path exits through
+// exitAfterCleanup, which runs them first (once), so no listener can exit before a cleanup was sent.
+const interruptCleanups = new Set<() => Promise<void>>();
+let exiting: Promise<never> | undefined;
+
+/** Runs `fn` before the process exits on Ctrl+C / SIGTERM. Returns the unregister function. */
+export function onInterrupt(fn: () => Promise<void>): () => void {
+	interruptCleanups.add(fn);
+	return () => void interruptCleanups.delete(fn);
+}
+
+/** Runs the registered cleanups (once, at most 30 s), then exits with `code`. */
+export function exitAfterCleanup(code: number): Promise<never> {
+	exiting ??= Promise.race([Promise.allSettled([...interruptCleanups].map((fn) => fn())), new Promise((resolve) => setTimeout(resolve, 30_000))]).then(() => process.exit(code));
+	return exiting;
 }
 
 let exitHooked = false;
