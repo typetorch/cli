@@ -302,11 +302,12 @@ ${SECRETS_USAGE}`,
 	kernel: {
 		flags: kernelFlags,
 		run: kernelCommand,
-		summary: "install or update the kernel in the place; restore an earlier version",
+		summary: "install or update the kernel in the place; restore an earlier version; soft shutdown",
 		usage: `typetorch kernel deploy [--patch] [--dry-run] [--yes] [--install] [--base published|latest|<n>] [--engine luau|splice|lune]
                         [--place-file <file>] [--timeout <s>] [--kernel <dir>] [--allow-dirty] [--allow-untagged]
                         [--fallback-key-file <path>] [--no-backup] [--loadstring] [--force]
-                        [--private-record-key-file <path>] [--rotate-private-key]
+                        [--private-record-key-file <path>] [--rotate-private-key] [--soft-shutdown]
+typetorch kernel soft-shutdown [--place-version <n>] [--dry-run] [--yes] [--by <userId>]
 typetorch kernel deploy --replace-place [--dry-run] [--yes] [--no-backup] [--loadstring] [--force]      (template/test place only: wipes Studio content)
 typetorch kernel restore --version <n> [--dry-run] [--yes] [--force] [--timeout <s>]
 typetorch kernel restore <file.rbxl> [--dry-run] [--yes] [--force]
@@ -351,6 +352,13 @@ typetorch kernel restore <file.rbxl> [--dry-run] [--yes] [--force]
                   place); without it a patch leaves the place's value and --replace-place publishes it off. The property
                   isn't scriptable, so a luau deploy that has to change it stops before saving: turn it on in Studio
                   once (or use --place-file)
+  --soft-shutdown after the publish, move the players of old public servers into new public servers now (kernel
+                  0.5.12+: a 10 s notice, a few seconds in a reserved lobby, then matchmaking; the game's
+                  api:onSoftShutdown handlers carry each player's session). Never by default: without the flag a person
+                  at the terminal is asked y/N (default no; --yes doesn't answer it); without a terminal nothing is sent.
+                  Private and reserved servers keep their players; kernels before 0.5.12 ignore the order
+  soft-shutdown   send that order later (default --place-version: the last kernel deploy's): y/N at a terminal, or
+                  --yes. Signed with both keys (--key-file / --fallback-key-file), sent as --by (default: the only owner)
   restore --version <n>  republish place version n (a task on it calls SavePlaceAsync): the undo of a luau deploy
   restore <file>  publish a place file (a backup, or a dry run's patched file) as the new live version
   Scopes (the place key): universe.place.luau-execution-session:read + :write and asset:read (luau engine, restore
