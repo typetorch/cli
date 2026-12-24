@@ -876,9 +876,11 @@ products, game passes, badges, localization entries and notification strings. Th
 - Localization: plan doesn't look up the game's table when the lockfile has no `tableId` yet, because Roblox's lookup
   creates the table if it's missing. A translation into a language the experience doesn't offer is refused
   (`LocalizationTargetNotSupported`): add the language in Creator Hub first.
-- Not managed: matchmaking config (Roblox's API for it is first-party OAuth only). Notification strings use an
-  Experimental API that the spec marks first-party only. Its list answers an API key; creating one with a key is
-  untested so far.
+- Not managed: matchmaking config (Roblox's API for it is first-party OAuth only).
+- Notification strings use an Experimental API that the spec marks first-party only, but it works with an API key
+  (`universe.notification-string:write`): proven 2026-12-24 by creating one on a test universe. So `typetorch notify
+  templates` no longer needs the Creator Dashboard step. Put the message id from the lockfile in
+  `notifications.kinds.<kind>.template`.
 - Key: `OPENCLOUD_INFRA_KEY`, else `OPENCLOUD_API_KEY`. Scopes: `developer-product:read/write`, `game-pass:read/write`,
   `legacy-universe.badge:write` and `:manage-and-spend-robux` (free creates only), `legacy-universe:manage`
   (localization), `universe.notification-string:read/write`.
