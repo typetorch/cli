@@ -29,6 +29,7 @@
  *                         universe.place:write only to publish files (--place-file / restore <file> / --replace-place).
  *                         Roblox has no API-key route for downloading place files (legacy-asset:manage can't be
  *                         granted; universe.place:read only covers the version history)
+ *   OPENCLOUD_GAMESERVERS_KEY  the swap rehearsal's Team Test servers (Game Server API); else the assets key
  *   shared: OPENCLOUD_API_KEY. Since CLI 0.9 TYPETORCH_API_KEY is never a Roblox key.
  *
  * The TypeTorch backend (backend.ts): its users, roles and API keys. TYPETORCH_ADMIN_TOKEN = the API key the CLI calls
@@ -97,6 +98,13 @@ export const BASIN_BUCKET_VAR = "BASIN_BUCKET";
 export const BASIN_NAMESPACE_VAR = "BASIN_NAMESPACE";
 export const BASIN_NAMESPACE_DEFAULT = "typetorch";
 
+/**
+ * The key for the swap rehearsal's Team Test servers (Game Server API, rehearsal.ts), when it isn't the assets key:
+ * universe.place.luau-execution-session:read + :write and edit access to the universe. Falls back to the assets key
+ * (OPENCLOUD_ASSETS_KEY, then the shared key). Only TEAM_TEST servers are ever started with it (they forward no scopes).
+ */
+export const GAMESERVERS_KEY_VAR = "OPENCLOUD_GAMESERVERS_KEY";
+
 /** CLI 0.2's plaintext signing seed variable: no longer read, but still a secret wherever it is left. */
 export const LEGACY_SIGNING_KEY_VAR = "TYPETORCH_SIGNING_KEY";
 /** Variables holding secrets: never passed to a child, always redacted. */
@@ -104,6 +112,7 @@ export const SECRET_VARS: readonly string[] = [
 	...API_KEY_VARS,
 	...Object.values(JOB_KEY_VARS),
 	NOTIFY_KEY_VAR,
+	GAMESERVERS_KEY_VAR,
 	BACKEND_KEY_VAR,
 	ADMIN_TOKEN_VAR,
 	...Object.keys(REMOVED_VARS),

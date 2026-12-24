@@ -12,7 +12,7 @@ import {
 	type LocalDeployment,
 	type UploadRecord,
 } from "../deployments.ts";
-import { settings, type KeyJob } from "../env.ts";
+import { GAMESERVERS_KEY_VAR, settings, type KeyJob } from "../env.ts";
 import { dim, info, warn } from "../log.ts";
 import { isChannel, type Channel } from "../naming.ts";
 import { OpenCloud } from "../opencloud.ts";
@@ -43,6 +43,13 @@ export function openCloud(job: KeyJob, optional = false): OpenCloud | undefined 
 		return key ? new OpenCloud(key.key) : undefined;
 	}
 	return new OpenCloud(settings().requireApiKey(job).key);
+}
+
+/** The Game Server API client's key: OPENCLOUD_GAMESERVERS_KEY, else the assets key (the cloud test's); undefined without either. */
+export function gameServersCloud(): OpenCloud | undefined {
+	const own = settings().first([GAMESERVERS_KEY_VAR]);
+	if (own) return new OpenCloud(own.value);
+	return openCloud("assets", true);
 }
 
 /** The project's state dir (TYPETORCH_STATE_DIR, else `<root>/.typetorch`). */
