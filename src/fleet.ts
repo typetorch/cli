@@ -8,6 +8,7 @@
  *   GET  /v1/fleet/alerts?since=<unix ms>&level=<l>   { alerts: [...] }
  *   POST /v1/fleet/alert                              { level, code, message, branch?, seq?, artifact? } (the fleet API key)
  *   GET  /v1/fleet/stream                             (SSE; not used: the CLI polls)
+ *   GET  /v1/roblox/crash-dumps?artifact=<id>         { state, dumps: [...] }   Roblox's crash dumps tied to a build (backend 2026-12+)
  * Reads send the admin API key (`TYPETORCH_ADMIN_TOKEN`, Authorization: Bearer), posts the write-only fleet API key
  * (`TYPETORCH_API_KEY`). Both come from the environment or the game repo's .env (backend.ts) and are never printed. The
  * URL is typetorch.json `backend.url`.
@@ -67,6 +68,40 @@ export interface FleetClient {
 	alerts(query?: { since?: number; level?: string }): Promise<AlertRow[]>;
 	/** With the fleet API key (TYPETORCH_API_KEY); false when there is none (nothing sent). */
 	postAlert(alert: NewAlert): Promise<boolean>;
+	/**
+	 * Roblox's crash dumps the backend tied to one build. Undefined when the backend can't say (older backend, crash dumps
+	 * off, any error): `report` then prints nothing about crashes.
+	 */
+	crashDumps?(query: { artifact: string }): Promise<BuildCrashDumps | undefined>;
+}
+
+/** Roblox's crash dumps of one build (backend server/crash-dumps.ts). */
+export interface BuildCrashDumps {
+	/** Crash dumps tied to the build, and the distinct game servers they came from. */
+	crashes: number;
+	servers: number;
+	/** Unix seconds of the newest. */
+	lastAt?: number;
+	/** The backend's sync is set up (key and universe); false = it can't see crashes at all. */
+	configured: boolean;
+	/** The backend's last sync problem (a key without universe.crash-dump:read, ...). */
+	error?: string;
+}
+
+/** The crash dump list's body, read loosely. */
+export function parseCrashDumps(body: unknown): BuildCrashDumps | undefined {
+	if (typeof body !== "object" || body === null || !Array.isArray((body as { dumps?: unknown }).dumps)) return undefined;
+	const state = ((body as { state?: unknown }).state ?? {}) as Record<string, unknown>;
+	const dumps = rowsOf(body, "dumps");
+	const jobs = new Set(dumps.map((d) => str(d.jobId)).filter((j): j is string => j !== undefined));
+	const times = dumps.map((d) => unixSeconds(d.crashedAt)).filter((t): t is number => t !== undefined);
+	return {
+		crashes: dumps.length,
+		servers: jobs.size,
+		...(times.length ? { lastAt: Math.max(...times) } : {}),
+		configured: state.configured !== false,
+		...(str(state.error) ? { error: str(state.error) } : {}),
+	};
 }
 
 const str = (v: unknown) => (typeof v === "string" && v !== "" ? v : undefined);
@@ -168,6 +203,14 @@ export function httpFleetClient(options: { url: string; adminToken?: string; api
 			if (!options.apiKey) return false;
 			await request("POST", "/v1/fleet/alert", options.apiKey, alertBody(alert));
 			return true;
+		},
+		async crashDumps(q) {
+			try {
+				return parseCrashDumps(await request("GET", `/v1/roblox/crash-dumps${query({ artifact: q.artifact, limit: 500 })}`, options.adminToken));
+			} catch {
+				// An older backend (404), crash dumps off, a refused key: the report goes on without them.
+				return undefined;
+			}
 		},
 	};
 }

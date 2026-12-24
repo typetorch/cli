@@ -966,7 +966,9 @@ you host. The CLI reads it:
   Reserved-server access codes are never printed.
 - `typetorch report <seq|artifact|latest> [--branch <b>]`: counts per result, errors grouped with the servers that hit
   them, and the branch's servers still on an older seq. Exits 1 when a server failed or rolled back, and prints the
-  rollback command.
+  rollback command. When the backend reads Roblox's crash dumps (backend README "Roblox crash dumps"), one more line says
+  how many game servers the build crashed ("this build crashed 3 game servers"); an older backend or one without
+  crash dumps prints nothing about them. Crashes don't change the exit code.
 - `typetorch alerts [--follow] [--level info|warning|critical] [--since <minutes>]`: the fleet's alerts (default the
   last 60 minutes); `--follow` keeps printing new ones.
 - `--wait [seconds]` on `deploy`, `promote`, `rollback` and `approve` (and `deploy --widen`): **on by default for
