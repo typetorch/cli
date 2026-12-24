@@ -724,7 +724,7 @@ export async function uploadHotAsset(
 // The upload log (state dir) -----------------------------------------------------------------------------------------
 
 export interface AssetLogRecord {
-	event: "created" | "uploaded" | "failed" | "synced";
+	event: "created" | "uploaded" | "failed" | "synced" | "rolledback";
 	at: string;
 	universeId: number;
 	project?: string;
@@ -757,12 +757,12 @@ export function readAssetLog(stateDir: string, universeId: number): AssetLogReco
 /**
  * An upload of exactly these bytes that a previous run made and Roblox approved, when it is the key's latest event
  * here (a run that failed elsewhere writes no lockfile; the next one reuses it instead of uploading again). A later
- * "failed" or "created" record for the key voids it.
+ * "failed", "created" or "rolledback" record for the key voids it.
  */
 export function reusableUpload(records: AssetLogRecord[], key: string, hash: string): HotAssetUpload | undefined {
 	for (let i = records.length - 1; i >= 0; i--) {
 		const record = records[i];
-		if (record.key !== key || (record.event !== "uploaded" && record.event !== "failed" && record.event !== "created")) continue;
+		if (record.key !== key || (record.event !== "uploaded" && record.event !== "failed" && record.event !== "created" && record.event !== "rolledback")) continue;
 		if (record.event !== "uploaded" || record.hash !== hash || record.moderation !== "Approved") return undefined;
 		if (!positiveInt(record.assetId) || !positiveInt(record.n)) return undefined;
 		return { assetId: record.assetId, n: record.n, moderation: "Approved", created: false };
