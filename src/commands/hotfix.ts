@@ -23,6 +23,7 @@ import {
 import { interaction } from "../interact.ts";
 import { bold, dim, emitJson, info, isJson, table } from "../log.ts";
 import { capture } from "../proc.ts";
+import { which } from "../runtime.ts";
 import { backendOptions } from "./apikeys.ts";
 import { project, projectStateDir, withLocal } from "./common.ts";
 import type { Project } from "../config.ts";
@@ -107,7 +108,7 @@ export function defaultDeps(proj: Project, passthrough: string[] = []): HotfixRu
 			const r = await capture(["git", ...args], root);
 			return { code: r.exitCode, stdout: r.stdout, stderr: r.stderr };
 		},
-		which: (name) => Bun.which(name) ?? undefined,
+		which: (name) => which(name),
 		interactive: (cmd, args, env) =>
 			new Promise((resolve, reject) => {
 				const child = spawn(cmd, args, { cwd: root, stdio: "inherit", env });
