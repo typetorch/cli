@@ -64,6 +64,17 @@ which doc it replaces, and checks its result the way `typetorch doctor` would. S
 `.typetorch/init.json` (never a secret) records what is done. `typetorch init --phase <name>` runs one step again;
 `--answers <file>` replays answers for scripts (a secret never comes from the file).
 
+**No experience yet? No Studio needed.** Type `new` at the experience question (or run `typetorch init
+--new-experience`): Open Cloud copies Roblox's Baseplate template into a new private experience
+(`POST /universes/v1/universes/create`, Experimental), names it through its root place, reads its owner back and
+fills `typetorch.json` with the new universe and place ids. The key needs `universe:write` and
+`universe.place:write` on top of the usual scopes. It belongs to the key's owner unless you pass `--group <id>`
+(a group key needs a role that may create experiences). `--template <placeId>` picks another of Roblox's
+templates (develop.roblox.com/v1/gametemplates), `--experience-name <name>` skips the name question, and
+`--dry-run` shows what would be created and creates nothing. The create is sent once and never retried, and its ids
+go into `.typetorch/init.json` right away, so a run that stops afterwards continues with that experience instead of
+making a second one.
+
 By hand, a game repo has `typetorch.json` next to `default.project.json`:
 
 ```jsonc
@@ -241,7 +252,7 @@ show whether signing is ready, with placeholders instead of real signatures. Any
 
 | Command | Does |
 |---|---|
-| `typetorch init [--dir <folder>] [--phase <name>] [--answers <file>] [--agent] [--teardown]` | the guided setup, from an empty folder to a live game (see "Setup"); `--agent` prints `AGENT_PROMPT.md` again; `--teardown` removes the backend step 6 installed (asks first; its data only when you say so) |
+| `typetorch init [--dir <folder>] [--phase <name>] [--answers <file>] [--agent] [--teardown] [--new-experience [--group <id>] [--template <placeId>] [--experience-name <name>] [--dry-run]]` | the guided setup, from an empty folder to a live game (see "Setup"); `--new-experience` creates the experience through Open Cloud instead of asking for its URL; `--agent` prints `AGENT_PROMPT.md` again; `--teardown` removes the backend step 6 installed (asks first; its data only when you say so) |
 | `typetorch build [--branch <b>] [--channel prod\|dev] [--clean] [--no-minify]` | writes `src/shared/build.ts`, runs the compiler (goblox when installed, else rbxtsc; `bun run build` if the repo has a build script), and rojo-builds `.typetorch/payload.rbxm` with the identity stamped on the root; checks it holds only Folders and ModuleScripts; writes `.typetorch/payload.json`. `--clean`: `git clean -fdX` out/ and include/ first, then restore the build cache |
 | `typetorch upload [--branch <b>] [--channel prod\|dev] [--no-build] [--no-minify] [--moderation-timeout <s>]` | clean build, upload as a new Model asset, wait for moderation; no deploy (then `promote` it) |
 | `typetorch deploy [--branch] [--channel] [--no-build] [--no-minify] [--dry-run] [--message <text>] [--force] [--propose] [--proposed-by <who>] [--moderation-timeout <s>] [--test] [--skip-test <reason>] [--wait [s]] [--no-wait] [--no-auto-rollback] [--rollback-at <pct>] [--rollout <1-99>] [--one-way] [--force-data] [--replace-live]` | clean build, upload, wait until Approved, log "uploaded"; the cloud test (always for prod-channel branches); then approve here (a person at a terminal) or write a proposal; on approval: durable head (compare-and-set), log "published", deploy message; then (prod: by default) wait for the servers' reports. Per-stage timings. Prod: the stale-checkout guard (`--replace-live`); `--one-way`: see "Live ops" |

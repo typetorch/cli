@@ -11,6 +11,8 @@
  *   --phase <name>    run again from this phase (preflight, project, roblox, keys, kernel, backend, deploy, agent)
  *   --agent           print AGENT_PROMPT.md again and stop
  *   --teardown        remove the backend the backend phase installed, after a y/N
+ *   --new-experience  create the experience through Open Cloud (universe:write) instead of pasting one; with
+ *                     --group <id>, --template <placeId>, --experience-name <name>, --dry-run (see init/universe.ts)
  */
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -20,7 +22,7 @@ import { NotInteractiveError, PromptCancelledError } from "../interact.ts";
 import { bold, dim, green, info, isJson, warn } from "../log.ts";
 import { agentPhase, readAgentPrompt } from "../init/agent.ts";
 import { backendPhase, backendTeardown } from "../init/backend.ts";
-import { realDeps, type InitContext, type InitDeps } from "../init/common.ts";
+import { realDeps, type InitContext, type InitDeps, type InitOptionsForPhases } from "../init/common.ts";
 import { deployPhase } from "../init/deploy.ts";
 import { kernelPhase } from "../init/kernel.ts";
 import { keysPhase } from "../init/keys.ts";
@@ -28,10 +30,22 @@ import { preflightPhase } from "../init/preflight.ts";
 import { repairMenu } from "../init/repair.ts";
 import { projectPhase } from "../init/project.ts";
 import { robloxPhase } from "../init/roblox.ts";
+import { InitDryRun } from "../init/universe.ts";
 import { emptyState, isDone, markDone, PHASES, readState, writeState, type PhaseName } from "../init/state.ts";
 import { scriptedTui, terminalTui, type Tui } from "../tui.ts";
 
-export const initFlags = { answers: "string", dir: "string", phase: "string", agent: "boolean", teardown: "boolean" } as const;
+export const initFlags = {
+	answers: "string",
+	dir: "string",
+	phase: "string",
+	agent: "boolean",
+	teardown: "boolean",
+	"new-experience": "boolean",
+	group: "string",
+	template: "string",
+	"experience-name": "string",
+	"dry-run": "boolean",
+} as const;
 
 export const INIT_USAGE = `typetorch init [--dir <folder>] [--phase <name>] [--answers <file>] [--agent] [--teardown]
 
@@ -56,7 +70,13 @@ export const INIT_USAGE = `typetorch init [--dir <folder>] [--phase <name>] [--a
   --answers <file>  a JSON array of answers, one per question, for scripts and tests; secrets come from the
                     environment or .env, never from the file
   --agent           print AGENT_PROMPT.md again
-  --teardown        remove the backend step 6 installed (asks first; its data only when you say so)`;
+  --teardown        remove the backend step 6 installed (asks first; its data only when you say so)
+  --new-experience  step 3 creates the experience through Open Cloud instead of asking for its URL (typing \`new\`
+                    at that question does the same). The key needs universe:write and universe.place:write too.
+    --group <id>             owned by this group (default: the user who owns the key)
+    --template <placeId>     copied from this Roblox template place (default 95206881, Baseplate)
+    --experience-name <name> its name (default: asked)
+    --dry-run                show what would be created, create nothing`;
 
 const RUNNERS: Record<PhaseName, (ctx: InitContext) => Promise<void>> = {
 	preflight: preflightPhase,
@@ -78,6 +98,8 @@ export interface InitOptions {
 	only?: PhaseName[];
 	/** Remove the installed backend instead of running phases. */
 	teardown?: boolean;
+	/** The roblox phase's `new` experience choices (--new-experience ...). */
+	phaseOptions?: InitOptionsForPhases;
 }
 
 /** Runs the installer; returns the phases that ran. Throws on a failed phase (the message says how to continue). */
@@ -96,6 +118,7 @@ export async function runInit(options: InitOptions = {}): Promise<{ ran: PhaseNa
 		state,
 		total: PHASES.length,
 		index: (phase) => PHASES.indexOf(phase) + 1,
+		options: options.phaseOptions,
 		save: () => {
 			// Nothing to keep before the project folder exists; from then on every finished phase is recorded.
 			if (existsSync(resolve(ctx.dir, "typetorch.json")) || isDone(ctx.state, "project")) writeState(ctx.dir, ctx.state);
@@ -153,6 +176,7 @@ export async function initCommand(args: ParsedArgs): Promise<void> {
 	}
 	const phaseFlag = flagString(args, "phase");
 	if (phaseFlag !== undefined && !(PHASES as readonly string[]).includes(phaseFlag)) throw new UsageError(`--phase must be one of ${PHASES.join(", ")}`);
+	const phaseOptions = newExperienceOptions(args);
 	let tui: Tui | undefined;
 	const answersFile = flagString(args, "answers");
 	if (answersFile) {
@@ -167,7 +191,7 @@ export async function initCommand(args: ParsedArgs): Promise<void> {
 	}
 	info(bold("typetorch init") + dim("  the guided setup; Ctrl+C stops, running it again continues"));
 	try {
-		const { ran, dir: finalDir } = await runInit({ dir, phase: phaseFlag as PhaseName | undefined, tui, teardown: flagBool(args, "teardown") });
+		const { ran, dir: finalDir } = await runInit({ dir, phase: phaseFlag as PhaseName | undefined, tui, teardown: flagBool(args, "teardown"), phaseOptions, only: phaseOptions?.dryRun ? ["roblox"] : undefined });
 		if (ran.length) {
 			info("");
 			info(green(bold("done.")) + ` ${finalDir}`);
@@ -177,6 +201,10 @@ export async function initCommand(args: ParsedArgs): Promise<void> {
 			info(`  agent:       AGENT_PROMPT.md (typetorch init --agent prints it)`);
 		}
 	} catch (error) {
+		if (error instanceof InitDryRun) {
+			info("dry run: nothing was created and nothing was written");
+			return;
+		}
 		if (error instanceof PromptCancelledError) {
 			warn("stopped. Run `typetorch init` again to continue where you were");
 			process.exitCode = 130;
@@ -185,4 +213,24 @@ export async function initCommand(args: ParsedArgs): Promise<void> {
 		if (error instanceof NotInteractiveError) throw new UsageError(`${error.message}. \`typetorch init\` asks questions at a terminal; scripts use --answers <file>`);
 		throw error;
 	}
+}
+
+/** --new-experience and its options; the options without --new-experience are a mistake, not ignored. */
+export function newExperienceOptions(args: ParsedArgs): InitOptionsForPhases | undefined {
+	const id = (name: string) => {
+		const text = flagString(args, name);
+		if (text === undefined) return undefined;
+		if (!/^\d{1,20}$/.test(text) || Number(text) <= 0 || !Number.isSafeInteger(Number(text))) throw new UsageError(`--${name} must be a positive id`);
+		return Number(text);
+	};
+	const groupId = id("group");
+	const templatePlaceId = id("template");
+	const name = flagString(args, "experience-name");
+	const dryRun = flagBool(args, "dry-run");
+	if (!flagBool(args, "new-experience")) {
+		if (groupId !== undefined || templatePlaceId !== undefined || name !== undefined || dryRun) throw new UsageError("--group, --template, --experience-name and --dry-run go with --new-experience");
+		return undefined;
+	}
+	if (name !== undefined && (name.trim().length < 1 || name.length > 50)) throw new UsageError("--experience-name must be 1-50 characters");
+	return { newExperience: true, groupId, templatePlaceId, name, dryRun };
 }

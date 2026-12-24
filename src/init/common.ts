@@ -53,6 +53,21 @@ export interface InitContext {
 	total: number;
 	/** Where this phase sits (1-based). */
 	index: (phase: PhaseName) => number;
+	/** Command-line choices for the roblox phase's `new` experience (init --new-experience ...). */
+	options?: InitOptionsForPhases;
+}
+
+export interface InitOptionsForPhases {
+	/** Skip the experience prompt: create one through Open Cloud. */
+	newExperience?: boolean;
+	/** The new experience's owner group (unset: the key's owner). */
+	groupId?: number;
+	/** The template place it is copied from (default Baseplate). */
+	templatePlaceId?: number;
+	/** The new experience's name (default: asked, the project name offered). */
+	name?: string;
+	/** Show what would be created and stop. */
+	dryRun?: boolean;
 }
 
 const FLAGS: Record<CommandName, FlagSpec> = { keys: keysFlags, kernel: kernelFlags, deploy: deployFlags, access: accessFlags, backend: backendFlags };

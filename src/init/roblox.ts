@@ -14,6 +14,7 @@ import { registerSecret, Settings, useSettings } from "../env.ts";
 import { OpenCloud } from "../opencloud.ts";
 import { DOCS } from "../tui.ts";
 import { ensureGitignored, upsertDotEnv, type InitContext } from "./common.ts";
+import { BASEPLATE_TEMPLATE, createErrorWords, createUniverse, describePlan, InitDryRun, parseGroupAnswer, readUniverse, renameRootPlace, type CreatedUniverse, type NewExperiencePlan } from "./universe.ts";
 
 export interface ExperienceRef {
 	universeId?: number;
@@ -114,6 +115,64 @@ export const SCOPES_TABLE = [
 	"Data Stores:           universe-datastores.objects:read + :create + :update  (the shared deploy number, signed settings)",
 ];
 
+/** The extra scope a key needs to make the experience (`new`); a group key also needs a role that may create experiences. */
+export const NEW_EXPERIENCE_SCOPES = "Universes:             universe:write, universe.place:write                   (only for `new`: create and name the experience)";
+
+/**
+ * `new` at the experience prompt: asks the owner and the name, shows what will be created, creates it once (the ids are
+ * kept in the init state at once, so a resumed run reuses them), names it, and reads it back with the key.
+ */
+async function newExperience(ctx: InitContext, key: string): Promise<(UniverseInfo & { visibility: string }) | undefined> {
+	const { tui } = ctx;
+	const options = ctx.options ?? {};
+	const oc = new OpenCloud(key);
+	let created: CreatedUniverse | undefined;
+	const keptUniverse = ctx.state.answers.newUniverseId;
+	const keptPlace = ctx.state.answers.newRootPlaceId;
+	if (typeof keptUniverse === "number" && typeof keptPlace === "number") {
+		created = { universeId: keptUniverse, rootPlaceId: keptPlace };
+		tui.note(`continuing with the experience this setup created earlier: universe ${keptUniverse}, place ${keptPlace}`);
+	} else {
+		let groupId = options.groupId;
+		if (groupId === undefined && !options.newExperience) {
+			const answer = await tui.text("Who owns it? Enter = you (the key's owner); or a group id / group URL", {
+				default: "",
+				validate: (text) => {
+					const parsed = parseGroupAnswer(text);
+					return "error" in parsed ? parsed.error : undefined;
+				},
+			});
+			const parsed = parseGroupAnswer(answer);
+			if (!("error" in parsed)) groupId = parsed.groupId;
+		}
+		const name = options.name ?? (await tui.text("The experience's name", { default: (ctx.state.answers.project as string | undefined) ?? "My Game", validate: (t) => (t.trim().length < 1 || t.length > 50 ? "1-50 characters" : undefined) }));
+		const plan: NewExperiencePlan = { name: name.trim(), templatePlaceId: options.templatePlaceId ?? BASEPLATE_TEMPLATE, groupId };
+		for (const line of describePlan(plan)) tui.note(line);
+		if (options.dryRun) {
+			tui.note("dry run: nothing created");
+			throw new InitDryRun();
+		}
+		if (!(await tui.confirm("Create it?", true))) throw new Error("not created; run `typetorch init` again to paste an existing experience instead");
+		try {
+			created = await createUniverse(oc, plan);
+		} catch (error) {
+			throw new Error(createErrorWords(error, plan));
+		}
+		ctx.state.answers.newUniverseId = created.universeId;
+		ctx.state.answers.newRootPlaceId = created.rootPlaceId;
+		ctx.save();
+		tui.note(`created universe ${created.universeId} (root place ${created.rootPlaceId})`);
+		try {
+			await renameRootPlace(oc, created, plan.name);
+		} catch (error) {
+			tui.warn(`created, but naming it "${plan.name}" failed: ${(error as Error).message}. Rename it in Creator Hub (the key needs universe.place:write)`);
+		}
+	}
+	const info = await readUniverse(oc, created);
+	if (info.visibility === "PUBLIC") tui.warn(`universe ${info.universeId} is public; make it private in Creator Hub until the game is ready`);
+	return info;
+}
+
 export function configFor(input: { project: string; info: UniverseInfo; placeId: number; ownerId: number }): Record<string, unknown> {
 	return {
 		project: input.project,
@@ -130,37 +189,12 @@ export function configFor(input: { project: string; info: UniverseInfo; placeId:
 	};
 }
 
-export async function robloxPhase(ctx: InitContext): Promise<void> {
+/** The Open Cloud key: the one already set (.env or the environment), else asked (masked), probed, written to .env. */
+async function obtainKey(ctx: InitContext, scopes: string[]): Promise<string> {
 	const { tui, deps } = ctx;
-	tui.step(ctx.index("roblox"), ctx.total, "Roblox", "Your experience, the Open Cloud key the CLI uses, and who owns the game.", `${DOCS}/getting-started/fresh-setup.md#3-create-the-group-and-the-experience-owner`);
-	tui.note("You need an experience to deploy to. New game: in Studio, File > New > Baseplate, then File > Publish to Roblox As...");
-	tui.note("(pick your group as the creator for a group game). Then copy its URL from Creator Hub or the Roblox site.");
-
-	// The experience.
-	let ref: ExperienceRef | undefined;
-	let info: UniverseInfo | undefined;
-	for (;;) {
-		const pasted = await tui.text("Paste the experience's URL (or its universe id)", { validate: (text) => (parseExperience(text) ? undefined : "paste a roblox.com/games/... or create.roblox.com/... URL, or the universe id") });
-		ref = parseExperience(pasted)!;
-		try {
-			const universeId = ref.universeId ?? (await universeOfPlace(deps.fetch, ref.placeId!));
-			info = await universeInfo(deps.fetch, universeId);
-			break;
-		} catch (error) {
-			tui.warn((error as Error).message);
-		}
-	}
-	const placeId = ref.placeId ?? info.rootPlaceId;
-	const creatorWords = "groupId" in info.creator ? `group ${info.creatorName} (${info.creator.groupId})` : `user ${info.creatorName} (${info.creator.userId})`;
-	tui.note(`${info.name}: universe ${info.universeId}, place ${placeId}, owned by ${creatorWords}`);
-	if (!(await tui.confirm("Is that the right experience?", true))) throw new Error("run `typetorch init` again and paste the right experience");
-	ctx.state.answers.universeId = info.universeId;
-	ctx.state.answers.placeId = placeId;
-
-	// The key.
 	tui.note("The Open Cloud API key. Create it in Creator Hub > Open Cloud > API Keys (as the owner, or a group member who");
 	tui.note("may upload and publish): https://create.roblox.com/dashboard/credentials . Add these and select your experience:");
-	for (const line of SCOPES_TABLE) tui.note(`  ${line}`);
+	for (const line of scopes) tui.note(`  ${line}`);
 	tui.note("Set an expiry date. The key goes into the game repo's .env (gitignored); it is never printed.");
 	const envFile = join(ctx.dir, ".env");
 	let key: string | undefined;
@@ -177,11 +211,69 @@ export async function robloxPhase(ctx: InitContext): Promise<void> {
 		tui.warn(probe.reason);
 		key = undefined;
 	}
+	if (ctx.options?.dryRun) return key;
 	if (!existing || existing.key !== key) {
 		upsertDotEnv(envFile, { OPENCLOUD_API_KEY: key });
 		tui.note(`written to ${envFile}`);
 	}
 	ensureGitignored(ctx.dir);
+	return key;
+}
+
+/** What the experience prompt accepts besides a URL or an id: a new experience made through Open Cloud. */
+export function wantsNewExperience(text: string): boolean {
+	return /^(new|create)$/i.test(text.trim());
+}
+
+export async function robloxPhase(ctx: InitContext): Promise<void> {
+	const { tui, deps } = ctx;
+	tui.step(ctx.index("roblox"), ctx.total, "Roblox", "Your experience, the Open Cloud key the CLI uses, and who owns the game.", `${DOCS}/getting-started/fresh-setup.md#3-create-the-group-and-the-experience-owner`);
+	const options = ctx.options ?? {};
+	if (!options.newExperience) {
+		tui.note("You need an experience to deploy to. New game: type `new` and Open Cloud makes one (no Studio needed), or in Studio");
+		tui.note("File > New > Baseplate, then File > Publish to Roblox As... and copy its URL from Creator Hub or the Roblox site.");
+	}
+
+	// The experience.
+	let ref: ExperienceRef | undefined;
+	let info: UniverseInfo | undefined;
+	let key: string | undefined;
+	let wantNew = options.newExperience === true || typeof ctx.state.answers.newUniverseId === "number";
+	while (!wantNew) {
+		const pasted = await tui.text("Paste the experience's URL (or its universe id), or type `new` to create one", {
+			validate: (text) => (wantsNewExperience(text) || parseExperience(text) ? undefined : "paste a roblox.com/games/... or create.roblox.com/... URL, the universe id, or `new`"),
+		});
+		if (wantsNewExperience(pasted)) {
+			wantNew = true;
+			break;
+		}
+		ref = parseExperience(pasted)!;
+		try {
+			const universeId = ref.universeId ?? (await universeOfPlace(deps.fetch, ref.placeId!));
+			info = await universeInfo(deps.fetch, universeId);
+			break;
+		} catch (error) {
+			tui.warn((error as Error).message);
+		}
+	}
+	if (wantNew) {
+		// The key comes first: it makes the experience.
+		key = await obtainKey(ctx, [...SCOPES_TABLE, NEW_EXPERIENCE_SCOPES]);
+		const created = await newExperience(ctx, key);
+		if (!created) return;
+		info = created;
+		ref = { universeId: created.universeId, placeId: created.rootPlaceId };
+	}
+	if (!info || !ref) throw new Error("no experience");
+	const placeId = ref.placeId ?? info.rootPlaceId;
+	const creatorWords = "groupId" in info.creator ? `group ${info.creatorName} (${info.creator.groupId})` : `user ${info.creatorName} (${info.creator.userId})`;
+	tui.note(`${info.name}: universe ${info.universeId}, place ${placeId}, owned by ${creatorWords}`);
+	if (!wantNew && !(await tui.confirm("Is that the right experience?", true))) throw new Error("run `typetorch init` again and paste the right experience");
+	ctx.state.answers.universeId = info.universeId;
+	ctx.state.answers.placeId = placeId;
+
+	// The key.
+	key ??= await obtainKey(ctx, SCOPES_TABLE);
 
 	// The owner.
 	let ownerId = ctx.state.answers.ownerId as number | undefined;
