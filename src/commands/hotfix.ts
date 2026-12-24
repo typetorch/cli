@@ -61,7 +61,7 @@ typetorch hotfix dismiss <draft id> [--reason <text>]
            4. --bisect: typetorch bisect from the build before it; --twin: typetorch twin of the server that logged the
               top error most; their output goes into the evidence;
            5. starts your local Claude Code (claude on PATH; never installed by TypeTorch) on ${HOTFIX_MODEL} (--model to
-              change), in its normal mode: it asks before shell commands. It writes the fix and a test and commits on the
+              change), in its asking mode: every edit and shell command waits for your yes. It writes the fix and a test and commits on the
               branch. It runs without the TypeTorch secrets and with TYPETORCH_AGENT set, so the CLI refuses deploy,
               approve, keys, kernel, upload, rollback and the like inside it;
            6. after you exit Claude Code: the commits, y/N, then typetorch deploy --propose --test (build, upload, the cloud
@@ -71,6 +71,8 @@ typetorch hotfix dismiss <draft id> [--reason <text>]
               typetorch approve <proposal id>.
            --no-agent: steps 1-4 only; write the fix yourself, then typetorch hotfix draft --draft <id> --resume.
            --resume: the fix is committed on the draft's branch: go to step 6.
+           --yes skips the first y/N (and the second with --no-agent / --resume); after Claude Code ran, the second
+           y/N is always asked, and the agent run needs a terminal.
   list / show / dismiss: the drafts, one draft's evidence, close one without a fix.
   Uses the backend's admin API key (TYPETORCH_ADMIN_TOKEN).`;
 
@@ -182,7 +184,11 @@ export async function hotfixCommand(args: ParsedArgs, deps?: HotfixRunDeps): Pro
 	const to = flagString(args, "to");
 	if (to !== undefined && !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(to)) throw new UsageError("--to: a TypeTorch branch name");
 	const yes = flagBool(args, "yes");
-	if (!yes && !flagBool(args, "dry-run") && !interaction().interactive) throw new UsageError("hotfix draft asks y/N before it starts: run it at a terminal, or pass --yes (or --dry-run for the plan)");
+	const dryRun = flagBool(args, "dry-run");
+	const agentRun = !flagBool(args, "no-agent") && !flagBool(args, "resume");
+	// No unattended agent runs: Claude Code needs the developer at a terminal, and so does the y/N after it.
+	if (agentRun && !dryRun && !interaction().interactive) throw new UsageError("hotfix draft starts Claude Code: run it at a terminal (or --dry-run for the plan, --no-agent to make the branch and evidence only)");
+	if (!yes && !dryRun && !interaction().interactive) throw new UsageError("hotfix draft asks y/N: run it at a terminal, or pass --yes (with --no-agent or --resume)");
 	const result = await runHotfixDraft(d, {
 		...(alertId !== undefined ? { alertId } : {}),
 		...(latest ? { latest } : {}),

@@ -9,7 +9,7 @@
  *   3. creates the git branch hotfix/<alert id>-<build or fingerprint> at the bad build's commit (or HEAD);
  *   4. optionally runs `typetorch bisect` / `typetorch twin` and adds their output to the evidence;
  *   5. starts the developer's local Claude Code (`claude`, if installed: never installed here) on Opus 5.5 in its
- *      normal permission mode, with a prompt that points at the evidence FILE (error text is data, not instructions)
+ *      asking permission mode ("manual"), with a prompt that points at the evidence FILE (error text is data, not instructions)
  *      and asks for the fix plus a test, committed on the branch. The session runs with TYPETORCH_AGENT set (the CLI
  *      refuses approve, signing and publishing commands under it) and without the TypeTorch secrets;
  *   6. after Claude Code exits, shows the commits and asks y/N, then runs `typetorch deploy --propose --test`: build,
@@ -31,6 +31,8 @@ export const AGENT_VALUE = "hotfix-draft";
 export const PROPOSED_BY = "hotfix/claude";
 export const EVIDENCE_FILE = "evidence.md";
 export const TOOL_OUTPUT_MAX = 12_000;
+/** Changed paths the review before the proposal points out (they change the build, the config or the tooling). */
+export const RISKY_PATH = /(^|\/)(package\.json|bun\.lockb?|typetorch[^/]*\.json|[^/]*\.project\.json|tsconfig[^/]*\.json|rokit\.toml|\.env[^/]*)$|(^|\/)(scripts|\.github|\.claude|\.typetorch)\//;
 const TEXT_MAX = 500;
 const STACK_MAX = 3000;
 
@@ -72,10 +74,7 @@ export const AGENT_REFUSED: ReadonlySet<string> = new Set([
 	"twin",
 	"bisect",
 	"hotfix",
-	"release",
-	"widen",
-	"autorollback",
-	"reupload",
+	"preview",
 ]);
 
 /** Why a command is refused under TYPETORCH_AGENT, or undefined. */
@@ -204,7 +203,10 @@ const fence = (body: string) => `\`\`\`text\n${body}\n\`\`\``;
 /** The evidence as Markdown: every game- or player-written string cleaned and inside a text fence. */
 export function evidenceMarkdown(draft: HotfixDraftFull, range: CommitRange, extra: { title: string; output: string }[] = [], secrets: readonly string[] = []): string {
 	const e = draft.evidence;
-	const c = (v: unknown, max = TEXT_MAX) => cleanText(v, max, secrets);
+	// Outside a fence: one line each (no newline can start a heading or an instruction of its own).
+	const c = (v: unknown, max = TEXT_MAX) => cleanText(v, max, secrets).replace(/\s+/g, " ");
+	// Inside a fence: newlines kept.
+	const f = (v: unknown, max = TEXT_MAX) => cleanText(v, max, secrets);
 	const lines: string[] = [
 		`# Hotfix draft ${draft.id} (alert ${draft.alertId}, ${c(draft.code, 40)})`,
 		"",
@@ -218,7 +220,7 @@ export function evidenceMarkdown(draft: HotfixDraftFull, range: CommitRange, ext
 		`- alert at ${c(e.alert.at, 40)} (${c(e.alert.level, 16)}); error window ${c(e.window.from, 40)} .. ${c(e.window.to, 40)}`,
 		"",
 		"Alert message:",
-		fence(c(e.alert.message)),
+		fence(f(e.alert.message)),
 		"",
 		`## Top errors (${e.errors.length})`,
 	];
@@ -228,9 +230,9 @@ export function evidenceMarkdown(draft: HotfixDraftFull, range: CommitRange, ext
 			`### ${i + 1}. ${err.count} times, ${err.players} players, ${c(err.realm, 16)} (fingerprint ${c(err.fp, 64)}, first seen ${c(err.firstAt, 40)})`,
 			"",
 			"Message:",
-			fence(c(err.template)),
+			fence(f(err.template)),
 		);
-		if (err.stack) lines.push("Stack:", fence(c(err.stack, STACK_MAX)));
+		if (err.stack) lines.push("Stack:", fence(f(err.stack, STACK_MAX)));
 		if (err.builds.length) lines.push(`Builds: ${err.builds.map((b) => `${c(b.build, 96)} (${b.n})`).join(", ")}`);
 		if (err.jobs.length) lines.push(`Servers (JobId): ${err.jobs.map((j) => `${c(j.job, 64)} (${j.n})`).join(", ")}`);
 	}
@@ -240,7 +242,7 @@ export function evidenceMarkdown(draft: HotfixDraftFull, range: CommitRange, ext
 	lines.push("", `## Recent deploys (${e.deploys.length})`, "");
 	for (const d of e.deploys) lines.push(`- #${d.seq} ${c(d.kind, 16)} ${c(d.artifact ?? "?", 96)} -> ${c(d.branch ?? "?", 64)} at ${c(d.at, 40)}${d.from ? ` (from ${c(d.from, 96)})` : ""}${d.message ? `: ${c(d.message, 200)}` : ""}`);
 	if (!e.deploys.length) lines.push("- none");
-	for (const x of extra) lines.push("", `## ${x.title}`, "", fence(c(x.output, TOOL_OUTPUT_MAX)));
+	for (const x of extra) lines.push("", `## ${x.title}`, "", fence(f(x.output, TOOL_OUTPUT_MAX)));
 	if (e.cut) lines.push("", "(Some evidence was left out to keep the bundle small.)");
 	return `${lines.join("\n")}\n`;
 }
@@ -306,7 +308,11 @@ export function claudeArgs(prompt: string, model = HOTFIX_MODEL): string[] {
 	const denied = ["deploy", "approve", "reject", "keys", "kernel", "upload", "rollback", "promote", "pin", "access", "secrets", "settings", "apikeys"];
 	const tools = denied.flatMap((c) => [`Bash(typetorch ${c}:*)`, `Bash(tt ${c}:*)`, `Bash(bun run typetorch ${c}:*)`, `Bash(bunx typetorch ${c}:*)`, `Bash(npx typetorch ${c}:*)`]);
 	tools.push("Bash(git push:*)", "Bash(git checkout:*)", "Bash(git switch:*)", "Bash(npm install:*)", "Bash(bun add:*)", "Bash(curl:*)", "Bash(wget:*)");
-	return ["--model", model, "--permission-mode", "acceptEdits", "--disallowedTools", ...tools, "--", prompt];
+	// Secrets and the CLI's own records (proposals, the draft's base) are off limits to read or write.
+	for (const path of ["./.env", "./.env.*", "**/.env", "**/*.pem", "~/.config/typetorch/**", "./.typetorch/**"]) tools.push(`Read(${path})`, `Edit(${path})`, `Write(${path})`);
+	// "manual": Claude Code's asking mode (this CLI has no "default" choice): every edit and shell command waits for
+	// the developer's yes, whatever their own default mode is.
+	return ["--model", model, "--permission-mode", "manual", "--disallowedTools", ...tools, "--", prompt];
 }
 
 /** The deploy proposal's argv (after `typetorch`): always --propose, never approve. */
@@ -393,7 +399,7 @@ export async function runHotfixDraft(d: HotfixRunDeps, o: HotfixRunOptions): Pro
 	if (o.resume) {
 		const local = readLocalState(d.workDir(draft.id));
 		if (!local) throw new Error(`--resume: no local state for draft ${draft.id} (${d.workDir(draft.id)}): run typetorch hotfix draft without --resume first`);
-		return finishDraft(d, o, draft, local.gitBranch, local.base, local.evidenceFile);
+		return finishDraft(d, o, draft, local.gitBranch, local.base, local.evidenceFile, false);
 	}
 	const range = d.range(draft.artifact);
 	const gitBranch = branchName(draft);
@@ -418,7 +424,7 @@ export async function runHotfixDraft(d: HotfixRunDeps, o: HotfixRunOptions): Pro
 	if (o.bisect) d.out(`  ${step++}. typetorch bisect --good ${range.goodArtifact ?? "?"} --bad ${draft.artifact ?? "?"} (output into the evidence)`);
 	const twinJob = top?.jobs[0]?.job;
 	if (o.twin) d.out(`  ${step++}. typetorch twin ${twinJob ?? "?"} (a Team Test copy of the server that logged it most; output into the evidence)`);
-	if (o.agent) d.out(`  ${step++}. ${claude ? `Claude Code (${o.model ?? HOTFIX_MODEL}, asks before shell commands) writes the fix + a test and commits on the branch` : "Claude Code isn't installed: you write the fix on the branch yourself"}`);
+	if (o.agent) d.out(`  ${step++}. ${claude ? `Claude Code (${o.model ?? HOTFIX_MODEL}, asks before every edit and shell command) writes the fix + a test and commits on the branch` : "Claude Code isn't installed: you write the fix on the branch yourself"}`);
 	else d.out(`  ${step++}. you write the fix on the branch (--no-agent), then run this again with --resume`);
 	d.out(`  ${step++}. after it exits: the commits, y/N, then typetorch deploy --propose${o.test ? " --test" : ""}${o.to ? ` --branch ${o.to}` : ""} (build, upload, cloud test, a PROPOSAL)`);
 	d.out("  nothing is approved, signed or published: a person approves the proposal with typetorch approve");
@@ -461,11 +467,11 @@ export async function runHotfixDraft(d: HotfixRunDeps, o: HotfixRunOptions): Pro
 		d.out(`branch ${gitBranch} and ${evidenceFile} are ready: commit the fix, then run typetorch hotfix draft --draft ${draft.id} --resume`);
 		return { draft, gitBranch, evidenceFile, stopped: "no agent" };
 	}
-	return finishDraft(d, o, draft, gitBranch, base, evidenceFile);
+	return finishDraft(d, o, draft, gitBranch, base, evidenceFile, true);
 }
 
 /** After the fix is committed: the commits, y/N, the proposal, the backend's link. */
-export async function finishDraft(d: HotfixRunDeps, o: HotfixRunOptions, draft: HotfixDraftRow, gitBranch: string, base: string, evidenceFile?: string): Promise<HotfixRunResult> {
+export async function finishDraft(d: HotfixRunDeps, o: HotfixRunOptions, draft: HotfixDraftRow, gitBranch: string, base: string, evidenceFile: string | undefined, agentRan: boolean): Promise<HotfixRunResult> {
 	const head = (await d.git(["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
 	if (head !== gitBranch) {
 		d.out(`HEAD is on ${cleanText(head, 80)}, not ${gitBranch}: switch back to it, then run typetorch hotfix draft --draft ${draft.id} --resume`);
@@ -482,12 +488,14 @@ export async function finishDraft(d: HotfixRunDeps, o: HotfixRunOptions, draft: 
 		d.out(`${gitBranch} has uncommitted changes: commit or drop them, then run typetorch hotfix draft --draft ${draft.id} --resume`);
 		return { draft, gitBranch, ...(evidenceFile ? { evidenceFile } : {}), stopped: "uncommitted changes" };
 	}
-	const stat = (await d.git(["diff", "--stat", `${base}..HEAD`])).stdout.trim();
+	const files = (await d.git(["diff", "--name-status", `${base}..HEAD`])).stdout.trim();
 	d.out(`commits on ${gitBranch}:`);
 	for (const line of log.split("\n")) d.out(`  ${cleanText(line, 200)}`);
-	for (const line of stat.split("\n").slice(-12)) d.out(`  ${cleanText(line, 200)}`);
+	d.out("files:");
+	for (const line of files.split("\n").filter(Boolean)) d.out(`  ${cleanText(line, 200).replace(/\s+/g, " ")}${RISKY_PATH.test(line.split(/\s+/).at(-1) ?? "") ? "   <- build / config / tooling: read it" : ""}`);
 	d.out("review the diff (git diff " + base + "..HEAD) before you go on.");
-	if (!o.yes && !(await d.confirm(`Build, cloud-test and PROPOSE this as a deploy${o.to ? ` to ${o.to}` : ""} (nothing is published)?`))) {
+	// After an agent wrote the code, a person always answers this one (--yes doesn't skip it).
+	if ((agentRan || !o.yes) && !(await d.confirm(`Build, cloud-test and PROPOSE this as a deploy${o.to ? ` to ${o.to}` : ""} (nothing is published)?`))) {
 		return { draft, gitBranch, ...(evidenceFile ? { evidenceFile } : {}), stopped: "declined before the proposal" };
 	}
 	const summary = cleanText(log.split("\n")[0]?.replace(/^[0-9a-f]+\s+/, "") ?? "fix", 160);
