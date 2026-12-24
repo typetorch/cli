@@ -475,6 +475,18 @@ describe("typetorch twin", () => {
 		expect(existsSync(temp) ? readdirSync(temp) : []).toEqual([]);
 	});
 
+	test("a failed restore hook exits 1 (the twin is incomplete) and still stops the server", async () => {
+		const proj = project();
+		const kernel = fakeKernel(small(), { hooks: { Mobs: { ok: false, error: "boom" } } });
+		setOutputMode({ json: true, verbose: false });
+		const printed = await run(proj, ["source-job-0042"], kernel);
+		const out = JSON.parse(String(printed.at(-1)));
+		expect(out.ok).toBe(false);
+		expect(out.twin.restore.hooks).toEqual({ Mobs: { ok: false, error: "boom" } });
+		expect(process.exitCode).toBe(1);
+		expect(kernel.stopped).toEqual(["twin-job-01"]);
+	});
+
 	test("refuses a snapshot of another place", async () => {
 		const proj = project();
 		writeFileSync(join(proj.root, "other.ttw"), container({ ...META, placeId: 8 }, []));

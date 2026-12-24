@@ -412,6 +412,9 @@ export interface RestoreAnswer {
 	/** How many notes the snapshot carries (the notes themselves are in its header). */
 	notes?: number;
 	hooks?: Record<string, { ok: boolean; error?: string }>;
+	/** Failed hooks in all, and answers the kernel left out (it keeps 50, failed ones first). */
+	hooksFailed?: number;
+	hooksCut?: number;
 }
 
 export interface TwinServerReport {
@@ -456,6 +459,8 @@ export async function restoreOnServer(gs: GameServers, server: GameServer, snaps
 				...(typeof answer.parts === "number" ? { parts: answer.parts } : {}),
 				...(typeof answer.notes === "number" ? { notes: answer.notes } : {}),
 				hooks: answer.hooks && typeof answer.hooks === "object" && !Array.isArray(answer.hooks) ? answer.hooks : {},
+				...(typeof answer.hooksFailed === "number" ? { hooksFailed: answer.hooksFailed } : {}),
+				...(typeof answer.hooksCut === "number" ? { hooksCut: answer.hooksCut } : {}),
 			};
 		}
 	} while (!restore);

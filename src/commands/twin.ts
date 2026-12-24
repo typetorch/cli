@@ -164,6 +164,7 @@ export async function twinCommand(args: ParsedArgs, deps: TwinDeps = {}) {
 					if (r.error) info(red(`  ${r.error}`));
 					info(`  ${r.persist ?? 0} persist key(s) restored, ${r.parts ?? 0} part(s); generation ${r.generation ?? "?"}${r.seconds !== undefined ? ` swapped in ${r.seconds.toFixed(2)} s` : ""}`);
 					for (const [name, hook] of Object.entries(r.hooks ?? {})) info(hook.ok ? `  hook ${name}: ${green("restored")}` : `  hook ${name}: ${red(hook.error ?? "failed")}`);
+					if (r.hooksCut) info(dim(`  ... ${r.hooksCut} more hook answer(s) not shown${r.hooksFailed ? ` (${r.hooksFailed} failed in all)` : ""}`));
 				}
 				if (!report.restore.ok) return;
 				for (const run of runs) {
@@ -215,7 +216,9 @@ export async function twinCommand(args: ParsedArgs, deps: TwinDeps = {}) {
 		unregisterKeep();
 		if (recorded) forgetPreview(stateDir, recorded);
 	}
-	const ok = report?.restore.ok === true && runResults.every((r) => r.ok);
+	// A failed restore hook means the twin is incomplete: exit 1 (the twin still ran, and --keep kept it).
+	const hooksFailed = report ? (report.restore.hooksFailed ?? Object.values(report.restore.hooks ?? {}).filter((h) => !h.ok).length) : 0;
+	const ok = report?.restore.ok === true && hooksFailed === 0 && runResults.every((r) => r.ok);
 	if (!ok) process.exitCode = 1;
 	if (isJson()) {
 		emitJson({ ok, source: snapshot.header.meta, parts: snapshot.header.parts, notes: snapshot.header.notes, hash: snapshot.hash, twin: report ? { jobId: report.server.jobId, kernel: report.kernel ?? null, restore: report.restore } : null, runs: runResults, saved: save ?? null });
