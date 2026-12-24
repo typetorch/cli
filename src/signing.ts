@@ -34,6 +34,8 @@ export const REHEARSAL_CANONICAL_VERSION = "tt1rehearsal";
 /** Twin tickets (kernel 0.5.13, plans/41): a capture or a restore order for one server. */
 export const TWIN_CANONICAL_VERSION = "tt1twin";
 export const SOFT_CANONICAL_VERSION = "tt1ss";
+/** Kernel 0.5.15: a ticket that also names the branch the server takes the candidate under (`b`; preview). */
+export const REHEARSAL_BRANCH_CANONICAL_VERSION = "tt1rehearsal2";
 /** `r` on a head that `keys rotate` re-signed: same artifact, new seq, no swap. */
 export const RESIGN = "resign";
 
@@ -140,13 +142,26 @@ export interface RehearsalFields {
 	x: number;
 	/** One-time nonce. */
 	n: string;
+	/**
+	 * Kernel 0.5.15+: the branch the server takes `t` under (its name, channel and signature rules; `typetorch preview`).
+	 * Signed under another tag ("tt1rehearsal2"), so a kernel that doesn't know it can't verify it as a plain ticket.
+	 */
+	b?: string;
 }
 
-/** The exact ticket bytes: "tt1rehearsal\n" .. j .. "\n" .. f .. "\n" .. t .. "\n" .. x .. "\n" .. n */
+/**
+ * The exact ticket bytes: "tt1rehearsal\n" .. j .. "\n" .. f .. "\n" .. t .. "\n" .. x .. "\n" .. n; with `b`:
+ * "tt1rehearsal2\n" .. j .. "\n" .. f .. "\n" .. t .. "\n" .. x .. "\n" .. n .. "\n" .. b
+ */
 export function canonicalRehearsalString(fields: RehearsalFields): string {
 	if (!JOB_ID_PATTERN.test(fields.j)) throw new SigningError(`not a JobId: ${fields.j}`);
 	if (!/^[A-Za-z0-9-]{8,64}$/.test(fields.n)) throw new SigningError("n must be 8-64 letters, digits or dashes");
-	return [REHEARSAL_CANONICAL_VERSION, fields.j, decimal("f", fields.f), decimal("t", fields.t), decimal("x", fields.x), fields.n].join("\n");
+	const base = [fields.j, decimal("f", fields.f), decimal("t", fields.t), decimal("x", fields.x), fields.n];
+	if (fields.b === undefined) return [REHEARSAL_CANONICAL_VERSION, ...base].join("\n");
+	// The kernel's branch rule: 1-64 bytes (Luau's # counts UTF-8 bytes), no control characters.
+	const bytes = Buffer.byteLength(fields.b, "utf8");
+	if (bytes < 1 || bytes > 64 || /[\x00-\x1f\x7f]/.test(fields.b)) throw new SigningError(`not a branch name: ${JSON.stringify(fields.b)}`);
+	return [REHEARSAL_BRANCH_CANONICAL_VERSION, ...base, fields.b].join("\n");
 }
 
 /**

@@ -82,7 +82,7 @@ export const PREVIEW_TOOLS = [
 	{
 		name: "preview_start",
 		description:
-			'Starts a live Team Test server (no players, no Studio) where the place\'s real kernel runs a branch (for now only the default branch\'s head; other branches need the kernel\'s signed-ticket swap, not wired in yet). About 10-20 s. The MCP server keeps it alive until it is unused for keepMinutes, preview_stop, or the MCP server exits. Only on places whose typetorch.json has "preview": { "enabled": true }. Use preview_exec to run Luau there.',
+			'Starts a live Team Test server (no players, no Studio) where the place\'s real kernel runs a branch (the default branch\'s head; another branch through a ticket signed with the place\'s prod keys for that branch, kernel 0.5.15+). About 10-20 s. The MCP server keeps it alive until it is unused for keepMinutes, preview_stop, or the MCP server exits. Only on places whose typetorch.json has "preview": { "enabled": true }. Use preview_exec to run Luau there.',
 		inputSchema: {
 			type: "object" as const,
 			properties: {
@@ -114,7 +114,7 @@ export const PREVIEW_TOOLS = [
 	{
 		name: "preview_exec",
 		description:
-			"Runs a Luau snippet on a preview server (a sandboxed Game Server task: game, workspace and the services work; no require of the game's modules, no _G; locals end with the call, `vars.name = value` keeps JSON values and Instances between calls). A one-line expression returns its value without `return`. Answers { ok, returns, output: [{kind, text}], error?, traceback?, ms }. Doesn't touch live servers.",
+			"Runs a Luau snippet on a preview server (a sandboxed Game Server task: game, workspace and the services work; no require of the game's modules, no _G; locals end with the call, `vars.name = value` keeps JSON values and Instances between calls). A one-line expression returns its value without `return`. Answers { ok, returns, output: [{kind, text}], error?, traceback?, ms, runs?, warning? }; `warning` says the server no longer runs the previewed build. Doesn't touch live servers.",
 		inputSchema: {
 			type: "object" as const,
 			properties: {

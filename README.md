@@ -1093,11 +1093,16 @@ Roblox then stops it about 3 minutes after the last task.
 `preview logs [--since n]` reads the server's log (a ring of its last 500 lines, the kernel's boot lines included),
 `preview list` the previews this machine started that still run, `preview stop [jobId|--all]` stops them.
 
-**Which build runs.** For now only the place's default branch: the kernel boots it on a Team Test server as on a
-reserved server, so the preview runs exactly the live head (artifact, kernel commit and place version are printed).
-Other branches are refused before a server starts: moving the kernel to another branch needs its signed-ticket swap
-(kernel 0.5.11's rehearsal box, typetorch/kernel#24 and typetorch/cli#59: merged but not wired into preview yet; `PreviewService.bootBranch` is where it slots in), and loading
-the branch with a stub kernel inside a task doesn't work there (a task can't `require` the modules it loads).
+**Which build runs.** The default branch: the kernel boots it on a Team Test server as on a reserved server, so the
+preview runs exactly the live head (artifact, kernel commit and place version are printed). **Another branch**
+(kernel 0.5.15+): the CLI signs a ticket with the place's prod keys (the key files, as for a prod deploy) for this
+server's JobId, the build it runs, the branch's live head (this machine's deployments log) and the branch (`b`,
+`tt1rehearsal2`), and the kernel's rehearsal box swaps the server to that head the real way, **under that branch**:
+its name, channel and rules (a prod-channel branch still takes only prod-channel builds). Nothing is stored; the
+server then follows that branch's deploys. `exec` warns when the server no longer runs the previewed build (a deploy,
+rollback or reload swapped it). An older kernel (no `BranchTickets`) refuses with its reason and the server is
+stopped. No live build or no key files: refused before a server starts.
+Loading a branch with a stub kernel inside a task doesn't work there (a task can't `require` the modules it loads).
 
 **Safety.** Off unless the place's typetorch.json has `"preview": { "enabled": true }`: a Team Test server uses the
 place's real DataStores and MemoryStores and runs any Luau you send, so turn it on for a test/dev place only, never

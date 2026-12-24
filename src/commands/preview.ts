@@ -35,7 +35,8 @@ import {
 	type LogEntry,
 	type PreviewRecord,
 } from "../preview.ts";
-import { gameServersCloud, project, projectStateDir } from "./common.ts";
+import { gameServersCloud, project, projectStateDir, signingKeyPaths, withLocal } from "./common.ts";
+import { loadSigner } from "../keyfiles.ts";
 
 export const PREVIEW_USAGE = `typetorch preview <branch> [--keep <min>] [--detach] [--no-logs] [--json]
 typetorch preview exec [<code> | --file <f.luau>] [--server <jobId>] [--timeout <s>] [--json]
@@ -46,8 +47,9 @@ typetorch preview stop [<jobId>] [--all] [--json]
   A live Team Test server for a branch (Roblox's Game Server API: no players, no Studio), and Luau run on it.
   <branch>  starts the server (about 10 s), boots the branch and keeps the server alive while you work: it streams
             the server's log here, and stops the server after --keep minutes (default ${DEFAULT_KEEP_MINUTES}) without an
-            exec, on Ctrl+C, or on \`preview stop\`. The place's real kernel boots the branch, so for now that is the
-            default branch's head; other branches need the kernel's signed-ticket swap (not wired in yet).
+            exec, on Ctrl+C, or on \`preview stop\`. The place's real kernel boots the default branch's head; another
+            branch is swapped in with a ticket signed with the place's prod key files for that branch (kernel 0.5.15+):
+            the server then runs under the branch's name and rules.
             --detach: start, print the JobId and return; Roblox stops the server after 3 idle minutes (exec calls
             count as use), or \`preview stop\` now. --no-logs: only a keep-alive ping every ${PING_SECONDS} s.
   exec      runs one snippet on the newest preview (or --server) and prints its prints, warnings, errors and
@@ -104,6 +106,8 @@ export function previewService(proj: Project, deps: PreviewDeps = {}): { svc: Pr
 			gs,
 			stateDir: projectStateDir(proj),
 			onWait: note,
+			// Other branches: the deployments log's live head, a ticket signed with the place's key files.
+			swap: { head: (branch) => withLocal(proj).heads.get(branch), signer: () => loadSigner(proj, signingKeyPaths(proj)) },
 			...(deps.sleep ? { sleep: deps.sleep } : {}),
 		});
 	return { svc, gs };
@@ -264,6 +268,7 @@ export function printExec(result: ExecResult, options: { quietOk?: boolean } = {
 		else if (line.kind === "info") info(cyan(line.text));
 		else info(line.text);
 	}
+	if (result.warning) info(yellow(`warning: ${result.warning}`));
 	if (result.ok) {
 		if (result.returns.length) info(`${dim("=")} ${result.returns.map(formatValue).join(", ")}`);
 		else if (!options.quietOk) info(dim(`ok (${result.ms} ms)`));
