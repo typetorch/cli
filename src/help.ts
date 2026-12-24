@@ -3,7 +3,7 @@ import { bold } from "./log.ts";
 
 /** Each command in one group, in this order. A command missing here is listed under "Other", never hidden. */
 export const HELP_GROUPS: [title: string, commands: string[]][] = [
-	["Ship a build", ["deploy", "build", "upload", "test", "promote", "rollback"]],
+	["Ship a build", ["deploy", "build", "upload", "test", "bisect", "promote", "rollback"]],
 	["Approvals", ["approve", "proposals", "reject"]],
 	["Live servers", ["servers", "report", "alerts", "deployments", "branch", "join-url", "pin", "experiment", "analytics", "notify"]],
 	["Setup", ["init", "doctor", "keys", "settings", "access", "backend", "kernel", "backup", "assets"]],

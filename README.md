@@ -958,6 +958,31 @@ skip recorded. `--skip-test "<reason>"` publishes without it; the reason goes in
 Scopes: the assets key with `universe.place.luau-execution-session:read` + `:write`, and `asset:read` on the place
 (Luau Execution allows 5 task creations per minute per key owner; the CLI waits and retries on 429).
 
+### Bisect: the first bad build, 5 at a time
+
+`typetorch bisect --good <ref> --bad <ref> [--branch <b>] [--repro <file.luau>] [--seconds <n>] [--parallel <n>]`
+finds the first bad build without rebuilding anything: every upload is an immutable asset that loads by id, so the
+candidates are the branch's uploads and deployments between the two (`uploads.jsonl`, `deployments.jsonl`; one per
+artifact id, oldest first). Each round tests up to 5 builds at once, spread evenly over what is left, so the range
+shrinks 6 ways a round: 40 builds take 3 rounds (about a minute each). Refs are `#seq`, asset id, artifact id or
+commit, as in `typetorch test`.
+
+Each build runs the cloud test's harness (above, without the swap) in its own Luau Execution task. A build that
+can't be loaded is skipped. Without `--repro` any later error decides; with `--repro`, your Luau runs after the boot
+instead of the plain run, as a function body (`local ctx = ...` gives `{ tree, kernel, artifact, seconds }`):
+returning `false` or a string (why), throwing, or running past `--seconds` means bad. Builds the repro can't run on
+(mount or boot failed) are skipped, and so is a task that fails twice; a skip next to the answer leaves a short list,
+and a round 1 that is all skips (a broken repro?) stops the bisect. A good build above a bad one is reported (flaky,
+or fixed again later).
+The end: the first bad build, the last good one, and `git log` between their commits. `--dry-run` lists the
+candidates; `--json` for agents.
+
+Why Luau Execution and not Team Test servers (checked live 2026-12-24): Game Server API tasks run sandboxed and can't
+`require` the loaded payload ("cannot require 'boot' since 'boot' has the Sandboxed property set to false but the
+calling thread is sandboxed"), and the place's kernel boots its live head in those servers. Luau Execution's 5 task
+creations a minute are the same 5 at a time. Nothing is started that needs stopping; after Ctrl+C the open tasks end
+at their own timeout (`--seconds` + 90 s).
+
 ### Fleet: servers, reports, alerts, --wait and automatic rollback
 
 Kernel 0.3.2+ posts a heartbeat per server, one report per deploy outcome per server (results `swapped`, `failed`,

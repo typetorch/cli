@@ -61,6 +61,13 @@ export interface GateInput {
 	 * branch is prod. Tests only.
 	 */
 	stubChannel?: Channel;
+	/**
+	 * `typetorch bisect --repro <file.luau>`: Luau source run as a function body after the first generation booted
+	 * (instead of the plain run). It gets one table `{ tree, kernel, artifact, seconds }` as `...`; returning false or a
+	 * string (the reason), throwing, or running past `seconds` means "bad". The result is `raw.repro`; the gate's own
+	 * verdict ignores it.
+	 */
+	repro?: string;
 }
 
 /** The stub kernel's channel unless the input says otherwise. */
@@ -84,7 +91,8 @@ export function gateScript(input: GateInput): string {
 		stubChannel: input.stubChannel ?? STUB_CHANNEL,
 	});
 	if (config.includes("]==]")) throw new GateError("the test input can't be embedded in the task script");
-	return GATE_SCRIPT.replace("__CONFIG__", () => config);
+	const repro = input.repro === undefined ? "local REPRO = nil" : `local REPRO = function(...)\n${input.repro}\nend`;
+	return GATE_SCRIPT.replace("__CONFIG__", () => config).replace("--__REPRO__", () => repro);
 }
 
 // The task script. Plain Luau strings only (no backticks: this is a TypeScript template literal).
@@ -426,6 +434,9 @@ local function within(limit, fn)
 	return done, ok, value, os.clock() - started
 end
 
+-- The bisect repro (typetorch bisect --repro), or nil.
+--__REPRO__
+
 local function runGeneration(number, payload, loadSeconds, runSeconds, prefix, previous)
 	local generation = { n = number, load = loadSeconds }
 	table.insert(result.generations, generation)
@@ -486,9 +497,18 @@ local function runGeneration(number, payload, loadSeconds, runSeconds, prefix, p
 		result.shared = { modules = #modules, failures = failures, seconds = os.clock() - started }
 	end
 
-	phase = prefix .. "run"
-	task.wait(runSeconds)
-	generation.run = runSeconds
+	if REPRO and number == 1 then
+		phase = "repro"
+		local reproDone, reproOk, value, reproSeconds = within(runSeconds, function()
+			return REPRO({ tree = tree, kernel = kernel, artifact = artifact, seconds = runSeconds })
+		end)
+		result.repro = { done = reproDone, ok = reproOk, kind = typeof(value), value = clip(value, 1000), seconds = reproSeconds }
+		generation.run = reproSeconds
+	else
+		phase = prefix .. "run"
+		task.wait(runSeconds)
+		generation.run = runSeconds
+	end
 
 	phase = prefix .. "stop"
 	local stopDone, stopOk, stopErr, stopSeconds = within(STOP_DEADLINE, function()
@@ -571,6 +591,8 @@ export interface GateRaw {
 	limits?: { stop: number; ready: number };
 	seconds?: number;
 	phase?: string;
+	/** The bisect repro's outcome (only with `repro`): finished in time, didn't throw, what it returned. */
+	repro?: { done: boolean; ok: boolean; kind: string; value: string; seconds: number };
 }
 
 const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
@@ -621,6 +643,9 @@ export function parseGate(results: unknown[]): GateRaw {
 		...(r.limits && typeof r.limits === "object" ? { limits: { stop: num(r.limits.stop) ?? 5, ready: num(r.limits.ready) ?? 20 } } : {}),
 		seconds: num(r.seconds),
 		phase: str(r.phase),
+		...(r.repro && typeof r.repro === "object"
+			? { repro: { done: r.repro.done === true, ok: r.repro.ok === true, kind: str(r.repro.kind) ?? "nil", value: str(r.repro.value) ?? "", seconds: num(r.repro.seconds) ?? 0 } }
+			: {}),
 	};
 }
 
