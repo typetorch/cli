@@ -20,6 +20,7 @@
  * Integers in base 10 (no sign, exponent, leading zeros or fraction); `r` is "1" for rollbacks, "resign" for heads
  * re-signed by `keys rotate`, and "" otherwise.
  * Pin canonical string: tt1pin \n b \n a \n jobs \n pct \n by \n t \n unpin (see `canonicalPinString`).
+ * Soft shutdown order (kernel 0.5.14): tt1ss \n pl \n pv \n by \n t \n n (see `canonicalSoftString`).
  * `sig` / `sigF` = base64 of the 64-byte Ed25519 signature of that string.
  *
  * node:crypto signs synchronously (Bun implements Ed25519 there); signing inside the registry's mutate callback needs
@@ -32,6 +33,7 @@ export const PIN_CANONICAL_VERSION = "tt1pin";
 export const REHEARSAL_CANONICAL_VERSION = "tt1rehearsal";
 /** Twin tickets (kernel 0.5.13, plans/41): a capture or a restore order for one server. */
 export const TWIN_CANONICAL_VERSION = "tt1twin";
+export const SOFT_CANONICAL_VERSION = "tt1ss";
 /** `r` on a head that `keys rotate` re-signed: same artifact, new seq, no swap. */
 export const RESIGN = "resign";
 
@@ -176,6 +178,28 @@ export function canonicalTwinString(fields: TwinFields): string {
 	return [TWIN_CANONICAL_VERSION, fields.o, fields.j, decimal("a", fields.a), fields.h, decimal("l", fields.l), decimal("x", fields.x), fields.n].join("\n");
 }
 
+/** The fields a soft shutdown order's signature covers (kernel 0.5.14; the `TypeTorch/deploy` message `k = "ss"`). */
+export interface SoftFields {
+	/** The place id (the topic is universe-wide: other places ignore the order). */
+	pl: number;
+	/** The place version that carries the new kernel: public servers below it move their players. */
+	pv: number;
+	/** The owner's userId. */
+	by: number;
+	/** Unix ms. */
+	t: number;
+	/** The order's nonce: 8-32 letters and digits. */
+	n: string;
+}
+
+export const SOFT_NONCE_PATTERN = /^[A-Za-z0-9]{8,32}$/;
+
+/** The exact soft shutdown bytes: "tt1ss\n" .. pl .. "\n" .. pv .. "\n" .. by .. "\n" .. t .. "\n" .. n. */
+export function canonicalSoftString(fields: SoftFields): string {
+	if (typeof fields.n !== "string" || !SOFT_NONCE_PATTERN.test(fields.n)) throw new SigningError("n must be 8-32 letters and digits");
+	return [SOFT_CANONICAL_VERSION, decimal("pl", fields.pl), decimal("pv", fields.pv), decimal("by", fields.by), decimal("t", fields.t), fields.n].join("\n");
+}
+
 function base64Bytes(text: string, what: string): Buffer {
 	const trimmed = text.trim();
 	if (!/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) || trimmed.length % 4 !== 0) throw new SigningError(`${what} is not base64`);
@@ -283,6 +307,11 @@ export function signRehearsalDual(signer: DualSigner, fields: RehearsalFields): 
 
 export function signTwinDual(signer: DualSigner, fields: TwinFields): Signatures {
 	const text = canonicalTwinString(fields);
+	return { sig: signCanonical(signer.main, text), sigF: signCanonical(signer.fallback, text) };
+}
+
+export function signSoftDual(signer: DualSigner, fields: SoftFields): Signatures {
+	const text = canonicalSoftString(fields);
 	return { sig: signCanonical(signer.main, text), sigF: signCanonical(signer.fallback, text) };
 }
 

@@ -273,6 +273,7 @@ show whether signing is ready, with placeholders instead of real signatures. Any
 | `typetorch access push [--dry-run]` / `access status` | typetorch.json `members`, `revoked`, `devBadgeId` into the settings record's `access` / compare it with typetorch.json |
 | `typetorch kernel deploy [--dry-run] [--yes] [--install] [--base published\|latest\|<n>] [--engine luau\|splice\|lune] [--place-file <file>] [--timeout <s>] [--kernel <dir>] [--no-backup] [--loadstring]` | patch the kernel (and the backup build) into the live place (check, y/N, save, verify); no download: Luau Execution tasks do it (the luau engine), or `--place-file` patches a Studio copy (splice); `--replace-place --yes` for the template/test place only; see below |
 | `typetorch kernel restore --version <n> [--dry-run] [--yes]` | republish place version `n` (a task on it calls SavePlaceAsync): the undo of a kernel deploy |
+| `typetorch kernel soft-shutdown [--place-version <n>] [--dry-run] [--yes] [--by <userId>]` | kernel 0.5.14+: move the players of old public servers into new public servers now (owner-signed order; y/N, or `--yes`); `kernel deploy` asks the same after a publish, or takes `--soft-shutdown`; see "Soft shutdown" below |
 | `typetorch kernel restore <file> [--dry-run] [--yes]` | publish a place file: a backup from `.typetorch/place-backups/`, or a dry run's patched file |
 | `typetorch backup refresh [--build <x>] [--dry-run] [--yes] [--force]` | make a proven-healthy prod build the place's backup build now (luau engine, only that slot); see "Backup build" |
 | `typetorch deploy --reupload <artifactId\|#seq\|commit\|assetId> [--branch <b>]` | moderation took down an approved build: upload its kept bytes as a NEW asset, then deploy it (cloud test, approval, new seq, signed on prod); see "Backup build" |
@@ -1382,6 +1383,31 @@ run yourself.
    publishes a place file back: a backup (undo of a splice deploy), or a dry run's patched file (publish exactly what
    was inspected). `--replace-place --yes` publishes the whole kernel place instead and **wipes Studio/Team Create
    content** (the template/test place only). The place version before and after go to `kernel-deploys.jsonl`.
+
+### Soft shutdown
+
+A kernel change needs new servers: after `kernel deploy`, old servers keep the old kernel until they close (the dev
+menu says "Kernel update"). With kernel 0.5.14+ in both the old servers and the new place version, a **soft shutdown**
+moves their players into new **public** servers now, with each player's session:
+
+1. Every public server below the new place version shows a short chat notice, then saves each player's session
+   through the game's `api:onSoftShutdown({ save, restore })` handlers (no handlers: players move without state).
+2. Players go to one new reserved server (a lobby) for a few seconds while the old servers empty, then on through
+   Roblox's matchmaking into fresh public servers on the new version, so friends can join them again (a reserved server
+   alone would block that). Their state is restored on arrival.
+3. Anyone who can't be saved or moved stays where they are and plays on; nobody is kicked. Private (VIP) and reserved
+   servers keep their players. Servers on a kernel before 0.5.14 can't obey: they run until they close.
+
+**Never by default** (owner decision, 2026-12-24): `typetorch kernel deploy` asks `y/N` after a successful publish
+(default no; `--yes` does not answer it), `--soft-shutdown` sends it without asking, and without a terminal and without
+the flag nothing is sent. `typetorch kernel soft-shutdown` sends it later for servers still on an older version
+(default `--place-version`: the last kernel deploy recorded here; y/N, or `--yes`; `--dry-run` shows the message). The
+order is `{ k: "ss", pl, pv, by, t, n, sig, sigF }` (`pl` = the project's place id) on `TypeTorch/deploy`, signed with both keys (`--key-file`,
+`--fallback-key-file`) over `tt1ss \n pl \n pv \n by \n t \n n`; `by` (default: the only `owner` in `members`, else the
+creator) must be an owner; servers drop it after 120 s. The dev-server never sends one. Before sending, the fleet API
+(when configured) says how many servers will move, can't, or are skipped; progress shows in `typetorch servers` (old
+servers disappear as they empty), the heartbeats' `ss`, and `typetorch alerts` (`soft_shutdown_partial` when players
+stayed). Sends are logged to `soft-shutdowns.jsonl` (no signatures).
 
 ### Backup build
 

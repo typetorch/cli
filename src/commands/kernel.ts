@@ -38,6 +38,10 @@
  *      - REPLACE (`--replace-place --yes`, for the template/test place only): publishes the whole kernel place, which
  *        wipes Studio/Team Create content.
  *      The place version before and after go to `<state dir>/kernel-deploys.jsonl`.
+ *   5. Soft shutdown (kernel 0.5.14+, softshutdown.ts; never by default): after a successful publish, a person at the
+ *      terminal is asked y/N whether old servers should move their players into new public servers now; `--soft-shutdown`
+ *      sends it without asking. `--yes` doesn't answer it; without a terminal and without the flag nothing is sent.
+ *      `typetorch kernel soft-shutdown` sends it later.
  */
 import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -67,6 +71,13 @@ import { announce, markPosterFor } from "../marks.ts";
 import { readSharedSeq, type SharedSeq } from "../seqstore.ts";
 import { defaultBranchHead, deployDefaultHint, nothingToRunReason, type HeadState } from "../livecheck.ts";
 import type { Interaction } from "../interact.ts";
+import { deploySoftDecision, describePicture, lastKernelPublish, readFleetPicture, sendSoftShutdown, SOFT_MAX_AGE_MS, SOFT_SHUTDOWN_KERNEL, softOrder, versionBelow, newNonce } from "../softshutdown.ts";
+import { resolveProposer } from "./approve.ts";
+import { fleetFor } from "./fleet.ts";
+import type { FleetClient } from "../fleet.ts";
+import { pinBy } from "./pin.ts";
+import { loadSigner } from "../keyfiles.ts";
+import { SIGNATURE_PLACEHOLDER } from "./release.ts";
 
 export const kernelFlags = {
 	kernel: "string",
@@ -99,6 +110,16 @@ export const kernelFlags = {
 	"private-record-key-file": "string",
 	/** Audit S2.1: make a new private record key (reserved servers' existing records then boot the default branch once). */
 	"rotate-private-key": "boolean",
+	/**
+	 * Kernel 0.5.14: after the publish, move the players of old servers into new public servers (soft shutdown) without
+	 * asking. Without it a person at the terminal is asked y/N; without a terminal nothing is sent.
+	 */
+	"soft-shutdown": "boolean",
+	/** `kernel soft-shutdown`: the place version servers must reach (default: the last kernel deploy's). */
+	"place-version": "string",
+	/** The owner userId the order is sent as (default: the only typetorch.json owner, else the creator). */
+	by: "string",
+	"key-file": KEY_FILE_FLAGS["key-file"],
 } as const;
 
 /** One bootstrap head: what the kernel trusts unsigned for that branch (plans/03 "Bootstrap heads"). */
@@ -424,7 +445,8 @@ export async function kernelCommand(args: ParsedArgs) {
 	const sub = args.positionals[0];
 	if (sub === "deploy") return kernelDeploy(args);
 	if (sub === "restore") return kernelRestore(args);
-	throw new UsageError(`unknown kernel subcommand "${sub ?? ""}" (deploy, restore)`);
+	if (sub === "soft-shutdown") return kernelSoftShutdown(args);
+	throw new UsageError(`unknown kernel subcommand "${sub ?? ""}" (deploy, restore, soft-shutdown)`);
 }
 
 interface PreparedKernel {
@@ -722,6 +744,8 @@ async function luauFlow(args: ParsedArgs, prepared: PreparedKernel, timeoutSecon
 		luauDepsKeeping(proj, done),
 	);
 	for (const entry of done) await announceKernel(proj, entry);
+	const published = done.find((entry) => entry.event === "kernel-published");
+	await afterPublish(args, proj, identity.version, typeof published?.placeVersionAfter === "number" ? published.placeVersionAfter : null);
 }
 
 /** Step 4, patch mode (the default). */
@@ -957,9 +981,10 @@ async function publishPatched(input: {
 	const timings = watch.total();
 	logKernel(stateDir, { event: "kernel-published", ...record, placeVersionAfter: after, timings });
 	await announceKernel(proj, { ...record, placeVersionAfter: after });
-	if (isJson()) return emitJson({ ...record, placeVersionAfter: after, timings });
+	if (isJson()) return emitJson({ ...record, placeVersionAfter: after, timings, softShutdown: await afterPublish(input.args, proj, identity.version, after) });
 	info(`  publish  ${formatSeconds(timings.publish)}  place version ${input.base} -> ${after ?? "?"}`);
 	info(bold(`published kernel ${identity.version} (hash ${identity.hash.slice(0, 16)}) into ${where}; servers run it after they restart`));
+	await afterPublish(input.args, proj, identity.version, after);
 	fileAssetsNote(proj, after);
 	info(dim(`  recorded in ${join(stateDir, KERNEL_LOG)}`));
 }
@@ -1039,9 +1064,10 @@ async function replacePlaceFlow(args: ParsedArgs, prepared: PreparedKernel) {
 	logKernel(stateDir, { event: "kernel-published", ...record, placeVersionAfter: after, timings: watch.total() });
 	await announceKernel(proj, { ...record, placeVersionAfter: after });
 	const timings = watch.total();
-	if (isJson()) return emitJson({ ...summary, placeVersionBefore: before ?? null, placeVersionAfter: after, timings });
+	if (isJson()) return emitJson({ ...summary, placeVersionBefore: before ?? null, placeVersionAfter: after, timings, softShutdown: await afterPublish(args, proj, identity.version, after) });
 	info(`  publish  ${formatSeconds(timings.publish)}  place version ${before ?? "?"} -> ${after ?? "?"}`);
 	info(bold(`published kernel ${identity.version} (hash ${identity.hash.slice(0, 16)}) to ${where}; servers run it after they restart`));
+	await afterPublish(args, proj, identity.version, after);
 	fileAssetsNote(proj, after);
 	info(dim(`  recorded in ${join(stateDir, KERNEL_LOG)}; revert from the place's version history in Creator Hub if needed`));
 }
@@ -1164,4 +1190,101 @@ async function kernelRestore(args: ParsedArgs) {
 	info(`  publish  ${formatSeconds(watch.timings.publish)}  place version ${latest ?? "?"} -> ${after ?? "?"}`);
 	info(bold(`published ${basename(path)} to ${where}; servers run it after they restart`));
 	fileAssetsNote(proj, after);
+}
+
+// SOFT SHUTDOWN (kernel 0.5.14+; softshutdown.ts) ------------------------------------------------------------------------
+
+/**
+ * After a successful kernel publish: the soft shutdown question (y/N at a terminal, default no) or `--soft-shutdown`.
+ * Never throws for a refusal: the publish already happened, so a failure here is a warning with the command to retry.
+ */
+async function afterPublish(args: ParsedArgs, proj: Project, kernelVersion: string, placeVersion: number | null): Promise<{ sent: boolean; why: string; n?: string; placeVersion?: number }> {
+	const io = interaction();
+	const flag = flagBool(args, "soft-shutdown");
+	const decision = await deploySoftDecision({
+		flag,
+		dryRun: flagBool(args, "dry-run"),
+		kernelVersion,
+		published: placeVersion !== null,
+		io,
+		json: isJson(),
+		devServer: resolveProposer(undefined, io.interactive).name.startsWith("dev-server"),
+	});
+	if (!decision.send) {
+		if (flag || !isJson()) info(dim(`  soft shutdown: not sent (${decision.why})`));
+		return { sent: false, why: decision.why };
+	}
+	try {
+		const order = await sendOrder(args, proj, placeVersion!, decision.why, kernelVersion);
+		return { sent: true, why: decision.why, n: order.n, placeVersion: placeVersion! };
+	} catch (error) {
+		warn(`soft shutdown NOT sent: ${(error as Error).message}. Old servers run until they close; retry: typetorch kernel soft-shutdown --place-version ${placeVersion}`);
+		return { sent: false, why: (error as Error).message };
+	}
+}
+
+/** Signs (both keys) and publishes the order; prints what the fleet API says will happen. */
+export interface SoftShutdownDeps {
+	io?: Interaction;
+	/** The deploy key's client (MessagingService publish). */
+	oc?: Pick<OpenCloud, "publishMessage">;
+	fleet?: FleetClient;
+	now?: () => number;
+}
+
+async function sendOrder(args: ParsedArgs, proj: Project, placeVersion: number, reason: string, kernelVersion?: string, deps: SoftShutdownDeps = {}) {
+	const by = pinBy(proj, flagString(args, "by"));
+	const signer = loadSigner(proj, signingKeyPaths(proj, args));
+	const oc = deps.oc ?? openCloud("deploy")!;
+	const fleet = deps.fleet ? { client: deps.fleet } : fleetFor(proj);
+	const picture = await readFleetPicture(fleet.client, kernelVersion ?? SOFT_SHUTDOWN_KERNEL);
+	const order = await sendSoftShutdown({ universeId: proj.config.universeId, placeId: proj.config.placeId, placeVersion, by, signer, stateDir: projectStateDir(proj), reason, kernelVersion }, { publish: (u, topic, text) => oc.publishMessage(u, topic, text), now: deps.now });
+	if (!isJson()) {
+		info(bold(`  soft shutdown sent (${reason}): public servers below place version ${placeVersion} move their players into new public servers`));
+		info(`    order ${order.n} by ${by}, signed (sig + sigF), on TypeTorch/deploy; servers act within ${SOFT_MAX_AGE_MS / 1000} s of now`);
+		if (picture) for (const line of describePicture(picture)) info(`    ${line}`);
+		else info(dim(`    fleet API not configured: ${"missing" in fleet ? fleet.missing : "no answer"} (servers report progress in their heartbeats as ss)`));
+		info(dim("    progress: typetorch servers (old servers disappear as they empty); alerts: typetorch alerts (soft_shutdown_partial)"));
+	}
+	return order;
+}
+
+/** `typetorch kernel soft-shutdown [--place-version <n>] [--dry-run] [--yes] [--by <userId>]`. */
+export async function kernelSoftShutdown(args: ParsedArgs, deps: SoftShutdownDeps = {}) {
+	const proj = project(args);
+	const stateDir = projectStateDir(proj);
+	const last = lastKernelPublish(stateDir);
+	const flagged = flagString(args, "place-version");
+	if (flagged !== undefined && (!/^\d+$/.test(flagged) || Number(flagged) < 1)) throw new UsageError(`--place-version must be a place version number, got "${flagged}"`);
+	const placeVersion = flagged !== undefined ? Number(flagged) : last?.placeVersion;
+	if (placeVersion === undefined) throw new UsageError("which place version must servers reach? pass --place-version <n> (no kernel deploy is recorded in this state dir)");
+	const kernelVersion = flagged !== undefined && last?.placeVersion !== placeVersion ? undefined : last?.kernelVersion;
+	if (kernelVersion && versionBelow(kernelVersion, SOFT_SHUTDOWN_KERNEL)) {
+		throw new UsageError(`place version ${placeVersion} carries kernel ${kernelVersion}: the lobby and the restore need kernel ${SOFT_SHUTDOWN_KERNEL}+ there (typetorch kernel deploy first)`);
+	}
+	if (!kernelVersion) warn(`the kernel in place version ${placeVersion} isn't recorded here: it must be ${SOFT_SHUTDOWN_KERNEL}+ (players land in its lobby and need it to move on)`);
+	const by = pinBy(proj, flagString(args, "by"));
+	if (flagBool(args, "dry-run")) {
+		const order = { ...softOrder({ pl: proj.config.placeId, pv: placeVersion, by, t: Date.now(), n: newNonce() }), sig: SIGNATURE_PLACEHOLDER, sigF: SIGNATURE_PLACEHOLDER };
+		const picture = await readFleetPicture(deps.fleet ?? fleetFor(proj).client, kernelVersion ?? SOFT_SHUTDOWN_KERNEL);
+		if (isJson()) return emitJson({ dryRun: true, placeVersion, kernelVersion: kernelVersion ?? null, by, topic: "TypeTorch/deploy", order, fleet: picture ?? null });
+		info(bold(`dry run: would ask public servers below place version ${placeVersion} to move their players into new public servers`));
+		info(`  message   TypeTorch/deploy ${JSON.stringify(order)}`);
+		if (picture) for (const line of describePicture(picture)) info(`  ${line}`);
+		return;
+	}
+	const io = deps.io ?? interaction();
+	const proposer = resolveProposer(undefined, io.interactive);
+	if (proposer.name.startsWith("dev-server")) throw new Error("the dev-server never sends a soft shutdown");
+	if (io.interactive && !flagBool(args, "yes")) {
+		info(bold(`soft shutdown: public servers below place version ${placeVersion} move their players (a 10 s notice, then a few seconds in a lobby, then new public servers with their session)`));
+		if (!(await io.confirm("Send the soft shutdown order?"))) {
+			info("not sent");
+			return;
+		}
+	} else if (!flagBool(args, "yes")) {
+		throw new UsageError("a soft shutdown moves live players: answer y/N at a terminal, or pass --yes");
+	}
+	const order = await sendOrder(args, proj, placeVersion, io.interactive && !flagBool(args, "yes") ? "you answered y" : "--yes", kernelVersion, deps);
+	if (isJson()) emitJson({ sent: true, placeVersion, by, n: order.n, t: order.t });
 }
