@@ -116,7 +116,7 @@ export interface RehearsalTicket {
 	t: number;
 	x: number;
 	n: string;
-	/** Kernel 0.5.13+: the branch the server takes `t` under (preview). */
+	/** Kernel 0.5.15+: the branch the server takes `t` under (preview). */
 	b?: string;
 	sig: string;
 	sigF: string;

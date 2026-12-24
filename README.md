@@ -1095,7 +1095,7 @@ Roblox then stops it about 3 minutes after the last task.
 
 **Which build runs.** The default branch: the kernel boots it on a Team Test server as on a reserved server, so the
 preview runs exactly the live head (artifact, kernel commit and place version are printed). **Another branch**
-(kernel 0.5.13+): the CLI signs a ticket with the place's prod keys (the key files, as for a prod deploy) for this
+(kernel 0.5.15+): the CLI signs a ticket with the place's prod keys (the key files, as for a prod deploy) for this
 server's JobId, the build it runs, the branch's live head (this machine's deployments log) and the branch (`b`,
 `tt1rehearsal2`), and the kernel's rehearsal box swaps the server to that head the real way, **under that branch**:
 its name, channel and rules (a prod-channel branch still takes only prod-channel builds). Nothing is stored; the

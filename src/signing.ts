@@ -143,7 +143,7 @@ export interface RehearsalFields {
 	/** One-time nonce. */
 	n: string;
 	/**
-	 * Kernel 0.5.13+: the branch the server takes `t` under (its name, channel and signature rules; `typetorch preview`).
+	 * Kernel 0.5.15+: the branch the server takes `t` under (its name, channel and signature rules; `typetorch preview`).
 	 * Signed under another tag ("tt1rehearsal2"), so a kernel that doesn't know it can't verify it as a plain ticket.
 	 */
 	b?: string;

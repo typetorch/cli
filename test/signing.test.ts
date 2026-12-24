@@ -247,7 +247,7 @@ describe("message size and shape", () => {
 	});
 });
 
-// Kernel 0.5.13 branch tickets: the same vector as kernel scripts/test-signing.luau ("branch ticket canonical").
+// Kernel 0.5.15 branch tickets: the same vector as kernel scripts/test-signing.luau ("branch ticket canonical").
 describe("rehearsal tickets with a branch (tt1rehearsal2)", () => {
 	const signer = { main: parseSigningKey(TEST_VECTOR_MAIN_SEED), fallback: parseSigningKey(TEST_VECTOR_FALLBACK_SEED) };
 	const plain = { j: "5f0c1a2b-0000-4000-8000-000000000001", f: 75420456542441, t: 134192491895548, x: 1766600000, n: "a1b2c3d4e5f60718" };

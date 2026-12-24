@@ -407,7 +407,7 @@ describe("swap mode: another branch through the kernel's rehearsal box", () => {
 	});
 
 	for (const [what, answer, message] of [
-		["an older kernel (no branch tickets)", { stage: "box", error: "the place's kernel (0.5.11) doesn't take branch tickets (needs kernel 0.5.13+)" }, "refused to take the preview ticket (kernel 119adef, place version 48): the place's kernel (0.5.11) doesn't take branch tickets"],
+		["an older kernel (no branch tickets)", { stage: "box", error: "the place's kernel (0.5.11) doesn't take branch tickets (needs kernel 0.5.15+)" }, "refused to take the preview ticket (kernel 119adef, place version 48): the place's kernel (0.5.11) doesn't take branch tickets"],
 		["the kernel's channel rule (a prod-channel branch)", { stage: "swap", error: "Kernel:1039: artifact c6680eb-cdf2b2 is dev-channel; this server only takes prod" }, "refused to swap to dev's build c6680eb-cdf2b2 (kernel 119adef, place version 48): Kernel:1039"],
 	] as const) {
 		test(`refused by ${what}: said plainly, server stopped, no record`, async () => {
@@ -428,7 +428,7 @@ describe("swap mode: another branch through the kernel's rehearsal box", () => {
 		});
 		await expect(noKeys.svc.start("dev", { keepMinutes: 5, owner: "cli" })).rejects.toThrow("can't sign one: no key file");
 		expect(fake.calls).toEqual([]);
-		// A dev-channel head isn't refused up front: kernel 0.5.13 takes it under its dev branch.
+		// A dev-channel head isn't refused up front: kernel 0.5.15 takes it under its dev branch.
 		expect(swapService(fake, { dev: { ...DEV, channel: "dev" } }).svc.branchRefusal("dev")).toBeUndefined();
 	});
 

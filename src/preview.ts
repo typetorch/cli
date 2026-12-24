@@ -9,7 +9,7 @@
  * How the branch boots (`PreviewMode`):
  *   - "kernel": the place's real kernel boots the default branch's head on every new server (a Team Test server looks
  *     like a reserved server with no stored branch). That is the branch every preview starts on.
- *   - "swap": any other branch. The kernel's rehearsal box (kernel 0.5.13+, branch tickets) takes a ticket signed with
+ *   - "swap": any other branch. The kernel's rehearsal box (kernel 0.5.15+, branch tickets) takes a ticket signed with
  *     the place's prod keys for this server's JobId, the build it runs, the branch's live head and the branch itself
  *     (`b`), then swaps to that head the real way (swapTo) UNDER that branch: its name, channel and rules (a prod-channel
  *     branch still takes only prod-channel builds). Nothing is stored; the server follows that branch's deploys.
@@ -480,7 +480,7 @@ export interface SwapSource {
 }
 
 /**
- * Asks the kernel's rehearsal box (0.5.13+, `BranchTickets`) to begin (the ticket, signed with `b` = the branch) and swap
+ * Asks the kernel's rehearsal box (0.5.15+, `BranchTickets`) to begin (the ticket, signed with `b` = the branch) and swap
  * to the branch's head, which the kernel then runs under that branch. Input as JSON (no code built from it).
  */
 const SWAP_SCRIPT = String.raw`--!nonstrict
@@ -488,10 +488,10 @@ local HttpService = game:GetService("HttpService")
 local CONFIG = HttpService:JSONDecode([==[__CONFIG__]==])
 local box = game:GetService("ServerStorage"):WaitForChild(CONFIG.hook, 30)
 if not box or not box:IsA("Configuration") then
-	return { stage = "box", error = "the place's kernel has no rehearsal box (needs kernel 0.5.13+)" }
+	return { stage = "box", error = "the place's kernel has no rehearsal box (needs kernel 0.5.15+)" }
 end
 if box:GetAttribute("BranchTickets") ~= true then
-	return { stage = "box", error = "the place's kernel (" .. tostring(box:GetAttribute("Kernel")) .. ") doesn't take branch tickets (needs kernel 0.5.13+)" }
+	return { stage = "box", error = "the place's kernel (" .. tostring(box:GetAttribute("Kernel")) .. ") doesn't take branch tickets (needs kernel 0.5.15+)" }
 end
 local seq = 0
 local function call(body, timeout)
@@ -585,7 +585,7 @@ export class PreviewService {
 		if (from === undefined) throw new PreviewError(`can't tell which asset the kernel runs (${running.artifactId}), so no ticket can name it`);
 		const signer = source.signer();
 		const nonce = source.nonce?.() ?? `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 13)}`;
-		// `b` = the branch: the kernel (0.5.13+) runs the head under it (its name, channel and rules), never stored.
+		// `b` = the branch: the kernel (0.5.15+) runs the head under it (its name, channel and rules), never stored.
 		const ticket = signTicket(signer, server.jobId, from, head.assetId, nonce, source.now?.() ?? Date.now(), branch);
 		const task = await this.o.gs.runTask(server, swapScript(nonce, ticket, head), 220);
 		if (!taskSucceeded(task)) throw new PreviewError(`the swap task failed: ${task.error?.message ?? task.state}`);
