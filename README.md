@@ -252,6 +252,7 @@ show whether signing is ready, with placeholders instead of real signatures. Any
 
 | Command | Does |
 |---|---|
+| `typetorch infra plan\|apply [--branch <name>] [--prune] [--yes]` | infrastructure as code: products, passes, badges, localization entries and notification strings from typetorch.json "infra" (see "Infrastructure as code") |
 | `typetorch init [--dir <folder>] [--phase <name>] [--answers <file>] [--agent] [--teardown] [--new-experience [--group <id>] [--template <placeId>] [--experience-name <name>] [--dry-run]]` | the guided setup, from an empty folder to a live game (see "Setup"); `--new-experience` creates the experience through Open Cloud instead of asking for its URL; `--agent` prints `AGENT_PROMPT.md` again; `--teardown` removes the backend step 6 installed (asks first; its data only when you say so) |
 | `typetorch build [--branch <b>] [--channel prod\|dev] [--clean] [--no-minify]` | writes `src/shared/build.ts`, runs the compiler (goblox when installed, else rbxtsc; `bun run build` if the repo has a build script), and rojo-builds `.typetorch/payload.rbxm` with the identity stamped on the root; checks it holds only Folders and ModuleScripts; writes `.typetorch/payload.json`. `--clean`: `git clean -fdX` out/ and include/ first, then restore the build cache |
 | `typetorch upload [--branch <b>] [--channel prod\|dev] [--no-build] [--no-minify] [--moderation-timeout <s>]` | clean build, upload as a new Model asset, wait for moderation; no deploy (then `promote` it) |
@@ -843,6 +844,42 @@ instead if you don't want the devDependency.
   screenshots, logs and recent chats; the chat
   follows you between Edit and Play (serve keeps it per user while remote-claude runs). Replies stream to the tab over
   a WebSocket (`/tt/claude/stream`, through the tunnel too), so they show as Claude writes them.
+
+### Infrastructure as code
+
+`typetorch infra plan` / `apply` manage what the experience sells and shows from typetorch.json "infra": developer
+products, game passes, badges, localization entries and notification strings. The ids go into
+`typetorch.infra.lock.json`, which you commit, so the game code and every teammate use the same ids.
+
+```jsonc
+"infra": {
+  "products": { "coins_100": { "name": "100 Coins", "price": 25, "branches": { "dev": { "price": 5 } } } },
+  "passes": { "vip": { "name": "VIP", "price": 199 } },
+  "badges": { "first_win": { "name": "First win", "description": "Win a round" } },
+  "localization": { "entries": { "shop.title": { "source": "Shop", "translations": { "tr": "Mağaza" } } } },
+  "notifications": { "streak": { "content": "Your {streak-days} day streak ends soon" } }
+}
+```
+
+- `plan` only reads. It marks each item as create (+), update (~), adopt (=, an existing item with the same name that
+  the lockfile doesn't list yet), prune (-), blocked (!) or unknown (?, the key couldn't read that kind).
+- `apply` asks y/N at a terminal (`--yes` anywhere else). It writes each new id to the lockfile right away and never
+  retries a create.
+- Nothing is deleted unless you pass `--prune`, and prune touches only what the lockfile lists. Roblox has no delete
+  API for products, passes or badges, so prune takes products and passes off sale and disables badges.
+  Notification strings are archived and localization entries deleted.
+- Branches: a price override is a separate product or pass (`"coins_100@dev"` in the lockfile), created by
+  `--branch dev`. A dev price experiment never changes what prod players pay.
+- It never spends Robux. A badge beyond the universe's free daily quota is blocked (create it in Creator Hub).
+- Localization: plan doesn't look up the game's table when the lockfile has no `tableId` yet, because Roblox's lookup
+  creates the table if it's missing. A translation into a language the experience doesn't offer is refused
+  (`LocalizationTargetNotSupported`): add the language in Creator Hub first.
+- Not managed: matchmaking config (Roblox's API for it is first-party OAuth only). Notification strings use an
+  Experimental API that the spec marks first-party only. Its list answers an API key; creating one with a key is
+  untested so far.
+- Key: `OPENCLOUD_INFRA_KEY`, else `OPENCLOUD_API_KEY`. Scopes: `developer-product:read/write`, `game-pass:read/write`,
+  `legacy-universe.badge:write` and `:manage-and-spend-robux` (free creates only), `legacy-universe:manage`
+  (localization), `universe.notification-string:read/write`.
 
 ### Hot assets
 

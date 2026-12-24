@@ -32,7 +32,9 @@
  *   // TYPETORCH_COMPILER overrides it:
  *   "compiler": "goblox",                        // "goblox" | "rbxtsc"
  *   // Experience notifications (plans/29; validateNotifications), pushed as-is by `typetorch notify push`:
- *   "notifications": { "dailyCap": 1, "kinds": { "gift_new": { "template": "<message_id>", "priority": 10, "repeat": "per_key" } } }
+ *   "notifications": { "dailyCap": 1, "kinds": { "gift_new": { "template": "<message_id>", "priority": 10, "repeat": "per_key" } } },
+ *   // Infrastructure as code (infra.ts; `typetorch infra plan / apply`), ids in typetorch.infra.lock.json:
+ *   "infra": { "products": { "coins_100": { "name": "100 Coins", "price": 25, "branches": { "dev": { "price": 5 } } } } }
  * }
  * Secrets never go here: they live in the game repo's `.env` (env.ts).
  */
@@ -40,6 +42,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { compilerValueError, type CompilerName } from "./compiler.ts";
 import { validateAutoRollback, validateHealth, type AutoRollbackConfig, type HealthConfig } from "./health.ts";
+import { validateInfra, type InfraConfig } from "./infra.ts";
 import { isRecord, removeJsonField, setJsonFields } from "./json.ts";
 import { branchNameError, isChannel, type Channel } from "./naming.ts";
 import { isTestVectorKey, publicKeyError, publicKeyListProblems } from "./signing.ts";
@@ -99,6 +102,8 @@ export interface ProjectConfig {
 	 * and any Luau run on them. Off by default: a Team Test server uses the place's real DataStores.
 	 */
 	preview?: { enabled: boolean };
+	/** Products, passes, badges, localization entries and notification strings `typetorch infra plan / apply` manage (infra.ts). */
+	infra?: InfraConfig;
 }
 
 // Experience notifications (plans/29, plans/29-contract.md "Config") ---------------------------------------------------
@@ -338,6 +343,7 @@ const KNOWN_KEYS = new Set([
 	"minify",
 	"dataVersion",
 	"preview",
+	"infra",
 ]);
 
 function positiveInt(value: unknown): number | undefined {
@@ -516,6 +522,13 @@ export function validateConfig(raw: unknown): { config?: ProjectConfig; errors: 
 		notifications = checked.notifications;
 	}
 
+	let infra: InfraConfig | undefined;
+	if (raw.infra !== undefined) {
+		const checked = validateInfra(raw.infra);
+		errors.push(...checked.errors);
+		infra = checked.infra;
+	}
+
 	if (errors.length > 0) return { errors, warnings };
 	return {
 		errors,
@@ -546,6 +559,7 @@ export function validateConfig(raw: unknown): { config?: ProjectConfig; errors: 
 			...(typeof raw.minify === "boolean" ? { minify: raw.minify } : {}),
 			...(typeof raw.dataVersion === "number" ? { dataVersion: raw.dataVersion } : {}),
 			...(preview !== undefined ? { preview: { enabled: preview.enabled === true } } : {}),
+			...(infra ? { infra } : {}),
 		},
 	};
 }

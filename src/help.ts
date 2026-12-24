@@ -6,7 +6,7 @@ export const HELP_GROUPS: [title: string, commands: string[]][] = [
 	["Ship a build", ["deploy", "build", "upload", "test", "bisect", "promote", "rollback"]],
 	["Approvals", ["approve", "proposals", "reject"]],
 	["Live servers", ["servers", "report", "alerts", "deployments", "branch", "join-url", "preview", "pin", "experiment", "analytics", "notify"]],
-	["Setup", ["init", "doctor", "keys", "settings", "access", "backend", "kernel", "backup", "assets"]],
+	["Setup", ["init", "doctor", "keys", "settings", "access", "backend", "kernel", "backup", "assets", "infra"]],
 	["Backend access", ["apikeys", "roles", "users"]],
 	["Studio", ["serve", "studio", "mcp"]],
 	["Tools", ["dev", "migrate", "update"]],
