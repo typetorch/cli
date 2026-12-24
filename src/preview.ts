@@ -9,8 +9,8 @@
  * How the branch boots (`PreviewMode`):
  *   - "kernel": the place's real kernel boots the default branch's head on every new server (a Team Test server looks
  *     like a reserved server with no stored branch). That is the one branch a preview can run today.
- *   - (next) "swap": the swap rehearsal's signed-ticket request (kernel#24 / cli#59) asks the real kernel to swap to
- *     another branch. `bootBranch` is the one place that picks a mode; add it there.
+ *   - (next) "swap": the swap rehearsal's signed-ticket request (kernel#24 / cli#59, kernel 0.5.11+, the place's prod keys)
+ *     could ask the real kernel to swap to another branch. `bootBranch` is the one place that picks a mode; add it there.
  *   Not possible: loading another branch with a stub kernel inside a task (the classic cloud test's way). Checked live
  *   2026-12-24: a task can LoadAsset a build but can't `require` it (the new instances aren't sandboxed, and tasks lack
  *   CapabilityControl to change that); and the kernel reads a reserved server's stored branch only at boot, before
@@ -509,7 +509,7 @@ export class PreviewService {
 		if (branch === fallback) return undefined;
 		return (
 			`only ${fallback} can be previewed for now: the place's kernel boots the default branch on a Team Test server, and moving it to ${branch} needs ` +
-			`the kernel's signed-ticket swap (typetorch/kernel#24, typetorch/cli#59; not merged yet). Loading ${branch} with a stub kernel inside a task doesn't ` +
+			`the kernel's signed-ticket swap (kernel 0.5.11's rehearsal box, typetorch/kernel#24 + typetorch/cli#59: merged, not wired into preview yet). Loading ${branch} with a stub kernel inside a task doesn't ` +
 			`work on Game Servers (tasks are sandboxed and can't run the modules they load).`
 		);
 	}

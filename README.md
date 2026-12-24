@@ -1042,7 +1042,7 @@ Roblox then stops it about 3 minutes after the last task.
 **Which build runs.** For now only the place's default branch: the kernel boots it on a Team Test server as on a
 reserved server, so the preview runs exactly the live head (artifact, kernel commit and place version are printed).
 Other branches are refused before a server starts: moving the kernel to another branch needs its signed-ticket swap
-(typetorch/kernel#24, typetorch/cli#59, not merged yet; `PreviewService.bootBranch` is where it slots in), and loading
+(kernel 0.5.11's rehearsal box, typetorch/kernel#24 and typetorch/cli#59: merged but not wired into preview yet; `PreviewService.bootBranch` is where it slots in), and loading
 the branch with a stub kernel inside a task doesn't work there (a task can't `require` the modules it loads).
 
 **Safety.** Off unless the place's typetorch.json has `"preview": { "enabled": true }`: a Team Test server uses the
