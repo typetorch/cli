@@ -28,6 +28,7 @@ import {
 	needsMoreInput,
 	PING_SECONDS,
 	PreviewError,
+	previewRefusal,
 	PreviewService,
 	type BootInfo,
 	type ExecResult,
@@ -112,6 +113,9 @@ export async function previewCommand(args: ParsedArgs, deps: PreviewDeps = {}) {
 	const [first, ...rest] = args.positionals;
 	if (!first) throw new UsageError("name a branch (typetorch preview <branch>) or a subcommand: exec, logs, list, stop");
 	const proj = project(args);
+	// The opt-in before the key: a place that isn't opted in hears that, not "set a key".
+	const refusal = previewRefusal(proj);
+	if (refusal) throw new PreviewError(refusal);
 	const { svc, gs } = previewService(proj, deps);
 	if (!SUBCOMMANDS.has(first)) {
 		if (rest.length) throw new UsageError(`unexpected argument "${rest[0]}"`);
@@ -222,8 +226,8 @@ async function keepAlive(svc: PreviewService, server: GameServer, record: Previe
 		await sleep((noLogs ? PING_SECONDS : LOG_POLL_SECONDS) * 1000);
 		const current = svc.stillRecorded(record.jobId);
 		if (!current) {
-			markGone();
-			info(dim(`preview ${record.jobId} was stopped elsewhere (typetorch preview stop)`));
+			// `preview stop` ran elsewhere (or previews.json lost the record): stop it anyway, a gone server is a quick 404.
+			info(dim(`preview ${record.jobId} is no longer recorded (typetorch preview stop?): stopping it`));
 			return;
 		}
 		if (idleExpired(current)) {

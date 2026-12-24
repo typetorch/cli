@@ -553,16 +553,21 @@ export class PreviewService {
 	}
 
 	/** Starts a server and boots the branch; stops the server again if booting fails. */
-	async start(branch: string, options: { keepMinutes: number; owner: PreviewRecord["owner"] }): Promise<{ record: PreviewRecord; boot: BootInfo; server: GameServer }> {
+	async start(
+		branch: string,
+		options: { keepMinutes: number; owner: PreviewRecord["owner"]; onServer?: (server: GameServer) => void },
+	): Promise<{ record: PreviewRecord; boot: BootInfo; server: GameServer }> {
 		this.assertAllowed();
 		const refusal = this.branchRefusal(branch);
 		if (refusal) throw new PreviewError(refusal);
 		const server = await this.o.gs.start(this.place);
+		// Callers that must stop it on a signal learn of it before the 10-20 s boot.
+		options.onServer?.(server);
 		try {
 			const boot = await this.boot(server, branch);
 			return { record: this.record(server, branch, boot, options.keepMinutes, options.owner), boot, server };
 		} catch (error) {
-			await this.o.gs.stop(server).catch(() => undefined);
+			await this.o.gs.stop(server, 5).catch(() => undefined);
 			throw error;
 		}
 	}
@@ -616,9 +621,14 @@ export class PreviewService {
 	/** Stops a preview (Roblox DELETE) and forgets it. */
 	async stop(jobId?: string): Promise<PreviewRecord> {
 		const record = this.pick(jobId);
-		await this.o.gs.stop(this.serverOf(record));
-		forgetPreview(this.o.stateDir, record.jobId);
+		await this.stopServer(this.serverOf(record));
 		return record;
+	}
+
+	/** Stops a server this process started, whether or not its record is still in previews.json. */
+	async stopServer(server: Pick<GameServer, "jobId" | "place">) {
+		await this.o.gs.stop(server, 5);
+		forgetPreview(this.o.stateDir, server.jobId);
 	}
 
 	/** Drops records of servers Roblox no longer lists (stopped, idle-stopped, crashed). */

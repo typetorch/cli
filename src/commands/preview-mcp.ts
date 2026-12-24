@@ -8,11 +8,13 @@ import { loadProject } from "../config.ts";
 import { join } from "node:path";
 import { DEFAULT_EXEC_TIMEOUT, DEFAULT_KEEP_MINUTES, idleExpired, MAX_EXEC_TIMEOUT, MAX_KEEP_MINUTES, PING_SECONDS, PreviewError, type PreviewService } from "../preview.ts";
 import { previewService } from "./preview.ts";
+import type { GameServer } from "../gameservers.ts";
 
 interface Kept {
-	jobId: string;
+	server: Pick<GameServer, "jobId" | "place">;
 	svc: PreviewService;
-	timer: ReturnType<typeof setInterval>;
+	/** Unset while the server still boots. */
+	timer?: ReturnType<typeof setInterval>;
 }
 
 const services = new Map<string, PreviewService>();
@@ -34,41 +36,36 @@ function service(root: string): PreviewService {
 	return svc;
 }
 
-function keepAlive(svc: PreviewService, jobId: string) {
+function keepAlive(svc: PreviewService, server: Pick<GameServer, "jobId" | "place">) {
 	const timer = setInterval(() => {
 		void (async () => {
-			const record = svc.stillRecorded(jobId);
-			if (!record) return forget(jobId);
-			if (idleExpired(record)) {
-				forget(jobId);
-				await svc.stop(jobId).catch(() => undefined);
+			const record = svc.stillRecorded(server.jobId);
+			// No record: preview_stop / `preview stop` ran, or another process rewrote previews.json; stop it either way
+			// (a DELETE of a stopped server is a quick 404).
+			if (!record || idleExpired(record)) {
+				forget(server.jobId);
+				await svc.stopServer(server).catch(() => undefined);
 				return;
 			}
-			await svc.ping(svc.serverOf(record)).catch(() => undefined);
+			await svc.ping(server).catch(() => undefined);
 		})();
 	}, PING_SECONDS * 1000);
-	kept.set(jobId, { jobId, svc, timer });
+	kept.set(server.jobId, { server, svc, timer });
 }
 
 function forget(jobId: string) {
 	const entry = kept.get(jobId);
-	if (entry) clearInterval(entry.timer);
+	if (entry?.timer) clearInterval(entry.timer);
 	kept.delete(jobId);
 }
 
 /** Stops every server this MCP process started (on exit). */
 export async function stopMcpPreviews(): Promise<string[]> {
-	const stopped: string[] = [];
-	for (const { jobId, svc } of [...kept.values()]) {
-		forget(jobId);
-		try {
-			await svc.stop(jobId);
-			stopped.push(jobId);
-		} catch {
-			// gone already
-		}
-	}
-	return stopped;
+	// In parallel: MCP clients kill the process a few seconds after SIGTERM. Booting servers are in `kept` too.
+	const all = [...kept.values()];
+	for (const { server } of all) forget(server.jobId);
+	const results = await Promise.allSettled(all.map(({ server, svc }) => svc.stopServer(server).then(() => server.jobId)));
+	return results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
 }
 
 function str(value: unknown): string | undefined {
@@ -100,9 +97,18 @@ export const PREVIEW_TOOLS = [
 			const keepMinutes = num(input.keepMinutes) ?? DEFAULT_KEEP_MINUTES;
 			if (keepMinutes < 1 || keepMinutes > MAX_KEEP_MINUTES) throw new PreviewError(`keepMinutes must be from 1 to ${MAX_KEEP_MINUTES}`);
 			const svc = service(root);
-			const { record, boot } = await svc.start(branch, { keepMinutes, owner: "mcp" });
-			keepAlive(svc, record.jobId);
-			return { ok: true, ...record, label: boot.label };
+			let booting: string | undefined;
+			try {
+				const { record, boot, server } = await svc.start(branch, { keepMinutes, owner: "mcp", onServer: (s) => {
+					booting = s.jobId;
+					kept.set(s.jobId, { server: s, svc });
+				} });
+				keepAlive(svc, server);
+				return { ok: true, ...record, label: boot.label };
+			} catch (error) {
+				if (booting) forget(booting); // start() stopped it
+				throw error;
+			}
 		},
 	},
 	{

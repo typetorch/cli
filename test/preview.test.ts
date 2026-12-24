@@ -54,12 +54,15 @@ interface FakeOptions {
 	/** The exec task's answer for a script (the user code is in it). */
 	exec?: (script: string) => { state?: string; result?: unknown; error?: { code: string; message: string }; logs?: { severity: number; message: string }[] };
 	listed?: string[];
+	/** Holds the inspect task until it resolves (a server still booting). */
+	inspectGate?: Promise<void>;
 }
 
 /** A fake Game Server API: one server per POST, tasks answered at once by what the script is. */
 function fakeGameServers(options: FakeOptions = {}) {
 	const calls: Call[] = [];
 	const running = new Set<string>(options.listed ?? []);
+	const deleted = new Set<string>();
 	const tasks = new Map<string, { logs: { severity: number; message: string }[] }>();
 	let servers = 0;
 	let taskCount = 0;
@@ -77,6 +80,8 @@ function fakeGameServers(options: FakeOptions = {}) {
 			const task = /game-servers\/([^/]+)\/tasks$/.exec(path);
 			if (method === "POST" && task) {
 				const script = json!.script!;
+				if (script === INSPECT_SCRIPT) await options.inspectGate;
+				if (!running.has(task[1])) return reply(200, { path: `${path}/t${++taskCount}`, state: "FAILED", error: { code: "SERVER_GONE", message: "stopped" } });
 				const taskId = `t${++taskCount}`;
 				const done = (result: unknown, extra: Record<string, unknown> = {}) => ({ path: `${path}/${taskId}`, state: "COMPLETE", output: { results: [JSON.stringify(result)] }, ...extra });
 				if (script === INSPECT_SCRIPT) return reply(200, done(options.view ?? VIEW));
@@ -92,7 +97,9 @@ function fakeGameServers(options: FakeOptions = {}) {
 			const one = /game-servers\/([^/]+)$/.exec(path);
 			if (method === "DELETE" && one) {
 				const had = running.delete(one[1]);
-				return reply(had ? 200 : 404, {});
+				deleted.add(one[1]);
+				// A second DELETE of one we stopped answers 200 here (Roblox: a 404 the client retries for a few seconds).
+				return reply(had || deleted.has(one[1]) ? 200 : 404, {});
 			}
 			throw new Error(`unexpected ${method} ${path}`);
 		},
@@ -281,10 +288,49 @@ describe("the MCP preview tools", () => {
 		}
 	});
 
+	test("a signal while the server still boots stops it too", async () => {
+		let release!: () => void;
+		const fake = fakeGameServers({ inspectGate: new Promise<void>((resolve) => (release = resolve)) });
+		const { svc, proj } = service(project(), fake);
+		usePreviewService(proj.root, svc);
+		try {
+			const starting = tool("preview_start").run(proj.root, { branch: "prod" });
+			while (!fake.running.size) await new Promise((r) => setTimeout(r, 1));
+			expect(await stopMcpPreviews()).toEqual(["job-1"]);
+			expect(fake.running.size).toBe(0);
+			release();
+			await starting.catch(() => undefined);
+			expect(fake.running.size).toBe(0);
+		} finally {
+			usePreviewService(proj.root, undefined);
+		}
+	});
+
 	test("bad input is refused", async () => {
 		await expect(tool("preview_start").run("/nowhere", {})).rejects.toThrow("branch is required");
 		await expect(tool("preview_start").run("/nowhere", { branch: "prod", keepMinutes: 500 })).rejects.toThrow("keepMinutes");
 		await expect(tool("preview_exec").run("/nowhere", {})).rejects.toThrow("code is required");
+	});
+});
+
+describe("typetorch preview <branch> (foreground)", () => {
+	test("its record gone from previews.json: the server is still stopped", async () => {
+		const fake = fakeGameServers();
+		const { svc, proj, stateDir } = service(project(), fake);
+		const log = spyOn(console, "log").mockImplementation(() => {});
+		try {
+			const sleep = async () => writeFileSync(join(stateDir, "previews.json"), "[]");
+			await previewCommand(parseArgs(["prod", "--config", proj.configPath], previewFlags), { service: svc, gs: fake.gs, sleep });
+			expect(fake.calls.filter((c) => c.method === "DELETE").map((c) => c.path)).toEqual([`${SERVERS}/job-1`]);
+			expect(fake.running.size).toBe(0);
+		} finally {
+			log.mockRestore();
+		}
+	});
+
+	test("not opted in: refused before a key is needed or a server starts", async () => {
+		const proj = project({});
+		await expect(previewCommand(parseArgs(["prod", "--config", proj.configPath], previewFlags))).rejects.toThrow("preview is off");
 	});
 });
 
