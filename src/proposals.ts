@@ -68,6 +68,8 @@ export interface Proposal {
 	test?: TestSummary;
 	/** Dev-channel rollout % for the message (`--rollout`); `typetorch approve --rollout` overrides it. */
 	rollout?: number;
+	/** The backend hotfix draft it came from (`typetorch hotfix draft`, plans/42): approve shows it. */
+	hotfixDraft?: number;
 	/**
 	 * The live branch head when proposed (DataStore heads; null: none). `approve` publishes only while it is still the
 	 * head (compare-and-set): a deploy that landed meanwhile stops the approval. Absent on older proposals (no check).

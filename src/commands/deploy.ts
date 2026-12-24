@@ -63,6 +63,8 @@ export const deployFlags = {
 	"moderation-timeout": "string",
 	propose: "boolean",
 	"proposed-by": "string",
+	/** `typetorch hotfix draft`: the backend draft this proposal came from (shown at approve). Only with --propose. */
+	"hotfix-draft": "string",
 	rollout: "string",
 	widen: "string",
 	/** Re-upload an earlier build's kept payload as a NEW asset and deploy it (moderation took the old asset down). */
@@ -198,6 +200,10 @@ export async function deployCommand(args: ParsedArgs) {
 	const rollout = parseRollout(flagString(args, "rollout"));
 	const skipTest = skipReason(flagString(args, "skip-test"));
 	const testFlag = flagBool(args, "test");
+	const hotfixDraftFlag = flagString(args, "hotfix-draft");
+	const hotfixDraft = hotfixDraftFlag === undefined ? undefined : Number(hotfixDraftFlag);
+	if (hotfixDraft !== undefined && (!Number.isInteger(hotfixDraft) || hotfixDraft < 1)) throw new UsageError("--hotfix-draft: a hotfix draft id (a whole number)");
+	if (hotfixDraft !== undefined && !flagBool(args, "propose")) throw new UsageError("--hotfix-draft goes with --propose: a drafted hotfix is always a proposal a person approves");
 	const dryRun = flagBool(args, "dry-run");
 	const force = flagBool(args, "force");
 	noteRegistryFlags(args); // CLI 0.8: --no-registry does nothing (no ConfigService registry)
@@ -459,6 +465,7 @@ export async function deployCommand(args: ParsedArgs) {
 			from: previousHead,
 			...(test ? { test } : {}),
 			...(rollout !== undefined ? { rollout } : {}),
+			...(hotfixDraft !== undefined ? { hotfixDraft } : {}),
 			...(live !== undefined ? { expected: live } : {}),
 			...planRequest(decision, { ...(meta.dataVersion !== undefined ? { dataVersion: meta.dataVersion } : {}), ...(meta.health ? { healthRollback: meta.health.rollback } : {}) }),
 			...(forceData ? { forceData } : {}),

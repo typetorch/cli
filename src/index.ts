@@ -34,6 +34,8 @@ import {
 import { GATE_USAGE, TEST_USAGE, testCommand, testFlags } from "./commands/test.ts";
 import { BISECT_USAGE, bisectCommand, bisectFlags } from "./commands/bisect.ts";
 import { TWIN_USAGE, twinCommand, twinFlags } from "./commands/twin.ts";
+import { HOTFIX_USAGE, hotfixCommand, hotfixFlags } from "./commands/hotfix.ts";
+import { agentRefusal } from "./hotfix.ts";
 import { ROLLOUT_USAGE, WIDEN_USAGE } from "./rollout.ts";
 import { deploymentsCommand, deploymentsFlags } from "./commands/history.ts";
 import { JOIN_URL_USAGE, joinUrlCommand, joinUrlFlags } from "./commands/joinurl.ts";
@@ -393,6 +395,12 @@ ${ROLLOUT_USAGE}`,
 		summary: "copy a live server's state into a Team Test server (reproduce a bug)",
 		usage: TWIN_USAGE,
 	},
+	hotfix: {
+		flags: hotfixFlags,
+		run: (args) => hotfixCommand(args),
+		summary: "draft a fix for a prod error spike with your Claude Code; ends as a proposal",
+		usage: HOTFIX_USAGE,
+	},
 	servers: {
 		flags: serversFlags,
 		run: (args) => serversCommand(args),
@@ -670,6 +678,13 @@ async function main(argv: string[]): Promise<number> {
 		console.error(red(`unknown command "${name}"${guess ? `: did you mean "${guess}"?` : ""}`));
 		console.error(help());
 		return 2;
+	}
+	// A coding agent's session (typetorch hotfix draft sets TYPETORCH_AGENT on Claude Code): no publishing, signing,
+	// approving or key / access / settings changes from inside it.
+	const refused = agentRefusal(name);
+	if (refused) {
+		console.error(red(`error: ${refused}`));
+		return 1;
 	}
 	if (command.raw) {
 		loadSettings({});

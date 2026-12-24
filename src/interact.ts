@@ -49,7 +49,8 @@ export function isInteractiveTerminal(streams: { stdin?: { isTTY?: boolean }; st
 
 export function terminalInteraction(): Interaction {
 	// A person: stdin, stdout and stderr are all terminals (prompts go to stderr; answers come from stdin).
-	const interactive = isInteractiveTerminal();
+	// Never a person inside a coding agent's session (typetorch hotfix draft sets TYPETORCH_AGENT), even on a terminal.
+	const interactive = isInteractiveTerminal() && !process.env.TYPETORCH_AGENT;
 	return {
 		interactive,
 		async confirm(question) {
