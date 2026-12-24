@@ -353,10 +353,10 @@ typetorch kernel restore <file.rbxl> [--dry-run] [--yes] [--force]
                   isn't scriptable, so a luau deploy that has to change it stops before saving: turn it on in Studio
                   once (or use --place-file)
   --soft-shutdown after the publish, move the players of old public servers into new public servers now (kernel
-                  0.5.12+: a 10 s notice, a few seconds in a reserved lobby, then matchmaking; the game's
+                  0.5.14+: a 10 s notice, a few seconds in a reserved lobby, then matchmaking; the game's
                   api:onSoftShutdown handlers carry each player's session). Never by default: without the flag a person
                   at the terminal is asked y/N (default no; --yes doesn't answer it); without a terminal nothing is sent.
-                  Private and reserved servers keep their players; kernels before 0.5.12 ignore the order
+                  Private and reserved servers keep their players; kernels before 0.5.14 ignore the order
   soft-shutdown   send that order later (default --place-version: the last kernel deploy's): y/N at a terminal, or
                   --yes. Signed with both keys (--key-file / --fallback-key-file), sent as --by (default: the only owner)
   restore --version <n>  republish place version n (a task on it calls SavePlaceAsync): the undo of a luau deploy

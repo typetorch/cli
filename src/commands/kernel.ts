@@ -38,7 +38,7 @@
  *      - REPLACE (`--replace-place --yes`, for the template/test place only): publishes the whole kernel place, which
  *        wipes Studio/Team Create content.
  *      The place version before and after go to `<state dir>/kernel-deploys.jsonl`.
- *   5. Soft shutdown (kernel 0.5.12+, softshutdown.ts; never by default): after a successful publish, a person at the
+ *   5. Soft shutdown (kernel 0.5.14+, softshutdown.ts; never by default): after a successful publish, a person at the
  *      terminal is asked y/N whether old servers should move their players into new public servers now; `--soft-shutdown`
  *      sends it without asking. `--yes` doesn't answer it; without a terminal and without the flag nothing is sent.
  *      `typetorch kernel soft-shutdown` sends it later.
@@ -111,7 +111,7 @@ export const kernelFlags = {
 	/** Audit S2.1: make a new private record key (reserved servers' existing records then boot the default branch once). */
 	"rotate-private-key": "boolean",
 	/**
-	 * Kernel 0.5.12: after the publish, move the players of old servers into new public servers (soft shutdown) without
+	 * Kernel 0.5.14: after the publish, move the players of old servers into new public servers (soft shutdown) without
 	 * asking. Without it a person at the terminal is asked y/N; without a terminal nothing is sent.
 	 */
 	"soft-shutdown": "boolean",
@@ -1192,7 +1192,7 @@ async function kernelRestore(args: ParsedArgs) {
 	fileAssetsNote(proj, after);
 }
 
-// SOFT SHUTDOWN (kernel 0.5.12+; softshutdown.ts) ------------------------------------------------------------------------
+// SOFT SHUTDOWN (kernel 0.5.14+; softshutdown.ts) ------------------------------------------------------------------------
 
 /**
  * After a successful kernel publish: the soft shutdown question (y/N at a terminal, default no) or `--soft-shutdown`.

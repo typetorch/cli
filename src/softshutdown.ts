@@ -1,5 +1,5 @@
 /**
- * Soft shutdown after a kernel deploy (kernel 0.5.12+, plans/01 "Soft shutdown"). A kernel change needs new servers:
+ * Soft shutdown after a kernel deploy (kernel 0.5.14+, plans/01 "Soft shutdown"). A kernel change needs new servers:
  * old servers keep the old kernel until they close. With the OWNER'S explicit permission, one signed order on
  * `TypeTorch/deploy` makes every public server below a place version move its players through a reserved lobby into new
  * PUBLIC servers (friends can join them), with each player's session state (the game's api:onSoftShutdown handlers).
@@ -11,7 +11,7 @@
  *   - Never from the dev-server, never in a dry run (a dry run shows the order with placeholder signatures).
  *
  * Message: { k = "ss", pl, pv, by, t, n, sig, sigF }, signed with both keys over tt1ss \n pl \n pv \n by \n t \n n (signing.ts)
- * on every channel (public servers verify everything). Kernels before 0.5.12 drop it (no numeric `a`): their servers run
+ * on every channel (public servers verify everything). Kernels before 0.5.14 drop it (no numeric `a`): their servers run
  * until they close, and the summary counts them. Private (VIP) and reserved servers are skipped by the kernel.
  */
 import { randomBytes } from "node:crypto";
@@ -23,7 +23,7 @@ import { canonicalSoftString, signSoftDual, SOFT_NONCE_PATTERN, type DualSigner,
 import type { Interaction } from "./interact.ts";
 
 /** The first kernel that obeys the order (and runs the lobby and the restore). */
-export const SOFT_SHUTDOWN_KERNEL = "0.5.12";
+export const SOFT_SHUTDOWN_KERNEL = "0.5.14";
 export const SOFT_LOG = "soft-shutdowns.jsonl";
 /** The kernel drops orders more than this far from its clock (Constants.SS_ORDER_MAX_AGE). */
 export const SOFT_MAX_AGE_MS = 120_000;
@@ -34,7 +34,7 @@ export interface SoftOrder extends SoftFields {
 	sigF?: string;
 }
 
-/** a < b for dotted versions ("0.5.10" < "0.5.12"); prerelease tags are ignored. */
+/** a < b for dotted versions ("0.5.10" < "0.5.14"); prerelease tags are ignored. */
 export function versionBelow(a: string, b: string): boolean {
 	const parse = (v: string) => v.split("-")[0].split(".").map((part) => Number(part) || 0);
 	const x = parse(a);

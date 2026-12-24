@@ -20,7 +20,7 @@
  * Integers in base 10 (no sign, exponent, leading zeros or fraction); `r` is "1" for rollbacks, "resign" for heads
  * re-signed by `keys rotate`, and "" otherwise.
  * Pin canonical string: tt1pin \n b \n a \n jobs \n pct \n by \n t \n unpin (see `canonicalPinString`).
- * Soft shutdown order (kernel 0.5.12): tt1ss \n pl \n pv \n by \n t \n n (see `canonicalSoftString`).
+ * Soft shutdown order (kernel 0.5.14): tt1ss \n pl \n pv \n by \n t \n n (see `canonicalSoftString`).
  * `sig` / `sigF` = base64 of the 64-byte Ed25519 signature of that string.
  *
  * node:crypto signs synchronously (Bun implements Ed25519 there); signing inside the registry's mutate callback needs
@@ -178,7 +178,7 @@ export function canonicalTwinString(fields: TwinFields): string {
 	return [TWIN_CANONICAL_VERSION, fields.o, fields.j, decimal("a", fields.a), fields.h, decimal("l", fields.l), decimal("x", fields.x), fields.n].join("\n");
 }
 
-/** The fields a soft shutdown order's signature covers (kernel 0.5.12; the `TypeTorch/deploy` message `k = "ss"`). */
+/** The fields a soft shutdown order's signature covers (kernel 0.5.14; the `TypeTorch/deploy` message `k = "ss"`). */
 export interface SoftFields {
 	/** The place id (the topic is universe-wide: other places ignore the order). */
 	pl: number;

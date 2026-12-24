@@ -1,4 +1,4 @@
-/** Soft shutdown orders (kernel 0.5.12, softshutdown.ts): the signed string shared with the kernel, the permission rule, the fleet picture. */
+/** Soft shutdown orders (kernel 0.5.14, softshutdown.ts): the signed string shared with the kernel, the permission rule, the fleet picture. */
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { parseArgs, UsageError } from "../src/args";
@@ -36,7 +36,7 @@ describe("signed string (shared with kernel Signing.softCanonical)", () => {
 		expect(() => softOrder({ ...vector, pv: 0 })).toThrow();
 		expect(() => softOrder({ ...vector, pl: 0 })).toThrow();
 	});
-	test("the order has no numeric `a` (kernels before 0.5.12 never take it for a deploy)", () => {
+	test("the order has no numeric `a` (kernels before 0.5.14 never take it for a deploy)", () => {
 		const order = softOrder(vector, signer);
 		expect(order.k).toBe("ss");
 		expect("a" in order).toBe(false);
@@ -45,7 +45,7 @@ describe("signed string (shared with kernel Signing.softCanonical)", () => {
 });
 
 describe("permission: never by default", () => {
-	const base = { flag: false, dryRun: false, kernelVersion: "0.5.12", published: true, json: false, devServer: false };
+	const base = { flag: false, dryRun: false, kernelVersion: "0.5.14", published: true, json: false, devServer: false };
 	test("no flag, no terminal: not sent, never asked", async () => {
 		const io = scriptedInteraction({ interactive: false });
 		const decision = await deploySoftDecision({ ...base, io });
@@ -82,7 +82,7 @@ describe("sending", () => {
 	test("signed, on TypeTorch/deploy, logged", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "tt-soft-"));
 		const sent: { universeId: number; topic: string; text: string }[] = [];
-		const order = await sendSoftShutdown({ universeId: 77, placeId: 42, placeVersion: 8, by: 1, signer, stateDir: dir, reason: "--soft-shutdown", kernelVersion: "0.5.12" }, { publish: async (universeId, topic, text) => void sent.push({ universeId, topic, text }), now: () => 1759580200000, nonce: () => "softsmoke0001" });
+		const order = await sendSoftShutdown({ universeId: 77, placeId: 42, placeVersion: 8, by: 1, signer, stateDir: dir, reason: "--soft-shutdown", kernelVersion: "0.5.14" }, { publish: async (universeId, topic, text) => void sent.push({ universeId, topic, text }), now: () => 1759580200000, nonce: () => "softsmoke0001" });
 		expect(sent).toHaveLength(1);
 		expect(sent[0].topic).toBe("TypeTorch/deploy");
 		expect(sent[0].universeId).toBe(77);
@@ -100,8 +100,8 @@ describe("sending", () => {
 	});
 	test("the last kernel deploy's place version and kernel", () => {
 		const dir = mkdtempSync(join(tmpdir(), "tt-soft-"));
-		writeFileSync(join(dir, "kernel-deploys.jsonl"), [{ event: "kernel-published", placeVersionAfter: 5, kernelVersion: "0.5.10" }, { event: "kernel-failed" }, { event: "kernel-published", placeVersionAfter: 9, kernelVersion: "0.5.12" }, { event: "kernel-publishing" }].map((r) => JSON.stringify(r)).join("\n") + "\n{torn");
-		expect(lastKernelPublish(dir)).toMatchObject({ placeVersion: 9, kernelVersion: "0.5.12" });
+		writeFileSync(join(dir, "kernel-deploys.jsonl"), [{ event: "kernel-published", placeVersionAfter: 5, kernelVersion: "0.5.10" }, { event: "kernel-failed" }, { event: "kernel-published", placeVersionAfter: 9, kernelVersion: "0.5.14" }, { event: "kernel-publishing" }].map((r) => JSON.stringify(r)).join("\n") + "\n{torn");
+		expect(lastKernelPublish(dir)).toMatchObject({ placeVersion: 9, kernelVersion: "0.5.14" });
 		expect(lastKernelPublish(mkdtempSync(join(tmpdir(), "tt-soft-")))).toBeUndefined();
 	});
 });
@@ -109,14 +109,14 @@ describe("sending", () => {
 describe("fleet picture", () => {
 	test("who moves, who can't, who is skipped", () => {
 		const row = (jobId: string, serverType: string, kernelVersion: string, players: number): ServerRow => ({ jobId, serverType, kernelVersion, players, accessCode: false, experiment: false });
-		const p = fleetPicture([row("a", "public", "0.5.12", 10), row("b", "public", "0.5.10", 4), row("c", "reserved", "0.5.12", 2), row("d", "public", "0.5.13", 7), row("e", "private", "0.5.12", 1)], "0.5.13");
+		const p = fleetPicture([row("a", "public", "0.5.14", 10), row("b", "public", "0.5.10", 4), row("c", "reserved", "0.5.14", 2), row("d", "public", "0.5.15", 7), row("e", "private", "0.5.14", 1)], "0.5.15");
 		expect(p).toEqual({ willMove: 1, cannot: 1, skipped: 2, current: 1, players: { willMove: 10, cannot: 4, skipped: 3 } });
 	});
 	test("versions", () => {
-		expect(versionBelow("0.5.10", "0.5.12")).toBe(true);
-		expect(versionBelow("0.5.12", "0.5.12")).toBe(false);
-		expect(versionBelow("0.10.0", "0.5.12")).toBe(false);
-		expect(versionBelow("0.5.12-next.0", "0.5.12")).toBe(false);
+		expect(versionBelow("0.5.10", "0.5.14")).toBe(true);
+		expect(versionBelow("0.5.14", "0.5.14")).toBe(false);
+		expect(versionBelow("0.10.0", "0.5.14")).toBe(false);
+		expect(versionBelow("0.5.14-next.0", "0.5.14")).toBe(false);
 	});
 });
 
@@ -125,7 +125,7 @@ describe("typetorch kernel soft-shutdown", () => {
 		useSettings(undefined);
 		setOutputMode({ json: false, verbose: false });
 	});
-	function setup(kernelVersion = "0.5.12") {
+	function setup(kernelVersion = "0.5.14") {
 		const keys = mkdtempSync(join(tmpdir(), "tt-soft-keys-"));
 		const main = newKeyFile("main", 42);
 		const fallback = newKeyFile("fallback", 42);
@@ -189,7 +189,7 @@ describe("typetorch kernel soft-shutdown", () => {
 	});
 	test("a place version whose recorded kernel predates soft shutdown is refused", async () => {
 		const { published, run } = setup("0.5.10");
-		await expect(quiet(() => run(["--yes"], { io: scriptedInteraction({ interactive: false }) }))).rejects.toThrow(/0\.5\.12/);
+		await expect(quiet(() => run(["--yes"], { io: scriptedInteraction({ interactive: false }) }))).rejects.toThrow(/0\.5\.14/);
 		expect(published).toHaveLength(0);
 	});
 });

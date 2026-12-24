@@ -273,7 +273,7 @@ show whether signing is ready, with placeholders instead of real signatures. Any
 | `typetorch access push [--dry-run]` / `access status` | typetorch.json `members`, `revoked`, `devBadgeId` into the settings record's `access` / compare it with typetorch.json |
 | `typetorch kernel deploy [--dry-run] [--yes] [--install] [--base published\|latest\|<n>] [--engine luau\|splice\|lune] [--place-file <file>] [--timeout <s>] [--kernel <dir>] [--no-backup] [--loadstring]` | patch the kernel (and the backup build) into the live place (check, y/N, save, verify); no download: Luau Execution tasks do it (the luau engine), or `--place-file` patches a Studio copy (splice); `--replace-place --yes` for the template/test place only; see below |
 | `typetorch kernel restore --version <n> [--dry-run] [--yes]` | republish place version `n` (a task on it calls SavePlaceAsync): the undo of a kernel deploy |
-| `typetorch kernel soft-shutdown [--place-version <n>] [--dry-run] [--yes] [--by <userId>]` | kernel 0.5.12+: move the players of old public servers into new public servers now (owner-signed order; y/N, or `--yes`); `kernel deploy` asks the same after a publish, or takes `--soft-shutdown`; see "Soft shutdown" below |
+| `typetorch kernel soft-shutdown [--place-version <n>] [--dry-run] [--yes] [--by <userId>]` | kernel 0.5.14+: move the players of old public servers into new public servers now (owner-signed order; y/N, or `--yes`); `kernel deploy` asks the same after a publish, or takes `--soft-shutdown`; see "Soft shutdown" below |
 | `typetorch kernel restore <file> [--dry-run] [--yes]` | publish a place file: a backup from `.typetorch/place-backups/`, or a dry run's patched file |
 | `typetorch backup refresh [--build <x>] [--dry-run] [--yes] [--force]` | make a proven-healthy prod build the place's backup build now (luau engine, only that slot); see "Backup build" |
 | `typetorch deploy --reupload <artifactId\|#seq\|commit\|assetId> [--branch <b>]` | moderation took down an approved build: upload its kept bytes as a NEW asset, then deploy it (cloud test, approval, new seq, signed on prod); see "Backup build" |
@@ -1348,7 +1348,7 @@ run yourself.
 ### Soft shutdown
 
 A kernel change needs new servers: after `kernel deploy`, old servers keep the old kernel until they close (the dev
-menu says "Kernel update"). With kernel 0.5.12+ in both the old servers and the new place version, a **soft shutdown**
+menu says "Kernel update"). With kernel 0.5.14+ in both the old servers and the new place version, a **soft shutdown**
 moves their players into new **public** servers now, with each player's session:
 
 1. Every public server below the new place version shows a short chat notice, then saves each player's session
@@ -1357,7 +1357,7 @@ moves their players into new **public** servers now, with each player's session:
    Roblox's matchmaking into fresh public servers on the new version, so friends can join them again (a reserved server
    alone would block that). Their state is restored on arrival.
 3. Anyone who can't be saved or moved stays where they are and plays on; nobody is kicked. Private (VIP) and reserved
-   servers keep their players. Servers on a kernel before 0.5.12 can't obey: they run until they close.
+   servers keep their players. Servers on a kernel before 0.5.14 can't obey: they run until they close.
 
 **Never by default** (owner decision, 2026-12-24): `typetorch kernel deploy` asks `y/N` after a successful publish
 (default no; `--yes` does not answer it), `--soft-shutdown` sends it without asking, and without a terminal and without
