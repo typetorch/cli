@@ -32,6 +32,7 @@ import {
 	WAIT_USAGE,
 } from "./commands/fleet.ts";
 import { GATE_USAGE, TEST_USAGE, testCommand, testFlags } from "./commands/test.ts";
+import { BISECT_USAGE, bisectCommand, bisectFlags } from "./commands/bisect.ts";
 import { ROLLOUT_USAGE, WIDEN_USAGE } from "./rollout.ts";
 import { deploymentsCommand, deploymentsFlags } from "./commands/history.ts";
 import { JOIN_URL_USAGE, joinUrlCommand, joinUrlFlags } from "./commands/joinurl.ts";
@@ -370,6 +371,12 @@ ${ROLLOUT_USAGE}`,
 		run: (args) => testCommand(args),
 		summary: "boot a build headless in the place (the prod gate)",
 		usage: TEST_USAGE,
+	},
+	bisect: {
+		flags: bisectFlags,
+		run: (args) => bisectCommand(args),
+		summary: "find the first bad build, 5 builds tested at once",
+		usage: BISECT_USAGE,
 	},
 	servers: {
 		flags: serversFlags,
