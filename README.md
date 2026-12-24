@@ -1142,6 +1142,41 @@ else holds the copy after 24 hours). A twin is a Team Test server of the **same 
 DataStores, so a game's restore hook and its saving code must check `TypeTorch.twin.isTwin()` and never write
 restored player data back to them.
 
+### Hotfix drafts: an agent drafts, a person approves (plans/42)
+
+With the backend's `hotfixDrafts` setting on (off by default: `TYPETORCH_HOTFIX_DRAFTS=on`, or the Settings page), a
+prod error spike, a new error after a prod deploy or a prod build's crash dumps alert records a **hotfix draft** with
+its evidence: the top errors with their sample stacks and the servers that logged them, the build's crash dumps and
+the branch's recent deploys. The backend does nothing else with it. Drafting runs on your machine, when you start it:
+
+```sh
+typetorch hotfix list                  # the drafts, with their git branch and proposal
+typetorch hotfix show 3                # one draft's evidence
+typetorch hotfix draft --latest        # or: typetorch hotfix draft <alert id> / --draft <id>
+```
+
+`hotfix draft` shows the plan and asks y/N, then creates the git branch `hotfix/<alert id>-<build>` at the bad build's
+commit (from the local deploy log; else HEAD), writes the evidence to `.typetorch/hotfix/<id>/evidence.md` (secret-looking
+runs removed, control and bidi characters dropped, every error text cut short and fenced as data), and starts **your
+local Claude Code** (`claude` on PATH; TypeTorch never installs it) on `claude-opus-5-5` (`--model` to change) in its
+normal permission mode: file edits are accepted, shell commands still ask you, and `typetorch deploy` / `approve` /
+`keys` / `kernel` / `upload` / `rollback` and `git push` are on its deny list. It writes the fix and a test and commits.
+The session runs without the TypeTorch secrets in its environment and with `TYPETORCH_AGENT` set: under it the CLI
+refuses deploy, approve, reject, upload, promote, rollback, keys, kernel, access, settings, twin, bisect, hotfix and
+the other commands that publish or change the game, and never counts as a person at a terminal.
+
+When you exit Claude Code, the CLI (not the agent) shows the commits and asks y/N again, then runs
+`typetorch deploy --propose --test` (build, upload, the cloud test: the swap rehearsal when the branch has a live
+build, else the classic test) to the git branch's TypeTorch branch (`hotfix-<...>`, dev channel), or `--to prod` for a
+prod proposal. The proposal carries the draft id (`typetorch approve` shows "drafted by a coding agent from hotfix
+draft N") and the draft on the backend links to it. **Nothing is approved, signed or published by `hotfix draft`**: a
+person runs `typetorch approve <id>` at a terminal, as for any proposal.
+
+`--bisect` runs `typetorch bisect` from the build before it and `--twin` a `typetorch twin` of the server that logged
+the top error most, and adds their output to the evidence. `--no-agent` stops after the branch and the evidence (write
+the fix yourself, then `--resume`); `--dry-run` shows the plan only; `--yes` skips both questions;
+`typetorch hotfix dismiss <id>` closes a draft without a fix. It needs the backend's admin API key.
+
 ### Fleet: servers, reports, alerts, --wait and automatic rollback
 
 Kernel 0.3.2+ posts a heartbeat per server, one report per deploy outcome per server (results `swapped`, `failed`,
