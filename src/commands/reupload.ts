@@ -183,6 +183,7 @@ export async function reuploadCommand(args: ParsedArgs) {
 			branchChannel: targetChannel,
 			artifact: { artifactId: found.artifactId, assetId: upload.assetId },
 			test: flagBool(args, "test"),
+			classicTest: flagBool(args, "classic-test"),
 			skipTest: skipReason(flagString(args, "skip-test")),
 			via: "deploy",
 			by,

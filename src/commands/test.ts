@@ -25,12 +25,16 @@ import {
 	type GateRun,
 	type TestSummary,
 } from "../cloudtest.ts";
+import { latestPublishedVersion } from "../assets.ts";
+import { GameServers } from "../gameservers.ts";
+import { rehearse, type RehearsalFrom } from "../rehearsal.ts";
+import { warn } from "../log.ts";
 import type { Project } from "../config.ts";
 import { matchDeployment } from "../deployments.ts";
 import { gitInfo } from "../git.ts";
 import { bold, dim, emitJson, formatSeconds, green, info, isJson, isVerbose, red, yellow } from "../log.ts";
 import { branchChannel, branchFromGit, branchNameError, strictest, type Channel } from "../naming.ts";
-import { openCloud, project, projectStateDir, withLocal } from "./common.ts";
+import { gameServersCloud, openCloud, project, projectStateDir, withLocal } from "./common.ts";
 
 export const testFlags = {
 	cloud: "boolean",
@@ -38,10 +42,11 @@ export const testFlags = {
 	branch: "string",
 	seconds: "string",
 	"no-swap": "boolean",
+	"classic-test": "boolean",
 } as const;
 
 /** The flags releasing commands take for the gate. */
-export const GATE_FLAGS = { test: "boolean", "skip-test": "string" } as const;
+export const GATE_FLAGS = { test: "boolean", "skip-test": "string", "classic-test": "boolean" } as const;
 
 export class GateFailedError extends Error {
 	override name = "GateFailedError";
@@ -84,6 +89,20 @@ export function describeGate(run: GateRun, indent = ""): string[] {
 	const lines: string[] = [];
 	const raw = run.raw;
 	const at = (label: string, text: string) => lines.push(`${indent}  ${label.padEnd(9)} ${text}`);
+	const reh = run.rehearsal;
+	if (run.mode === "rehearsal" && reh) {
+		const r = reh.raw;
+		at("server", `Team Test ${reh.jobId}${reh.kernel ? `, kernel ${reh.kernel}` : ""}`);
+		at("from", `${reh.from.artifactId ?? `asset ${reh.from.assetId}`} (${reh.from.from})${r?.from?.loadSeconds !== undefined ? `, loaded in ${formatSeconds(r.from.loadSeconds)}` : ", already running"}`);
+		if (r?.swap) at("swap", `${r.swap.seconds !== undefined ? formatSeconds(r.swap.seconds) : "?"}  real hot swap to the candidate${r.swap.ok ? "" : red("  FAILED")}`);
+		if (r?.persist) at("persist", r.persist.ok ? "handoff checked: the value set before the swap was there after it" : red("handoff FAILED"));
+		if (r?.stop) at("stop", `${r.stop.seconds !== undefined ? formatSeconds(r.stop.seconds) : "?"}  ${r.stop.ok ? "clean" : red("NOT clean")}${r.leakCount ? yellow(`, ${r.leakCount} leftover instance(s)`) : ", no leftovers"}`);
+		const m = r?.memory;
+		if (m && m.before !== undefined) {
+			const mb = (v?: number) => (v === undefined ? "?" : `${v.toFixed(0)} MB`);
+			at("memory", `${mb(m.before)} before, ${mb(m.afterSwap)} after the swap, ${mb(m.afterStop)} after the stop`);
+		}
+	}
 	if (raw) {
 		const first = raw.generations[0];
 		const second = raw.generations[1];
@@ -113,8 +132,9 @@ export function describeGate(run: GateRun, indent = ""): string[] {
 }
 
 function headline(run: GateRun, target: Pick<TestTarget, "assetId" | "artifactId">): string {
-	const where = `place v${run.placeVersion ?? "?"} (${run.base})${run.raw?.kernel?.version ? `, kernel ${run.raw.kernel.version}` : ""}`;
-	return `cloud test ${target.artifactId ?? run.raw?.payload?.artifactId ?? "?"} (asset ${target.assetId}) on ${where}`;
+	const kernel = run.rehearsal?.kernel ?? run.raw?.kernel?.version;
+	const where = `place v${run.placeVersion ?? "?"} (${run.base})${kernel ? `, kernel ${kernel}` : ""}`;
+	return `${run.mode === "rehearsal" ? "swap rehearsal" : "cloud test"} ${target.artifactId ?? run.raw?.payload?.artifactId ?? "?"} (asset ${target.assetId}) on ${where}`;
 }
 
 function verdictLine(run: GateRun): string {
@@ -126,8 +146,22 @@ function verdictLine(run: GateRun): string {
 export interface TestDeps {
 	/** The assets client (Luau Execution, the place's versions). */
 	assets?: GateClient;
-	/** Replaces runGate (tests). */
-	runner?: (input: GateInput) => Promise<GateRun>;
+	/**
+	 * The Game Server API client for the swap rehearsal (default: one on the assets key). With `assets` given and this
+	 * not, the rehearsal is off (older tests); null turns it off.
+	 */
+	gameServers?: GameServers | null;
+	/** Replaces the whole choice and run (tests); gets whether --classic-test was given. */
+	runner?: (input: GateInput, options: GateRunOptions) => Promise<GateRun>;
+}
+
+export interface GateRunOptions {
+	/** --classic-test: the classic Luau Execution test only, no rehearsal. */
+	classicOnly: boolean;
+	/** The build live servers run now (the branch's live head), to swap from. */
+	from?: RehearsalFrom;
+	/** Why there is nothing to swap from (no live head, or the candidate is it). */
+	noFrom?: string;
 }
 
 export function gateInput(proj: Project, input: { assetId: number; artifactId?: string; branch: string; channel?: Channel; seq?: number; seconds?: number; swap?: boolean }): GateInput {
@@ -144,10 +178,70 @@ export function gateInput(proj: Project, input: { assetId: number; artifactId?: 
 	};
 }
 
-function runner(proj: Project, deps: TestDeps): (input: GateInput) => Promise<GateRun> {
+/** What to swap from: the branch's live head (what its live servers run), unless the candidate is that build. */
+export function rehearsalFrom(proj: Project, branch: string, candidateAssetId: number): Pick<GateRunOptions, "from" | "noFrom"> {
+	const head = withLocal(proj).heads.get(branch);
+	if (!head) return { noFrom: `${branch} has no live build to swap from` };
+	if (head.assetId === candidateAssetId) return { noFrom: `the candidate is already ${branch}'s live build (#${head.seq}), so there is nothing to swap from` };
+	return { from: { assetId: head.assetId, artifactId: head.artifactId, from: `the live head of ${branch} (#${head.seq})` } };
+}
+
+function runner(proj: Project, deps: TestDeps): (input: GateInput, options: GateRunOptions) => Promise<GateRun> {
 	if (deps.runner) return deps.runner;
-	const oc = deps.assets ?? openCloud("assets")!;
-	return (input) => runGate(oc, proj.config, input, { onWait: (text) => info(dim(`  ${text}`)) });
+	const real = deps.assets ? undefined : openCloud("assets")!;
+	const oc = deps.assets ?? real!;
+	const gsCloud = deps.gameServers !== undefined || !real ? undefined : gameServersCloud();
+	const gs = deps.gameServers !== undefined ? deps.gameServers : gsCloud ? new GameServers(gsCloud, { onWait: (text) => info(dim(`  ${text}`)) }) : null;
+	return (input, options) => cloudGate(oc, gs, proj.config, input, options, { onWait: (text) => info(dim(`  ${text}`)), onLine: (text) => info(text) });
+}
+
+/**
+ * The cloud test: the swap rehearsal (rehearsal.ts) when it can run, else the classic gate with one line saying why.
+ * Falls back only before the rehearsal starts; a rehearsal that ran returns its own verdict (pass or fail).
+ */
+export async function cloudGate(
+	oc: GateClient,
+	gs: GameServers | null,
+	place: { universeId: number; placeId: number },
+	input: GateInput,
+	options: GateRunOptions,
+	io: { onWait?: (text: string) => void; onLine?: (text: string) => void } = {},
+): Promise<GateRun> {
+	const classic = async (why: string, announce: boolean): Promise<GateRun> => {
+		if (announce) io.onLine?.(yellow(`  swap rehearsal not run: ${why}; running the classic cloud test`));
+		const run = await runGate(oc, place, input, { onWait: io.onWait });
+		return { ...run, mode: "classic", classicWhy: why };
+	};
+	if (options.classicOnly) return classic("--classic-test", false);
+	if (!gs) return classic("no Game Server API client", false);
+	if (!input.swap) return classic("--no-swap", true);
+	const probe = await gs.probe(place);
+	if (!probe.ok) return classic(probe.reason, true);
+	if (!options.from) return classic(options.noFrom ?? "nothing to swap from", true);
+	const started = performance.now();
+	let placeVersion: number | undefined;
+	let base: GateRun["base"] = "latest published";
+	try {
+		placeVersion = latestPublishedVersion(await oc.placeVersions(place.placeId, 1)).version;
+	} catch (error) {
+		base = "latest (version list not readable)";
+		warn(`can't list the place's versions (${(error as Error).message.slice(0, 200)}); rehearsing on its current version`);
+	}
+	const outcome = await rehearse(gs, place, placeVersion, input, options.from, {
+		onWait: io.onWait,
+		onStopError: (error, server) => warn(`couldn't stop Team Test server ${server.jobId} (${error.message.slice(0, 200)}); Roblox stops it after 3 idle minutes`),
+	});
+	if (outcome.kind === "fallback") return classic(outcome.reason, true);
+	return {
+		ok: outcome.verdict.ok,
+		verdict: outcome.verdict,
+		input,
+		placeVersion: outcome.placeVersion,
+		base,
+		seconds: Math.round(performance.now() - started) / 1000,
+		mode: "rehearsal",
+		rehearsal: { jobId: outcome.server.jobId, ...(outcome.prepare.kernel ? { kernel: outcome.prepare.kernel } : {}), from: options.from, ...(outcome.raw ? { raw: outcome.raw } : {}), logs: outcome.logs },
+	};
 }
 
 export async function testCommand(args: ParsedArgs, deps: TestDeps = {}) {
@@ -161,7 +255,7 @@ export async function testCommand(args: ParsedArgs, deps: TestDeps = {}) {
 	const target = resolveTestTarget(proj, args.positionals[0], branchFlag);
 	const input = gateInput(proj, { ...target, seconds, swap: !flagBool(args, "no-swap") });
 	if (!isJson()) info(dim(`testing ${target.artifactId ?? `asset ${target.assetId}`} (${target.from}) as ${input.branch} (${input.channel}-channel) for ${seconds} s...`));
-	const run = await runner(proj, deps)(input);
+	const run = await runner(proj, deps)(input, { classicOnly: flagBool(args, "classic-test"), ...rehearsalFrom(proj, input.branch, target.assetId) });
 	appendTestRecord(projectStateDir(proj), {
 		universeId: proj.config.universeId,
 		assetId: target.assetId,
@@ -173,12 +267,13 @@ export async function testCommand(args: ParsedArgs, deps: TestDeps = {}) {
 		...(run.placeVersion !== undefined ? { placeVersion: run.placeVersion } : {}),
 		problems: run.verdict.problems.length,
 		warnings: run.verdict.warnings.length,
-		...(run.taskPath ? { task: run.taskPath } : {}),
+		...(run.taskPath ? { task: run.taskPath } : run.rehearsal ? { task: `game-server ${run.rehearsal.jobId}` } : {}),
 		via: "test",
+		...recordMode(run),
 	});
 	if (!run.ok) process.exitCode = 1;
 	if (isJson()) {
-		return emitJson({ ok: run.ok, target, input, placeVersion: run.placeVersion, base: run.base, seconds: run.seconds, problems: run.verdict.problems, warnings: run.verdict.warnings, result: run.raw ?? null, task: run.taskPath });
+		return emitJson({ ok: run.ok, mode: run.mode ?? "classic", classicWhy: run.classicWhy ?? null, target, input, placeVersion: run.placeVersion, base: run.base, seconds: run.seconds, problems: run.verdict.problems, warnings: run.verdict.warnings, result: run.raw ?? null, rehearsal: run.rehearsal ?? null, task: run.taskPath });
 	}
 	info(bold(headline(run, target)));
 	for (const line of describeGate(run)) info(line);
@@ -197,6 +292,8 @@ export interface ReleaseGateInput {
 	test: boolean;
 	/** `--skip-test "<reason>"` (already checked with skipReason). */
 	skipTest?: string;
+	/** `--classic-test`: the classic Luau Execution test only (no swap rehearsal). */
+	classicTest?: boolean;
 	via: string;
 	by?: string;
 	deps?: TestDeps;
@@ -228,7 +325,7 @@ export async function gateRelease(input: ReleaseGateInput): Promise<TestSummary 
 	const gate = gateInput(proj, { assetId: input.artifact.assetId, artifactId: input.artifact.artifactId, branch: input.branch, channel: input.branchChannel });
 	let run: GateRun;
 	try {
-		run = await runner(proj, input.deps ?? {})(gate);
+		run = await runner(proj, input.deps ?? {})(gate, { classicOnly: input.classicTest === true, ...rehearsalFrom(proj, input.branch, input.artifact.assetId) });
 	} catch (error) {
 		if (error instanceof GateError) throw new GateError(`${error.message}. Nothing was published; to publish without the test: --skip-test "<reason>"`);
 		throw error;
@@ -244,40 +341,54 @@ export async function gateRelease(input: ReleaseGateInput): Promise<TestSummary 
 		...(run.placeVersion !== undefined ? { placeVersion: run.placeVersion } : {}),
 		problems: run.verdict.problems.length,
 		warnings: run.verdict.warnings.length,
-		...(run.taskPath ? { task: run.taskPath } : {}),
+		...(run.taskPath ? { task: run.taskPath } : run.rehearsal ? { task: `game-server ${run.rehearsal.jobId}` } : {}),
 		via: input.via,
+		...recordMode(run),
 	});
-	info(`  test        ${verdictLine(run)}  (place v${run.placeVersion ?? "?"}${run.raw?.kernel?.version ? `, kernel ${run.raw.kernel.version}` : ""})`);
+	const kernel = run.rehearsal?.kernel ?? run.raw?.kernel?.version;
+	info(`  test        ${run.mode === "rehearsal" ? "swap rehearsal " : ""}${verdictLine(run)}  (place v${run.placeVersion ?? "?"}${kernel ? `, kernel ${kernel}` : ""})`);
 	for (const line of describeGate(run, "          ")) info(line);
 	if (!run.ok) {
 		const problems = run.verdict.problems.map((p) => `  ${p.phase}: ${p.message.split("\n")[0].slice(0, 300)}`).join("\n");
 		throw new GateFailedError(
-			`the cloud test of ${input.artifact.artifactId} failed (${run.verdict.problems.length} problem(s)), so nothing was published:\n${problems}\n${input.retryHint ?? "Fix it and try again"}; to publish anyway: --skip-test "<reason>"`,
+			`the ${run.mode === "rehearsal" ? "swap rehearsal" : "cloud test"} of ${input.artifact.artifactId} failed (${run.verdict.problems.length} problem(s)), so nothing was published:\n${problems}\n${input.retryHint ?? "Fix it and try again"}; to publish anyway: --skip-test "<reason>"`,
 		);
 	}
 	return summaryFor(run);
+}
+
+function recordMode(run: GateRun): { mode: "rehearsal" | "classic"; swapSeconds?: number } {
+	const swap = run.rehearsal?.raw?.swap?.seconds;
+	return { mode: run.mode ?? "classic", ...(swap !== undefined ? { swapSeconds: Math.round(swap * 1000) / 1000 } : {}) };
 }
 
 /** One line for a proposal or a dry run. */
 export function describeTest(test: TestSummary | undefined, policy?: { run: boolean; why: string }): string {
 	if (!test) return policy ? (policy.run ? `will run before publishing (${policy.why})` : `not run (${policy.why})`) : "not run";
 	if ("skipped" in test) return yellow(`SKIPPED: ${test.skipped}${test.by ? ` (by ${test.by})` : ""}`);
-	if (test.ok) return green(`passed${test.reused ? " (earlier run)" : ""} in ${formatSeconds(test.seconds)}${test.placeVersion !== undefined ? ` on place v${test.placeVersion}` : ""}`);
+	if (test.ok) return green(`${test.mode === "rehearsal" ? "swap rehearsal " : ""}passed${test.reused ? " (earlier run)" : ""} in ${formatSeconds(test.seconds)}${test.placeVersion !== undefined ? ` on place v${test.placeVersion}` : ""}`);
 	return red(`FAILED (${test.problems} problem(s))`);
 }
 
-export const TEST_USAGE = `typetorch test [--cloud] [<artifactId|assetId|#seq|commit>] [--branch <b>] [--seconds <n>] [--no-swap] [--json]
+export const TEST_USAGE = `typetorch test [--cloud] [<artifactId|assetId|#seq|commit>] [--branch <b>] [--seconds <n>] [--classic-test] [--no-swap] [--json]
 
-  The pre-publish gate, on its own. One Luau Execution task on the place's latest published version:
-  LoadAsset the payload, the kernel's mount checks (Folders and ModuleScripts only, KernelApi, prod Channel on prod
-  branches), boot its Server side with a stub kernel (onInit, onStart), require every Shared module, run --seconds
-  (default 5), stop it (within the kernel's stop deadline) and check the stop was clean, then boot a second generation
-  as a hot swap would (--no-swap skips it). Any error fails it (exit 1); leftovers after the stop are warnings.
-  Without an artifact: the newest upload of the branch, else its live head. Results go to tests.jsonl.
-  Game code runs with real DataStores and MemoryStores (Roblox allows them in tasks) but no players; workspace:GetAttribute("TypeTorchTest") is
-  true there. Scopes (the assets key): universe.place.luau-execution-session:read and :write, asset:read on the place.
+  The pre-publish gate, on its own. By default a SWAP REHEARSAL when the key may use Roblox's Game Server API: a real
+  Team Test server on the place's latest published version, where the place's real kernel runs the branch's live build,
+  gets a known value in its persist store and hot-swaps to the candidate through its real swap path; it reports boot,
+  errors, the swap time, the persist handoff, the stop (within the kernel's deadline), leftovers and memory, and the
+  server is always stopped. Needs universe.place.luau-execution-session:read and :write (edit access to the universe)
+  and a kernel with the rehearsal hook; otherwise (or with --classic-test) the classic test runs, with one line why:
+  one Luau Execution task that LoadAssets the payload, runs the kernel's mount checks, boots its Server side with a stub
+  kernel, requires every Shared module, runs --seconds (default 5), stops it and boots a second generation (--no-swap
+  skips that, and the rehearsal). Any error fails it (exit 1); leftovers after the stop are warnings.
+  Without an artifact: the newest upload of the branch, else its live head. Results go to tests.jsonl (with the mode).
+  Game code runs with real DataStores and MemoryStores but no players; in the classic test
+  workspace:GetAttribute("TypeTorchTest") is true. Scopes (the assets key): universe.place.luau-execution-session:read
+  and :write, asset:read on the place.
+  --classic-test       the classic Luau Execution test only (no swap rehearsal)
   --unit is not built yet.`;
 
 export const GATE_USAGE = `  --test               run the cloud test (typetorch test --cloud) before publishing or proposing; it always runs for
                        deploys and promotes to prod-channel branches (a pass of the same asset in the last 24 h counts)
+  --classic-test       the classic cloud test only: no swap rehearsal on a Team Test server, even when the key allows it
   --skip-test <reason> publish without it; the reason goes into the deploy log and the proposal`;

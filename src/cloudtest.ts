@@ -644,7 +644,7 @@ function normalize(message: string): string {
 	return message.replace(/(Generations\.[^.\s#]+)#\d+/g, "$1#n").trim();
 }
 
-function group(items: { phase: string; message: string; trace?: string }[]): GateProblem[] {
+export function group(items: { phase: string; message: string; trace?: string }[]): GateProblem[] {
 	const groups = new Map<string, GateProblem>();
 	for (const item of items) {
 		const key = `${item.phase}\n${normalize(item.message)}`;
@@ -698,6 +698,23 @@ export interface GateRun {
 	taskPath?: string;
 	/** Wall time of the whole gate (version lookup, task, polling). */
 	seconds: number;
+	/** Which test ran: the swap rehearsal (rehearsal.ts, a real Team Test server) or this classic task. Unset = classic. */
+	mode?: TestMode;
+	/** Why the classic test ran instead of the rehearsal ("--classic-test", or the fallback reason). */
+	classicWhy?: string;
+	/** The rehearsal's own result (mode "rehearsal"). */
+	rehearsal?: RehearsalReport;
+}
+
+export type TestMode = "rehearsal" | "classic";
+
+/** What a rehearsal run reports beyond the verdict (see rehearsal.ts). */
+export interface RehearsalReport {
+	jobId: string;
+	kernel?: string;
+	from: { assetId: number; artifactId?: string; from: string };
+	raw?: import("./rehearsal.ts").RehearsalRaw;
+	logs: number;
 }
 
 export interface GateClient {
@@ -754,8 +771,8 @@ async function gate(oc: GateClient, place: { universeId: number; placeId: number
 
 /** What a release logs about its gate (deployments.jsonl `test`, proposals). */
 export type TestSummary =
-	| { ok: true; at: string; seconds: number; placeVersion?: number; warnings?: number; reused?: boolean }
-	| { ok: false; at: string; seconds: number; problems: number }
+	| { ok: true; at: string; seconds: number; placeVersion?: number; warnings?: number; reused?: boolean; mode?: TestMode }
+	| { ok: false; at: string; seconds: number; problems: number; mode?: TestMode }
 	| { skipped: string; at: string; by?: string };
 
 export interface TestRecord {
@@ -773,6 +790,10 @@ export interface TestRecord {
 	task?: string;
 	/** What ran it: test, deploy, promote, approve... */
 	via: string;
+	/** rehearsal or classic (unset in records before CLI 0.22: classic). */
+	mode?: TestMode;
+	/** The rehearsal's swap time in seconds. */
+	swapSeconds?: number;
 }
 
 export function appendTestRecord(dir: string, record: Omit<TestRecord, "at">): TestRecord {
@@ -803,9 +824,10 @@ export function recentPass(records: TestRecord[], assetId: number, now = Date.no
 
 export function summaryFor(run: GateRun): TestSummary {
 	const at = new Date().toISOString();
+	const mode = run.mode ? { mode: run.mode } : {};
 	return run.ok
-		? { ok: true, at, seconds: run.seconds, ...(run.placeVersion !== undefined ? { placeVersion: run.placeVersion } : {}), ...(run.verdict.warnings.length ? { warnings: run.verdict.warnings.length } : {}) }
-		: { ok: false, at, seconds: run.seconds, problems: run.verdict.problems.length };
+		? { ok: true, at, seconds: run.seconds, ...(run.placeVersion !== undefined ? { placeVersion: run.placeVersion } : {}), ...(run.verdict.warnings.length ? { warnings: run.verdict.warnings.length } : {}), ...mode }
+		: { ok: false, at, seconds: run.seconds, problems: run.verdict.problems.length, ...mode };
 }
 
 /** When a release runs the gate (plans/12 "Pre-publish gate"). */

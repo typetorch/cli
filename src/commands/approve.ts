@@ -163,6 +163,8 @@ export async function approveProposal(
 		test?: boolean;
 		/** --skip-test "<reason>" (checked). */
 		skipTest?: string;
+		/** --classic-test: the classic cloud test only (no swap rehearsal). */
+		classicTest?: boolean;
 		/** --rollout: overrides the proposal's. */
 		rollout?: number;
 		gate?: TestDeps;
@@ -261,6 +263,7 @@ export async function approveProposal(
 					artifact: p.artifact,
 					test: options.test ?? false,
 					skipTest: options.skipTest,
+					classicTest: options.classicTest,
 					via: "approve",
 					by: options.approver ?? gitInfo(proj.root).userName,
 					deps: options.gate,
@@ -533,7 +536,7 @@ export async function releaseExisting(input: {
 	const { mode, proposer } = modeFor(proj, args, input.branchChannel);
 	if (mode.kind !== "propose") info(`${kind === "rollback" ? "rolling back" : "promoting"} ${input.summary}`);
 	// The pre-publish gate, before anything is proposed or published (prod promotes: always; rollbacks: --test).
-	const test = await gateRelease({ proj, kind, branch, branchChannel: input.branchChannel, artifact: input.artifact, test: testFlag, skipTest, via: kind, by: input.by });
+	const test = await gateRelease({ proj, kind, branch, branchChannel: input.branchChannel, artifact: input.artifact, test: testFlag, skipTest, classicTest: flagBool(args, "classic-test"), via: kind, by: input.by });
 	const outcome = await finishRelease({
 		proj,
 		mode,
@@ -701,6 +704,7 @@ export async function approveCommand(args: ParsedArgs) {
 		keyPaths: signingKeyPaths(proj, args),
 		test: flagBool(args, "test"),
 		skipTest,
+		classicTest: flagBool(args, "classic-test"),
 		rollout,
 	});
 	if (!result) return;
