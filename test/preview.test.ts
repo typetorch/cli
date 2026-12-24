@@ -383,7 +383,7 @@ describe("swap mode: another branch through the kernel's rehearsal box", () => {
 		const b = generateSigningKey();
 		return { main: parseSigningKey(a.seed), fallback: parseSigningKey(b.seed) };
 	};
-	const swapService = (fake: ReturnType<typeof fakeGameServers>, heads: Record<string, typeof DEV> = { dev: DEV }, signer: () => ReturnType<typeof keys> = keys) => {
+	const swapService = (fake: ReturnType<typeof fakeGameServers>, heads: Record<string, { assetId: number; artifactId?: string; seq?: number; channel?: string }> = { dev: DEV }, signer: () => ReturnType<typeof keys> = keys) => {
 		const proj = project();
 		const stateDir = mkdtempSync(join(tmpdir(), "tt-preview-state-"));
 		return { svc: new PreviewService({ proj, gs: fake.gs, stateDir, sleep: async () => {}, swap: { head: (b) => heads[b], signer, nonce: () => "nonce-12345678", now: () => Date.parse("2026-12-24T20:00:00Z") } }), stateDir };
@@ -420,6 +420,16 @@ describe("swap mode: another branch through the kernel's rehearsal box", () => {
 			throw new Error("no key file at ~/.config/typetorch/keys/42.key");
 		});
 		await expect(noKeys.svc.start("dev", { keepMinutes: 5, owner: "cli" })).rejects.toThrow("can't sign one: no key file");
+		const devChannel = swapService(fake, { dev: { ...DEV, channel: "dev" } });
+		await expect(devChannel.svc.start("dev", { keepMinutes: 5, owner: "cli" })).rejects.toThrow("is dev-channel, and the place's kernel (0.5.11) swaps a preview server only to prod-channel builds");
 		expect(fake.calls).toEqual([]);
+	});
+
+	test("the kernel says it swapped but runs another build: refused, server stopped, no record", async () => {
+		const fake = fakeGameServers({ uuidJobs: true, viewAfter: VIEW });
+		const { svc, stateDir } = swapService(fake);
+		await expect(svc.start("dev", { keepMinutes: 5, owner: "cli" })).rejects.toThrow(`not ${DEV.artifactId}`);
+		expect(fake.running.size).toBe(0);
+		expect(readPreviews(stateDir)).toEqual([]);
 	});
 });

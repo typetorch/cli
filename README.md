@@ -1098,9 +1098,10 @@ preview runs exactly the live head (artifact, kernel commit and place version ar
 (kernel 0.5.11+): the CLI signs a ticket with the place's prod keys (the key files, as for a prod deploy) for this
 server's JobId, the build it runs and the branch's live head (this machine's deployments log), and the kernel's
 rehearsal box swaps the server to that head the real way. The server keeps the default branch's name and rules, so
-on a prod-channel default branch the kernel takes **only prod-channel builds**: a dev-channel branch is refused with
-the kernel's reason, and the server is stopped (that needs a kernel change). No live build or no key files: refused
-before a server starts. Loading a branch with a stub kernel inside a task doesn't work there (a task can't `require`
+on a prod-channel default branch the kernel takes **only prod-channel builds**: a dev-channel branch is refused
+before a server starts (that needs a kernel change; if one slips through, the kernel refuses it and the server is
+stopped). A deploy or rollback of the default branch switches a swapped server back, and after the ticket's 14 min
+the kernel stops counting the branch's build. No live build or no key files: refused before a server starts. Loading a branch with a stub kernel inside a task doesn't work there (a task can't `require`
 the modules it loads).
 
 **Safety.** Off unless the place's typetorch.json has `"preview": { "enabled": true }`: a Team Test server uses the

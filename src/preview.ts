@@ -465,7 +465,7 @@ export interface BootInfo {
 
 /** Where "swap" mode gets a branch's build and the keys to sign its ticket (commands/preview.ts: the deployments log, the key files). */
 export interface SwapSource {
-	head(branch: string): { assetId: number; artifactId?: string; seq?: number } | undefined;
+	head(branch: string): { assetId: number; artifactId?: string; seq?: number; channel?: string } | undefined;
 	/** The place's prod keys; throws with why when this machine has none. */
 	signer(): DualSigner;
 	nonce?: () => string;
@@ -573,7 +573,7 @@ export class PreviewService {
 		const signer = source.signer();
 		const nonce = source.nonce?.() ?? `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 13)}`;
 		const ticket = signTicket(signer, server.jobId, from, head.assetId, nonce, source.now?.() ?? Date.now());
-		const task = await this.o.gs.runTask(server, swapScript(nonce, ticket, head), 200);
+		const task = await this.o.gs.runTask(server, swapScript(nonce, ticket, head), 220);
 		if (!taskSucceeded(task)) throw new PreviewError(`the swap task failed: ${task.error?.message ?? task.state}`);
 		const raw = typeof task.results[0] === "string" ? JSON.parse(task.results[0] as string) : (task.results[0] as any);
 		if (raw?.stage !== "done") {
@@ -590,7 +590,7 @@ export class PreviewService {
 		}
 		return {
 			mode: "swap",
-			label: `the place's kernel swapped this server to ${branch}'s live build ${active.artifactId}${head.seq !== undefined ? ` (#${head.seq})` : ""} with a signed ticket, in ${Number(raw.seconds ?? 0).toFixed(2)} s (the server keeps the ${running.branch ?? "default"} branch's name and rules)`,
+			label: `the place's kernel swapped this server to ${branch}'s live build ${active.artifactId}${head.seq !== undefined ? ` (#${head.seq})` : ""} (this machine's last deploy of it) with a signed ticket, in ${Number(raw.seconds ?? 0).toFixed(2)} s. The server keeps the ${running.branch ?? "default"} branch's name and rules: a deploy or rollback of that branch switches it back, and after the ticket's 14 min the kernel stops counting ${branch}'s build`,
 			view: after,
 			artifactId: active.artifactId,
 			assetId: head.assetId,
@@ -605,7 +605,16 @@ export class PreviewService {
 		const fallback = this.o.proj.config.defaultBranch;
 		if (branch === fallback) return undefined;
 		if (this.o.swap) {
-			if (!this.o.swap.head(branch)) return `${branch} has no live build to preview (no deploy of it in this game's deployments log)`;
+			const head = this.o.swap.head(branch);
+			if (!head) return `${branch} has no live build to preview (no deploy of it in this machine's deployments log)`;
+			// Kernel 0.5.11 swaps under the server's own (default, prod) branch and mounts only prod-channel builds, so
+			// a dev-channel head would start a server just to be refused. The kernel still checks it.
+			if (head.channel !== undefined && head.channel !== "prod") {
+				return (
+					`${branch}'s live build ${head.artifactId ?? head.assetId} is ${head.channel}-channel, and the place's kernel (0.5.11) swaps a preview ` +
+					`server only to prod-channel builds (it keeps the server's own ${fallback} branch and its rules); previewing a dev-channel branch needs a kernel change`
+				);
+			}
 			try {
 				this.o.swap.signer();
 			} catch (error) {
