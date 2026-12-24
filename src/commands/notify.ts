@@ -66,8 +66,8 @@ typetorch notify resume [<kind>]
   push        typetorch.json "notifications" (kinds, caps) to the backend, checked first with the same rules it uses
   templates   each kind's "text" (copy-ready), its {placeholders} and whether it has its "template" id yet, the Creator
               Dashboard link and the steps: paste each text there once (Engagement -> Notifications; or declare it in
-              typetorch.json "infra.notifications" and run \`typetorch infra apply\`, which uses Roblox's Experimental
-              notification-string API) and give the message id back with
+              typetorch.json "infra.notifications" and try \`typetorch infra apply\`: Roblox's Experimental
+              notification-string API, marked first-party only, creating with an API key untested) and give the message id back with
   templates set <kind> <message_id>   writes notifications.kinds.<kind>.template into typetorch.json (only that value
               changes in the file); then \`typetorch notify push\`
   status      what the backend has: on / paused, dry run, rate, keys (set or not, never shown), the queue, the last

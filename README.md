@@ -870,7 +870,9 @@ products, game passes, badges, localization entries and notification strings. Th
   Notification strings are archived and localization entries deleted.
 - Branches: a price override is a separate product or pass (`"coins_100@dev"` in the lockfile), created by
   `--branch dev`. A dev price experiment never changes what prod players pay.
-- It never spends Robux. A badge beyond the universe's free daily quota is blocked (create it in Creator Hub).
+- It never spends Robux. A badge beyond the universe's free daily quota is blocked (create it in Creator Hub). Each
+  create sends `expectedCost: 0`, which Roblox rejects rather than charging. This is covered by tests; no badge has
+  been created live yet.
 - Localization: plan doesn't look up the game's table when the lockfile has no `tableId` yet, because Roblox's lookup
   creates the table if it's missing. A translation into a language the experience doesn't offer is refused
   (`LocalizationTargetNotSupported`): add the language in Creator Hub first.
