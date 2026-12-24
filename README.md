@@ -879,12 +879,14 @@ versions without a restart (the framework's `hotAsset`). Guide: [Hot assets](htt
   - `--to <n> <key>` finds version `n` of the key's asset in the current lockfile or any committed one (last 200
     commits). Only when none recorded it does the CLI call Roblox: `POST /assets/v1/assets/{id}/versions:rollback`
     (Beta, `asset:write`) makes version `n` the asset's latest (Roblox's newest version must be the one the lockfile
-    pins, else it refuses: sync first), and a Luau Execution task reads that version's assetVersionId and
+    pins, else it refuses: sync first; a run whose resolve failed is finished by running it again, without a second
+    rollback), and a Luau Execution task reads that version's assetVersionId and
     `TypeTorchAssetHash` (Open Cloud has no lookup from a version number to the assetVersionId `LoadAssetVersion`
     needs). Version 1 (the sync's placeholder) is refused.
   - A per-key rollback writes **place version 0**: the place's own copies no longer match every entry, and new servers
-    would otherwise adopt the place's (newer) copy of a rolled-back key. So new servers load every hot asset from its
-    pinned version, as after a Studio export (the upload path; see
+    would otherwise adopt the place's (newer) copy of a rolled-back key. New servers then adopt a place copy only when
+    its `TypeTorchAssetHash` matches its entry (published places carry none), so they load the hot assets from their
+    pinned versions, as after a Studio export (the upload path; see
     [the 2026-10-13 incident](docs/incidents/2026-10-13-backup-refresh-hot-assets.md)); running servers swap only the
     rolled-back keys. The backup's `HotAssetsPlaceVersion` vouch never matches version 0.
   - The place still holds the newer copies, so the next `typetorch assets sync` uploads them again: revert them in the

@@ -516,7 +516,8 @@ typetorch assets types [--out <file>]
     --to <n>      the key's version n, from any committed lockfile; when none recorded it, Roblox's versions:rollback
                   (Beta, asset:write) makes it the latest version and a resolve task reads its assetVersionId
     A per-key rollback records place version 0 (the place's copies no longer match every entry: new servers load
-    every key). The next sync uploads the place's copies again: fix the place first.
+    every key whose place copy carries no matching hash). The next sync uploads the place's copies again: fix the
+    place first.
   list    the lockfile
   types   writes src/shared/assets.gen.ts (or --out): HOT_ASSETS (key -> class) and the HotAssetKey type, from the
           lockfile; sync refreshes it once it exists

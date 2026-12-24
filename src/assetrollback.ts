@@ -42,7 +42,12 @@ export function lockHistory(root: string, limit = 200): { rev: string; lock: Ass
 	if (!log) return [];
 	const out: { rev: string; lock: AssetsLock }[] = [];
 	for (const rev of log.split("\n").filter(Boolean)) {
-		const { lock } = lockAtRev(root, rev);
+		const text = query(["git", "show", `${rev}:./${ASSETS_LOCK_FILE}`], root, false);
+		let raw: unknown;
+		try {
+			raw = text === undefined ? undefined : JSON.parse(text);
+		} catch {}
+		const { lock } = validateAssetsLock(raw);
 		if (lock) out.push({ rev, lock });
 	}
 	return out;

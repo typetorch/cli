@@ -96,6 +96,7 @@ function mockRoblox(options: { newest: number; rollbackStatus?: number; served?:
 			if (options.rollbackStatus) return json(options.rollbackStatus, { message: "Scope not authorized" });
 			return json(200, { path: `assets/700/versions/${options.newN ?? options.newest + 1}`, moderationResult: { moderationState: "Approved" }, published: true });
 		}
+		if (method === "GET" && url.pathname === "/assets/v1/assets/700") return json(200, { moderationResult: { moderationState: "Approved" } });
 		if (method === "POST" && url.pathname === "/cloud/v2/universes/42/places/2/luau-execution-session-tasks") {
 			scripts.push(call.json.script);
 			const row = { key: "ui/shop", id: "700", tries: 2, ...(options.served ?? { ver: "53", hash: V2.hash }) };
@@ -229,6 +230,21 @@ describe("typetorch assets rollback --to <n> through versions:rollback", () => {
 		mockRoblox({ newest: 3, served: { ver: "51", hash: V3.hash, error: "Roblox still serves the version from before the rollback" } });
 		await expect(run(root, ["ui/shop", "--to", "2"])).rejects.toThrow("still serves the version from before");
 		expect(readFileSync(join(root, ASSETS_LOCK_FILE), "utf8")).toBe(before);
+	});
+
+	test("a failed resolve after the rollback: running it again resolves without a second versions:rollback", async () => {
+		const { root } = gameRepo([lockOf(57, V3)]);
+		mockRoblox({ newest: 3, served: { error: "GetLatestAssetVersionAsync: HTTP 500" } });
+		await expect(run(root, ["ui/shop", "--to", "2"])).rejects.toThrow("again in a minute");
+		expect(readAssetsLock(root)).toEqual(lockOf(57, V3));
+		// Roblox's newest is now the rollback (v4); another --to still refuses
+		mockRoblox({ newest: 4 });
+		await expect(run(root, ["ui/shop", "--to", "5"])).rejects.toThrow("newest version of asset 700 is 4");
+		const { calls } = mockRoblox({ newest: 4 });
+		const json = await run(root, ["ui/shop", "--to", "2"]);
+		expect(calls.filter((c) => c.path.endsWith("versions:rollback"))).toEqual([]);
+		expect(json.rolledBack[0]).toMatchObject({ to: { n: 4, ver: 53, hash: V2.hash } });
+		expect(readAssetsLock(root)!.assets["ui/shop"]).toEqual({ ...SHOP, ver: 53, n: 4, hash: V2.hash });
 	});
 
 	test("a refused rollback names asset:write", async () => {
