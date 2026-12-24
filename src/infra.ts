@@ -20,7 +20,7 @@
  *   notification strings  GET /notifications/v1/developer-configuration/experience-notifications-list,
  *             POST .../create-notification, .../update-notification, .../archive-notification
  *             (universe.notification-string:read/write; Experimental, marked first-party OAuth only in the spec, but
- *             the list answers an API key)
+ *             list and create both work with an API key: proven on the test universe 2026-12-24)
  *
  * What no API does, so infra never claims it: delete a developer product or game pass (prune takes it off sale), delete
  * a badge (prune disables it), configure matchmaking (every config route is first-party OAuth only). A badge past the
