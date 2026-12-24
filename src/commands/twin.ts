@@ -45,7 +45,7 @@ typetorch twin --from-file <file> [--keep <min>] [--run <file.luau>]...
      another terminal (places with "preview": { "enabled": true }), and it is stopped after <min> minutes without an
      exec (at most ${TWIN_KEEP_HARD_MINUTES} in all), on Ctrl+C or on \`typetorch preview stop\`. The server is always stopped, also
      on a failure.
-  --save <file>     keep the snapshot there (0600); otherwise it lives in the state dir only while the command runs
+  --save <file>     keep the snapshot there (0600); otherwise it is only in memory
   --from-file <f>   restore a saved snapshot instead of capturing (no <jobId>)
   --capture-only    capture and save (needs --save); no Team Test server
   The snapshot holds PLAYER DATA (whatever the persist store and the hooks hold): keep --save files private and

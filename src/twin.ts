@@ -9,8 +9,8 @@
  *      SerializeValues and zstd-compresses each part into one TTW1 container and holds it in memory (10 minutes, until
  *      read). The task then reads it back in 1 MiB base64 chunks ("twinRead"), up to TASK_DATA_CHARS per task (a task's
  *      results are at most 4 MB); more tasks read the rest.
- *   2. The container lands in a 0600 file under the state dir (removed when the command ends unless --save) and its
- *      header is checked here: same place, a build to run, the parts.
+ *   2. The container stays in memory (a 0600 file only with --save) and its header is checked here: same place, a
+ *      build to run, the parts.
  *   3. RESTORE on a new TEAM_TEST server on the snapshot's place version (GameServers.withServer: always stopped, on
  *      Ctrl+C too): wait for the kernel (0.5.13: the box says Twin = 1), "twinBegin" with a restore ticket (this new
  *      JobId, the build, the container's SHA-256 and base64 length), "twinPut" the chunks (tasks of at most
