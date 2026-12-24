@@ -119,6 +119,7 @@ export function describeProposal(state: ProposalState, head: LiveHead | undefine
 	if (a.bytes !== undefined || a.builtAt) lines.push(`  payload    ${a.bytes !== undefined ? `${(a.bytes / 1024).toFixed(1)} KB` : "?"}${a.builtAt ? `  built ${a.builtAt.replace("T", " ").slice(0, 19)} UTC` : ""}`);
 	lines.push(`  proposed   by ${p.proposedBy} (${p.by}), ${age(p.at, now)} ago; expires in ${age(new Date(now).toISOString(), Date.parse(p.expiresAt))}`);
 	if (p.message) lines.push(`  message    ${p.message}`);
+	if (p.hotfixDraft !== undefined) lines.push(yellow(`  hotfix     drafted by a coding agent from hotfix draft ${p.hotfixDraft} (typetorch hotfix show ${p.hotfixDraft}): read the diff before you approve`));
 	for (const change of p.changes ?? []) lines.push(`  change     ${change}`);
 	const live = head ? `${head.artifactId} (asset ${head.assetId}, #${head.seq})` : "nothing yet";
 	lines.push(`  replaces   ${live}`);
@@ -333,6 +334,8 @@ export interface ReleaseRequest {
 	test?: TestSummary;
 	/** Dev-channel rollout % (`--rollout`). */
 	rollout?: number;
+	/** The backend hotfix draft this deploy came from (`typetorch hotfix draft`: --hotfix-draft <id>). */
+	hotfixDraft?: number;
 	/** The live branch head the command read (compare-and-set, release.ts); undefined: not read. */
 	expected?: ExpectedHead | null;
 	/** A one-way deploy (floor.ts). */
@@ -360,6 +363,7 @@ export function propose(proj: Project, request: ReleaseRequest, proposer: Propos
 		...(request.from ? { from: { artifactId: request.from.artifactId, assetId: request.from.assetId, seq: request.from.seq } } : {}),
 		...(request.test ? { test: request.test } : {}),
 		...(request.rollout !== undefined ? { rollout: request.rollout } : {}),
+		...(request.hotfixDraft !== undefined ? { hotfixDraft: request.hotfixDraft } : {}),
 		...(request.expected !== undefined ? { expected: request.expected } : {}),
 		...(request.oneWay ? { oneWay: request.oneWay } : {}),
 		...(request.forceData ? { forceData: true } : {}),
