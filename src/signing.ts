@@ -158,8 +158,9 @@ export function canonicalRehearsalString(fields: RehearsalFields): string {
 	if (!/^[A-Za-z0-9-]{8,64}$/.test(fields.n)) throw new SigningError("n must be 8-64 letters, digits or dashes");
 	const base = [fields.j, decimal("f", fields.f), decimal("t", fields.t), decimal("x", fields.x), fields.n];
 	if (fields.b === undefined) return [REHEARSAL_CANONICAL_VERSION, ...base].join("\n");
-	// The kernel's branch rule (1-64 characters, no control characters).
-	if (!/^[^\x00-\x1f\x7f]{1,64}$/.test(fields.b)) throw new SigningError(`not a branch name: ${JSON.stringify(fields.b)}`);
+	// The kernel's branch rule: 1-64 bytes (Luau's # counts UTF-8 bytes), no control characters.
+	const bytes = Buffer.byteLength(fields.b, "utf8");
+	if (bytes < 1 || bytes > 64 || /[\x00-\x1f\x7f]/.test(fields.b)) throw new SigningError(`not a branch name: ${JSON.stringify(fields.b)}`);
 	return [REHEARSAL_BRANCH_CANONICAL_VERSION, ...base, fields.b].join("\n");
 }
 

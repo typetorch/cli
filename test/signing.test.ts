@@ -262,7 +262,7 @@ describe("rehearsal tickets with a branch (tt1rehearsal2)", () => {
 		});
 	});
 	test("b follows the kernel's branch rule", () => {
-		for (const bad of ["", "a".repeat(65), "de\nv", "de\tv", "x\u007f"]) expect(() => canonicalRehearsalString({ ...plain, b: bad })).toThrow("not a branch name");
+		for (const bad of ["", "a".repeat(65), "é".repeat(33), "de\nv", "de\tv", "x\u007f"]) expect(() => canonicalRehearsalString({ ...plain, b: bad })).toThrow("not a branch name");
 		expect(canonicalRehearsalString({ ...plain, b: "feature/x-1" })).toEndWith("\nfeature/x-1");
 	});
 });
