@@ -5,8 +5,8 @@
  *
  * What it does, on the place's latest published version (what live servers run):
  *   1. start a TEAM_TEST server there (never TEAM_CREATE: see gameservers.ts);
- *   2. task "prepare": wait for the place's kernel to boot and expose its rehearsal hook (below); report the kernel;
- *   3. task "rehearse", through the hook only (the kernel's real swap path):
+ *   2. task "prepare": wait for the place's kernel to boot and open its rehearsal box (below); report the kernel;
+ *   3. task "rehearse", through the box only (the kernel's real swap path), after the kernel accepts a signed ticket:
  *      - make sure the server runs the FROM artifact (the branch's live head: what live servers run now);
  *      - put a known value in the kernel's persist store; run it for a moment (errors here are the live build's: warnings);
  *      - swap to the candidate (timed), run it for `seconds` collecting every error (failures), check the persist value
@@ -17,22 +17,31 @@
  * Fallback happens only BEFORE the rehearsal starts (probe refused, no live head to swap from, the server can't be
  * created, the place's kernel has no hook). Once it has started, a failure is a failure, never a classic pass.
  *
- * The kernel's rehearsal hook (protocol v1): `ServerStorage.TypeTorchRehearsal`, a BindableFunction (server only; never
- * replicated), `Invoke(action, args)` -> table:
- *   "status"                          -> { v = 1, kernel, branch, generation?, artifactId?, assetId?, stopDeadline, readyTimeout }
- *   "swap", { assetId, artifactId, requireChannel? } -> the kernel's swap report { ok, error?, seconds?, generation? }
- *   "persistSet", { key, value }      -> { ok }      (the kernel's persist store, the one generations hand over)
- *   "persistGet", { key }             -> { ok, value }
- *   "stop"                            -> { ok, seconds?, error? } (the current generation's real stop, hard stop included)
- * The kernel creates it only where it can't be reached on live public servers (see the kernel's Rehearsal.luau).
+ * The kernel's rehearsal box (protocol 2, kernel 0.5.11): `ServerStorage.TypeTorchRehearsal`, a Configuration the kernel
+ * creates on non-public servers only (a Team Test server reads as reserved). Game Server API task threads are sandboxed:
+ * they can't require the kernel's modules or invoke a BindableFunction (live 2026-12-24), but they can set attributes.
+ * So a task writes the JSON attribute `Request` ({ id, action, args }) and polls `Reply` for the same id:
+ *   "status"                       -> { v = 2, kernel, branch, generation?, artifactId?, assetId? (string), stopDeadline, busy, active }
+ *   "begin", { ticket }            -> { ok, error? }: the ticket (signing.ts RehearsalFields + sig/sigF, signed with the
+ *                                     place's prod keys) binds this server's JobId, the live build, the candidate, an
+ *                                     expiry and a nonce. Nothing below runs without it; the server's fleet, error and
+ *                                     bundle reporting go off and workspace.TypeTorchTest is set.
+ *   "swap", { assetId, artifactId } -> the kernel's real swap ({ ok, error?, seconds?, generation? }); only to the
+ *                                     ticket's two builds
+ *   "persistSet" / "persistGet"    -> the kernel's persist store (the one generations hand over)
+ *   "stop"                         -> the current generation's real stop ({ ok, seconds?, error? })
+ * Requests are built here as JSON text (asset ids exact); the task only adds the id. Replies carry asset ids as strings.
  */
 import { group, type GateInput, type GateVerdict, GateError } from "./cloudtest.ts";
 import type { GameServer, GameServers, GameServerTask } from "./gameservers.ts";
 import { taskSucceeded } from "./gameservers.ts";
 import { debug } from "./log.ts";
+import { type DualSigner, signRehearsalDual } from "./signing.ts";
 
 export const REHEARSAL_HOOK = "TypeTorchRehearsal";
-export const REHEARSAL_PROTOCOL = 1;
+export const REHEARSAL_PROTOCOL = 2;
+/** How far ahead a rehearsal ticket expires (the kernel takes at most 15 min). */
+export const TICKET_SECONDS = 14 * 60;
 /** How long the prepare task waits for the kernel's hook after the server starts. */
 export const HOOK_WAIT_SECONDS = 60;
 
@@ -72,6 +81,10 @@ export interface RehearsalRaw {
 	errorCount: number;
 	output: string[];
 	from?: { artifactId?: string; assetId?: number; loaded?: boolean; loadSeconds?: number };
+	/** The kernel accepted the ticket. */
+	begun?: boolean;
+	/** The build the kernel ran at the end of the run phase (the candidate, unless the kernel rolled it back). */
+	ranAtEnd?: string;
 	swap?: { ok: boolean; seconds?: number; kernelSeconds?: number; error?: string; generation?: string };
 	persist?: { ok: boolean; seen?: string };
 	stop?: { ok: boolean; seconds?: number; error?: string };
@@ -89,17 +102,47 @@ function embed(script: string, config: unknown): string {
 }
 
 export function prepareScript(waitSeconds = HOOK_WAIT_SECONDS): string {
-	return embed(PREPARE_SCRIPT, { wait: waitSeconds, hook: REHEARSAL_HOOK });
+	return embed(PREPARE_SCRIPT, { wait: waitSeconds, hook: REHEARSAL_HOOK, status: requestBody("status") });
 }
 
-export function rehearseScript(input: GateInput, from: RehearsalFrom, nonce: string): string {
+/** A request's JSON text without its id: `{"action":...,"args":...}` (the task prepends the id). */
+function requestBody(action: string, args: Record<string, unknown> = {}): string {
+	return JSON.stringify({ action, args });
+}
+
+export interface RehearsalTicket {
+	j: string;
+	f: number;
+	t: number;
+	x: number;
+	n: string;
+	sig: string;
+	sigF: string;
+}
+
+/** A ticket for this server and these two builds, signed with the place's prod keys. */
+export function signTicket(signer: DualSigner, jobId: string, from: number, to: number, nonce: string, now = Date.now()): RehearsalTicket {
+	const fields = { j: jobId, f: from, t: to, x: Math.floor(now / 1000) + TICKET_SECONDS, n: nonce };
+	return { ...fields, ...signRehearsalDual(signer, fields) };
+}
+
+export function rehearseScript(input: GateInput, from: RehearsalFrom, nonce: string, ticket: RehearsalTicket): string {
 	return embed(REHEARSE_SCRIPT, {
 		hook: REHEARSAL_HOOK,
-		from: { assetId: from.assetId, artifactId: from.artifactId ?? null },
-		to: { assetId: input.assetId, artifactId: input.artifactId ?? null },
-		requireChannel: input.requireChannel ?? null,
+		idPrefix: nonce,
+		from: { assetId: String(from.assetId), artifactId: from.artifactId ?? null },
+		to: { assetId: String(input.assetId), artifactId: input.artifactId ?? null },
 		seconds: input.seconds,
 		nonce,
+		requests: {
+			status: requestBody("status"),
+			begin: requestBody("begin", { ticket }),
+			swapFrom: requestBody("swap", { assetId: String(from.assetId), artifactId: from.artifactId ?? null }),
+			swapTo: requestBody("swap", { assetId: String(input.assetId), artifactId: input.artifactId ?? null }),
+			persistSet: requestBody("persistSet", { key: "rehearsal", value: nonce }),
+			persistGet: requestBody("persistGet", { key: "rehearsal" }),
+			stop: requestBody("stop"),
+		},
 	});
 }
 
@@ -127,21 +170,37 @@ local function tooOld(version)
 	a, b, c = tonumber(a), tonumber(b), tonumber(c)
 	return a == 0 and (b < 5 or (b == 5 and c < 11))
 end
+-- One request to the kernel's box: Request = {"id":..,<body>}, then poll Reply for the same id.
+local seq = 0
+local function call(box, body, timeout)
+	seq += 1
+	local id = tostring(CONFIG.idPrefix or "prep") .. "-" .. seq
+	box:SetAttribute("Request", '{"id":' .. HttpService:JSONEncode(id) .. "," .. string.sub(body, 2))
+	local deadline = os.clock() + timeout
+	while os.clock() < deadline do
+		local raw = box:GetAttribute("Reply")
+		if typeof(raw) == "string" then
+			local ok, reply = pcall(HttpService.JSONDecode, HttpService, raw)
+			if ok and typeof(reply) == "table" and reply.id == id then
+				return reply
+			end
+		end
+		task.wait(0.05)
+	end
+	return { ok = false, error = "no reply within " .. timeout .. " s" }
+end
 local started = os.clock()
 while os.clock() - started < CONFIG.wait do
 	out.kernel = out.kernel or kernelVersion()
-	-- 0.5.11+ kernels say at load whether this server gets the hook (false: never, so don't wait).
-	local flag = ServerStorage:GetAttribute(CONFIG.hook)
-	if flag == false or (out.kernel and tooOld(out.kernel)) then
-		out.off = flag == false or nil
+	if out.kernel and tooOld(out.kernel) then
 		break
 	end
-	local hook = ServerStorage:FindFirstChild(CONFIG.hook)
-	if hook and hook:IsA("BindableFunction") then
+	local box = ServerStorage:FindFirstChild(CONFIG.hook)
+	if box and box:IsA("Configuration") then
 		out.hookSeen = true
-		local ok, status = pcall(hook.Invoke, hook, "status")
+		local status = call(box, CONFIG.status, 10)
 		-- Ready once the boot swap is done: a generation runs and no swap is in progress.
-		if ok and typeof(status) == "table" and status.generation ~= nil and not status.busy then
+		if status.ok and status.generation ~= nil and not status.busy then
 			out.hook = true
 			out.protocol = status.v
 			out.kernel = status.kernel or out.kernel
@@ -166,7 +225,7 @@ local ScriptContext = game:GetService("ScriptContext")
 local ServerStorage = game:GetService("ServerStorage")
 local Stats = game:GetService("Stats")
 local CONFIG = HttpService:JSONDecode([==[__CONFIG__]==])
-local hook = ServerStorage:FindFirstChild(CONFIG.hook)
+local box = ServerStorage:FindFirstChild(CONFIG.hook)
 local started = os.clock()
 local r = { events = {}, warnings = {}, errorCount = 0, output = {}, leaks = {}, leakCount = 0, memory = {} }
 local phase = "baseline"
@@ -196,15 +255,27 @@ LogService.MessageOut:Connect(function(message, kind)
 		end
 	end
 end)
-local function call(action, args)
-	local ok, value = pcall(hook.Invoke, hook, action, args)
-	if not ok then
-		return { ok = false, error = tostring(value) }
+-- One request to the kernel's box: Request = {"id":..,<body>}, then poll Reply for the same id.
+local seq = 0
+local function request(box, body, timeout)
+	seq += 1
+	local id = tostring(CONFIG.idPrefix or "prep") .. "-" .. seq
+	box:SetAttribute("Request", '{"id":' .. HttpService:JSONEncode(id) .. "," .. string.sub(body, 2))
+	local deadline = os.clock() + timeout
+	while os.clock() < deadline do
+		local raw = box:GetAttribute("Reply")
+		if typeof(raw) == "string" then
+			local ok, reply = pcall(HttpService.JSONDecode, HttpService, raw)
+			if ok and typeof(reply) == "table" and reply.id == id then
+				return reply
+			end
+		end
+		task.wait(0.05)
 	end
-	if typeof(value) ~= "table" then
-		return { ok = false, error = action .. " returned " .. typeof(value) }
-	end
-	return value
+	return { ok = false, error = "no reply within " .. timeout .. " s" }
+end
+local function call(name, timeout)
+	return request(box, CONFIG.requests[name], timeout or 30)
 end
 local function memory()
 	return Stats:GetTotalMemoryUsageMb(), gcinfo() / 1024
@@ -215,24 +286,31 @@ local function finish(fatal)
 	r.seconds = os.clock() - started
 	return HttpService:JSONEncode(r)
 end
-if not hook then
-	return finish("the kernel's rehearsal hook is gone")
+if not box then
+	return finish("the kernel's rehearsal box is gone")
 end
 
--- 1. The live build first (what live servers run now).
+-- 0. The signed ticket: this server, these two builds.
 phase = "from"
+local begun = call("begin")
+if not begun.ok then
+	return finish("the kernel refused the rehearsal ticket: " .. tostring(begun.error))
+end
+r.begun = true
+
+-- 1. The live build first (what live servers run now).
 local status = call("status")
-r.from = { artifactId = CONFIG.from.artifactId, assetId = CONFIG.from.assetId, loaded = status.assetId == CONFIG.from.assetId }
+r.from = { artifactId = CONFIG.from.artifactId, assetId = tonumber(CONFIG.from.assetId), loaded = status.assetId == CONFIG.from.assetId }
 if not r.from.loaded then
 	local t0 = os.clock()
-	local report = call("swap", { assetId = CONFIG.from.assetId, artifactId = CONFIG.from.artifactId })
+	local report = call("swapFrom", 120)
 	r.from.loadSeconds = os.clock() - t0
 	if not report.ok then
 		return finish("the live build " .. tostring(CONFIG.from.artifactId or CONFIG.from.assetId) .. " didn't load: " .. tostring(report.error))
 	end
 	r.from.loaded = true
 end
-local set = call("persistSet", { key = "rehearsal", value = CONFIG.nonce })
+local set = call("persistSet")
 if not set.ok then
 	return finish("persistSet failed: " .. tostring(set.error))
 end
@@ -256,7 +334,7 @@ end
 r.memory.before, r.memory.luaBefore = memory()
 phase = "swap"
 local t0 = os.clock()
-local report = call("swap", { assetId = CONFIG.to.assetId, artifactId = CONFIG.to.artifactId, requireChannel = CONFIG.requireChannel })
+local report = call("swapTo", 120)
 r.swap = { ok = report.ok == true, seconds = os.clock() - t0, kernelSeconds = report.seconds, error = report.error and clip(report.error, 1000) or nil, generation = report.generation }
 if not report.ok then
 	return finish("the swap to " .. tostring(CONFIG.to.artifactId or CONFIG.to.assetId) .. " failed: " .. tostring(report.error))
@@ -265,13 +343,16 @@ end
 -- 3. Run the candidate; the persist store must have crossed the swap.
 phase = "run"
 task.wait(CONFIG.seconds)
-local got = call("persistGet", { key = "rehearsal" })
+-- The kernel may have rolled the candidate back on its own (its health check): then it isn't the build running.
+local after = call("status")
+r.ranAtEnd = after.assetId
+local got = call("persistGet")
 r.persist = { ok = got.ok == true and got.value == CONFIG.nonce, seen = got.value ~= nil and clip(got.value, 80) or nil }
 r.memory.afterSwap, r.memory.luaAfterSwap = memory()
 
 -- 4. Stop it the real way, then watch for errors and leftovers.
 phase = "stop"
-local stopped = call("stop")
+local stopped = call("stop", 60)
 r.stop = { ok = stopped.ok == true, seconds = stopped.seconds, error = stopped.error and clip(stopped.error, 1000) or nil }
 tracking = false
 phase = "after-stop"
@@ -349,6 +430,8 @@ export function parseRehearsal(results: unknown[]): RehearsalRaw {
 		warnings: list(r.warnings).map(event),
 		errorCount: num(r.errorCount) ?? 0,
 		output: list(r.output).map(String),
+		...(r.begun === true ? { begun: true } : {}),
+		...(str(r.ranAtEnd) ? { ranAtEnd: r.ranAtEnd } : {}),
 		...(from ? { from: { artifactId: str(from.artifactId), assetId: num(from.assetId), loaded: from.loaded === true, loadSeconds: num(from.loadSeconds) } } : {}),
 		...(swap ? { swap: { ok: swap.ok === true, seconds: num(swap.seconds), kernelSeconds: num(swap.kernelSeconds), error: str(swap.error), generation: str(swap.generation) } } : {}),
 		...(persist ? { persist: { ok: persist.ok === true, seen: str(persist.seen) } } : {}),
@@ -376,7 +459,7 @@ export function parseRehearsal(results: unknown[]): RehearsalRaw {
  * stop), the persist value missing after the swap, a stop that failed or overran `stopDeadline`. Warnings: the live
  * build's own errors before the swap, errors after the stop, leftover instances, game warnings.
  */
-export function judgeRehearsal(raw: RehearsalRaw, stopDeadline = 5): GateVerdict {
+export function judgeRehearsal(raw: RehearsalRaw, stopDeadline = 5, candidateAssetId?: number): GateVerdict {
 	const problems: { phase: string; message: string; trace?: string }[] = [];
 	const warnings: { phase: string; message: string; trace?: string }[] = [];
 	if (raw.fatal) problems.push({ phase: raw.phase ?? "rehearsal", message: raw.fatal });
@@ -387,6 +470,8 @@ export function judgeRehearsal(raw: RehearsalRaw, stopDeadline = 5): GateVerdict
 	}
 	if (raw.errorCount > raw.events.length) problems.push({ phase: "run", message: `${raw.errorCount - raw.events.length} more error(s) not listed` });
 	if (!raw.fatal) {
+		if (candidateAssetId !== undefined && raw.ranAtEnd !== undefined && raw.ranAtEnd !== String(candidateAssetId))
+			problems.push({ phase: "run", message: `the kernel rolled the candidate back during the run (asset ${raw.ranAtEnd} ran at the end, not ${candidateAssetId})` });
 		if (raw.persist && !raw.persist.ok) problems.push({ phase: "persist", message: `the persist store value set before the swap wasn't there after it (saw ${raw.persist.seen ?? "nothing"})` });
 		if (!raw.persist) problems.push({ phase: "persist", message: "the persist handoff wasn't checked" });
 		if (raw.stop && !raw.stop.ok) problems.push({ phase: "stop", message: `the stop failed${raw.stop.error ? `: ${raw.stop.error}` : ""}` });
@@ -417,7 +502,8 @@ export async function rehearse(
 	placeVersion: number | undefined,
 	input: GateInput,
 	from: RehearsalFrom,
-	options: { onWait?: (text: string) => void; onStopError?: (error: Error, server: GameServer) => void; nonce?: string } = {},
+	signer: DualSigner,
+	options: { onWait?: (text: string) => void; onStopError?: (error: Error, server: GameServer) => void; nonce?: string; now?: () => number } = {},
 ): Promise<RehearsalOutcome> {
 	const started = performance.now();
 	let server: GameServer | undefined;
@@ -444,11 +530,11 @@ export async function rehearse(
 				debug(`rehearsal prepare: ${JSON.stringify(prepare)}`);
 				if (!prepare.hook) {
 					const why = prepare.off
-						? "keeps its rehearsal hook off on Team Test servers"
+						? "keeps its rehearsal box off on Team Test servers"
 						: prepare.hookSeen
-							? `has its rehearsal hook, but its boot swap didn't finish within ${HOOK_WAIT_SECONDS} s`
+							? `has its rehearsal box, but its boot swap didn't finish within ${HOOK_WAIT_SECONDS} s`
 							: prepare.kernel
-							? `has no rehearsal hook ready (needs a kernel with ServerStorage.${REHEARSAL_HOOK})`
+							? `has no rehearsal box (needs kernel 0.5.11+, ServerStorage.${REHEARSAL_HOOK})`
 							: `didn't boot within ${HOOK_WAIT_SECONDS} s`;
 					return { kind: "fallback", reason: `the place's kernel${prepare.kernel ? ` ${prepare.kernel}` : ""} ${why}`, prepare } as const;
 				}
@@ -459,10 +545,11 @@ export async function rehearse(
 					return { kind: "fallback", reason: `the place's kernel speaks rehearsal protocol ${prepare.protocol ?? "?"}; this CLI speaks ${REHEARSAL_PROTOCOL}`, prepare } as const;
 				}
 				// From here on it has started: a problem is a failure, never a fallback.
-				const nonce = options.nonce ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+				const nonce = options.nonce ?? `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 13)}`;
 				let task: GameServerTask;
 				try {
-					task = await gs.runTask(s, rehearseScript(input, from, nonce), Math.min(600, 120 + input.seconds));
+					const ticket = signTicket(signer, s.jobId, from.assetId, input.assetId, nonce, options.now?.() ?? Date.now());
+					task = await gs.runTask(s, rehearseScript(input, from, nonce, ticket), Math.min(600, 120 + input.seconds));
 				} catch (error) {
 					const verdict: GateVerdict = { ok: false, problems: [{ phase: "task", message: `the rehearsal task didn't finish: ${(error as Error).message.slice(0, 500)}`, count: 1 }], warnings: [] };
 					return { kind: "ran", verdict, prepare, server: s, placeVersion: s.placeVersion ?? placeVersion, logs: 0, seconds: Math.round(performance.now() - started) / 1000 } as const;
@@ -479,7 +566,7 @@ export async function rehearse(
 					return { kind: "ran", verdict, prepare, server: s, placeVersion: s.placeVersion ?? placeVersion, logs, seconds } as const;
 				}
 				const raw = parseRehearsal(task.results);
-				return { kind: "ran", verdict: judgeRehearsal(raw, prepare.stopDeadline), raw, prepare, server: s, placeVersion: prepare.placeVersion ?? s.placeVersion ?? placeVersion, logs, seconds } as const;
+				return { kind: "ran", verdict: judgeRehearsal(raw, prepare.stopDeadline, input.assetId), raw, prepare, server: s, placeVersion: prepare.placeVersion ?? s.placeVersion ?? placeVersion, logs, seconds } as const;
 			},
 			options.onStopError,
 		);

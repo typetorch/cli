@@ -34,7 +34,9 @@ import { matchDeployment } from "../deployments.ts";
 import { gitInfo } from "../git.ts";
 import { bold, dim, emitJson, formatSeconds, green, info, isJson, isVerbose, red, yellow } from "../log.ts";
 import { branchChannel, branchFromGit, branchNameError, strictest, type Channel } from "../naming.ts";
-import { gameServersCloud, openCloud, project, projectStateDir, withLocal } from "./common.ts";
+import { gameServersCloud, openCloud, project, projectStateDir, signingKeyPaths, withLocal } from "./common.ts";
+import { loadSigner, SigningSetupError, type KeyRole } from "../keyfiles.ts";
+import type { DualSigner } from "../signing.ts";
 
 export const testFlags = {
 	cloud: "boolean",
@@ -162,6 +164,10 @@ export interface GateRunOptions {
 	from?: RehearsalFrom;
 	/** Why there is nothing to swap from (no live head, or the candidate is it). */
 	noFrom?: string;
+	/** The place's prod keys, to sign the rehearsal ticket (kernel 0.5.11 accepts nothing else). */
+	signer?: DualSigner;
+	/** Why there is no signer (no key files on this machine). */
+	noSigner?: string;
 }
 
 export function gateInput(proj: Project, input: { assetId: number; artifactId?: string; branch: string; channel?: Channel; seq?: number; seconds?: number; swap?: boolean }): GateInput {
@@ -178,12 +184,21 @@ export function gateInput(proj: Project, input: { assetId: number; artifactId?: 
 	};
 }
 
-/** What to swap from: the branch's live head (what its live servers run), unless the candidate is that build. */
-export function rehearsalFrom(proj: Project, branch: string, candidateAssetId: number): Pick<GateRunOptions, "from" | "noFrom"> {
+/**
+ * What to swap from: the branch's live head (what its live servers run), unless the candidate is that build; and the
+ * place's prod keys to sign the rehearsal ticket with.
+ */
+export function rehearsalFrom(proj: Project, branch: string, candidateAssetId: number, keyPaths?: Record<KeyRole, string>): Pick<GateRunOptions, "from" | "noFrom" | "signer" | "noSigner"> {
 	const head = withLocal(proj).heads.get(branch);
 	if (!head) return { noFrom: `${branch} has no live build to swap from` };
 	if (head.assetId === candidateAssetId) return { noFrom: `the candidate is already ${branch}'s live build (#${head.seq}), so there is nothing to swap from` };
-	return { from: { assetId: head.assetId, artifactId: head.artifactId, from: `the live head of ${branch} (#${head.seq})` } };
+	const from = { assetId: head.assetId, artifactId: head.artifactId, from: `the live head of ${branch} (#${head.seq})` };
+	try {
+		return { from, signer: loadSigner(proj, keyPaths ?? signingKeyPaths(proj)) };
+	} catch (error) {
+		if (!(error instanceof SigningSetupError)) throw error;
+		return { from, noSigner: `this machine can't sign the rehearsal ticket (${error.message.split(": ")[0].slice(0, 160)})` };
+	}
 }
 
 function runner(proj: Project, deps: TestDeps): (input: GateInput, options: GateRunOptions) => Promise<GateRun> {
@@ -218,6 +233,7 @@ export async function cloudGate(
 	const probe = await gs.probe(place);
 	if (!probe.ok) return classic(probe.reason, true);
 	if (!options.from) return classic(options.noFrom ?? "nothing to swap from", true);
+	if (!options.signer) return classic(options.noSigner ?? "no signing keys on this machine", true);
 	const started = performance.now();
 	let placeVersion: number | undefined;
 	let base: GateRun["base"] = "latest published";
@@ -227,7 +243,7 @@ export async function cloudGate(
 		base = "latest (version list not readable)";
 		warn(`can't list the place's versions (${(error as Error).message.slice(0, 200)}); rehearsing on its current version`);
 	}
-	const outcome = await rehearse(gs, place, placeVersion, input, options.from, {
+	const outcome = await rehearse(gs, place, placeVersion, input, options.from, options.signer, {
 		onWait: io.onWait,
 		onStopError: (error, server) => warn(`couldn't stop Team Test server ${server.jobId} (${error.message.slice(0, 200)}); Roblox stops it after 3 idle minutes`),
 	});
@@ -255,7 +271,7 @@ export async function testCommand(args: ParsedArgs, deps: TestDeps = {}) {
 	const target = resolveTestTarget(proj, args.positionals[0], branchFlag);
 	const input = gateInput(proj, { ...target, seconds, swap: !flagBool(args, "no-swap") });
 	if (!isJson()) info(dim(`testing ${target.artifactId ?? `asset ${target.assetId}`} (${target.from}) as ${input.branch} (${input.channel}-channel) for ${seconds} s...`));
-	const run = await runner(proj, deps)(input, { classicOnly: flagBool(args, "classic-test"), ...rehearsalFrom(proj, input.branch, target.assetId) });
+	const run = await runner(proj, deps)(input, { classicOnly: flagBool(args, "classic-test"), ...(flagBool(args, "classic-test") ? {} : rehearsalFrom(proj, input.branch, target.assetId, signingKeyPaths(proj, args))) });
 	appendTestRecord(projectStateDir(proj), {
 		universeId: proj.config.universeId,
 		assetId: target.assetId,
@@ -284,6 +300,8 @@ export async function testCommand(args: ParsedArgs, deps: TestDeps = {}) {
 
 export interface ReleaseGateInput {
 	proj: Project;
+	/** The signing key files (--key-file / --fallback-key-file), for the rehearsal ticket. */
+	keyPaths?: Record<KeyRole, string>;
 	kind: "deploy" | "promote" | "rollback" | "resign";
 	branch: string;
 	branchChannel: Channel;
@@ -325,7 +343,7 @@ export async function gateRelease(input: ReleaseGateInput): Promise<TestSummary 
 	const gate = gateInput(proj, { assetId: input.artifact.assetId, artifactId: input.artifact.artifactId, branch: input.branch, channel: input.branchChannel });
 	let run: GateRun;
 	try {
-		run = await runner(proj, input.deps ?? {})(gate, { classicOnly: input.classicTest === true, ...rehearsalFrom(proj, input.branch, input.artifact.assetId) });
+		run = await runner(proj, input.deps ?? {})(gate, { classicOnly: input.classicTest === true, ...(input.classicTest === true ? {} : rehearsalFrom(proj, input.branch, input.artifact.assetId, input.keyPaths)) });
 	} catch (error) {
 		if (error instanceof GateError) throw new GateError(`${error.message}. Nothing was published; to publish without the test: --skip-test "<reason>"`);
 		throw error;

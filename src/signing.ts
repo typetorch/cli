@@ -29,6 +29,7 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sig
 
 export const CANONICAL_VERSION = "tt1";
 export const PIN_CANONICAL_VERSION = "tt1pin";
+export const REHEARSAL_CANONICAL_VERSION = "tt1rehearsal";
 /** `r` on a head that `keys rotate` re-signed: same artifact, new seq, no swap. */
 export const RESIGN = "resign";
 
@@ -121,6 +122,27 @@ export function canonicalPinString(fields: PinFields): string {
 		decimal("t", fields.t),
 		fields.unpin === true ? "1" : "",
 	].join("\n");
+}
+
+/** A swap rehearsal ticket (kernel 0.5.11, Signing.rehearsalCanonical): lets one Team Test server swap between two builds. */
+export interface RehearsalFields {
+	/** The server's JobId. */
+	j: string;
+	/** The live build's asset id (the swap's "from"). */
+	f: number;
+	/** The candidate's asset id. */
+	t: number;
+	/** Expiry, unix seconds (the kernel takes at most 15 min ahead). */
+	x: number;
+	/** One-time nonce. */
+	n: string;
+}
+
+/** The exact ticket bytes: "tt1rehearsal\n" .. j .. "\n" .. f .. "\n" .. t .. "\n" .. x .. "\n" .. n */
+export function canonicalRehearsalString(fields: RehearsalFields): string {
+	if (!JOB_ID_PATTERN.test(fields.j)) throw new SigningError(`not a JobId: ${fields.j}`);
+	if (!/^[A-Za-z0-9-]{8,64}$/.test(fields.n)) throw new SigningError("n must be 8-64 letters, digits or dashes");
+	return [REHEARSAL_CANONICAL_VERSION, fields.j, decimal("f", fields.f), decimal("t", fields.t), decimal("x", fields.x), fields.n].join("\n");
 }
 
 function base64Bytes(text: string, what: string): Buffer {
@@ -220,6 +242,11 @@ export function signDual(signer: DualSigner, fields: SignedFields): Signatures {
 
 export function signPinDual(signer: DualSigner, fields: PinFields): Signatures {
 	const text = canonicalPinString(fields);
+	return { sig: signCanonical(signer.main, text), sigF: signCanonical(signer.fallback, text) };
+}
+
+export function signRehearsalDual(signer: DualSigner, fields: RehearsalFields): Signatures {
+	const text = canonicalRehearsalString(fields);
 	return { sig: signCanonical(signer.main, text), sigF: signCanonical(signer.fallback, text) };
 }
 

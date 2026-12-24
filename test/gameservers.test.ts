@@ -10,7 +10,8 @@ import { Settings, useSettings } from "../src/env";
 import { GameServers, parseTask, probeReason, taskSucceeded, type Requester } from "../src/gameservers";
 import { setOutputMode } from "../src/log";
 import type { ApiResponse } from "../src/opencloud";
-import { judgeRehearsal, parseRehearsal, prepareScript, rehearseScript } from "../src/rehearsal";
+import { judgeRehearsal, parseRehearsal, prepareScript, rehearseScript, signTicket, TICKET_SECONDS } from "../src/rehearsal";
+import { canonicalRehearsalString, parseSigningKey, TEST_VECTOR_FALLBACK_SEED, TEST_VECTOR_MAIN_SEED, TEST_VECTOR_PUBLIC_KEYS, verifyCanonical } from "../src/signing";
 
 afterEach(() => {
 	useSettings(undefined);
@@ -147,6 +148,8 @@ describe("GameServers client", () => {
 
 const input: GateInput = { assetId: 222, artifactId: "bbb-222", branch: "prod", channel: "prod", requireChannel: "prod", seconds: 5, swap: true };
 const from = { assetId: 111, artifactId: "aaa-111", from: "the live head of prod (#5)" };
+/** The public test vector keys (never used for a real place). */
+const signer = { main: parseSigningKey(TEST_VECTOR_MAIN_SEED), fallback: parseSigningKey(TEST_VECTOR_FALLBACK_SEED) };
 
 /** A classic gate client that records whether it ran. */
 function classicClient(): GateClient & { ran: number } {
@@ -193,14 +196,14 @@ function rehearsalCloud(prepare: unknown, rehearsal: string, options: { probe?: 
 	});
 }
 
-const hookPrepare = { hook: true, protocol: 1, kernel: "0.9.0", branch: "prod", assetId: 111, isStudio: false, privateServer: false, placeVersion: 9, jobId: "job-1" };
+const hookPrepare = { hook: true, protocol: 2, kernel: "0.9.0", branch: "prod", assetId: 111, isStudio: false, privateServer: false, placeVersion: 9, jobId: "job-1" };
 
 describe("cloudGate: rehearsal by default, classic fallback", () => {
 	test("--classic-test runs only the classic test: the Game Server API is never called", async () => {
 		const cloud = rehearsalCloud(hookPrepare, passingRehearsal());
 		const classic = classicClient();
 		const lines: string[] = [];
-		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: true, from }, { onLine: (l) => lines.push(l) });
+		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: true, from, signer }, { onLine: (l) => lines.push(l) });
 		expect(run.mode).toBe("classic");
 		expect(run.classicWhy).toBe("--classic-test");
 		expect(classic.ran).toBe(1);
@@ -212,7 +215,7 @@ describe("cloudGate: rehearsal by default, classic fallback", () => {
 		const cloud = rehearsalCloud(hookPrepare, passingRehearsal(), { probe: 401 });
 		const classic = classicClient();
 		const lines: string[] = [];
-		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from }, { onLine: (l) => lines.push(l) });
+		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from, signer }, { onLine: (l) => lines.push(l) });
 		expect(run.mode).toBe("classic");
 		expect(run.ok).toBe(true);
 		expect(classic.ran).toBe(1);
@@ -226,7 +229,7 @@ describe("cloudGate: rehearsal by default, classic fallback", () => {
 		for (const status of [403, 404]) {
 			const classic = classicClient();
 			const lines: string[] = [];
-			const run = await cloudGate(classic, new GameServers(rehearsalCloud(hookPrepare, passingRehearsal(), { probe: status }), noSleep), place, input, { classicOnly: false, from }, { onLine: (l) => lines.push(l) });
+			const run = await cloudGate(classic, new GameServers(rehearsalCloud(hookPrepare, passingRehearsal(), { probe: status }), noSleep), place, input, { classicOnly: false, from, signer }, { onLine: (l) => lines.push(l) });
 			expect(run.mode).toBe("classic");
 			expect(lines[0]).toContain(`(${status}`);
 		}
@@ -240,10 +243,21 @@ describe("cloudGate: rehearsal by default, classic fallback", () => {
 		expect(lines[0]).toContain("no live build");
 	});
 
+	test("no signing keys on this machine: classic, with the reason; no server is started", async () => {
+		const cloud = rehearsalCloud(hookPrepare, passingRehearsal());
+		const classic = classicClient();
+		const lines: string[] = [];
+		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from, noSigner: "this machine can't sign the rehearsal ticket (no key file)" }, { onLine: (l) => lines.push(l) });
+		expect(run.mode).toBe("classic");
+		expect(run.classicWhy).toContain("can't sign the rehearsal ticket");
+		expect(lines[0]).toContain("can't sign");
+		expect(cloud.calls.some((c) => c.method === "POST")).toBe(false);
+	});
+
 	test("the server can't be created (refused): classic; nothing to stop", async () => {
 		const cloud = rehearsalCloud(hookPrepare, passingRehearsal(), { create: 403 });
 		const classic = classicClient();
-		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from });
+		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from, signer });
 		expect(run.mode).toBe("classic");
 		expect(run.classicWhy).toContain("couldn't start");
 		expect(cloud.calls.some((c) => c.method === "DELETE")).toBe(false);
@@ -252,15 +266,15 @@ describe("cloudGate: rehearsal by default, classic fallback", () => {
 	test("a kernel without the rehearsal hook: the server is stopped, then classic", async () => {
 		const cloud = rehearsalCloud({ hook: false, kernel: "0.8.3" }, passingRehearsal());
 		const classic = classicClient();
-		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from });
+		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from, signer });
 		expect(run.mode).toBe("classic");
-		expect(run.classicWhy).toContain("kernel 0.8.3 has no rehearsal hook");
+		expect(run.classicWhy).toContain("kernel 0.8.3 has no rehearsal box");
 		expect(cloud.calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
 	});
 
 	test("a kernel that keeps the hook off, a kernel on another branch, or an unreadable prepare result: classic", async () => {
 		for (const [prepare, words] of [
-			[{ hook: false, off: true, kernel: "0.5.11" }, "keeps its rehearsal hook off"],
+			[{ hook: false, off: true, kernel: "0.5.11" }, "keeps its rehearsal box off"],
 			[{ ...hookPrepare, branch: "main" }, "runs main, not prod"],
 			["not json", "not JSON"],
 		] as const) {
@@ -274,7 +288,7 @@ describe("cloudGate: rehearsal by default, classic fallback", () => {
 				return undefined;
 			});
 			const classic = classicClient();
-			const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from });
+			const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from, signer });
 			expect(run.mode).toBe("classic");
 			expect(run.classicWhy).toContain(words);
 			expect(task).toBe(1);
@@ -290,21 +304,21 @@ describe("cloudGate: rehearsal by default, classic fallback", () => {
 			return undefined;
 		});
 		const both: Requester = { request: async (m, p, o) => ((await wrapped.request(m, p, o).catch(() => undefined)) ?? cloud.request(m, p, o)) };
-		const run = await cloudGate(classicClient(), new GameServers(both, noSleep), place, input, { classicOnly: false, from });
+		const run = await cloudGate(classicClient(), new GameServers(both, noSleep), place, input, { classicOnly: false, from, signer });
 		expect(run.mode).toBe("rehearsal");
 		expect(run.ok).toBe(true);
 	});
 
 	test("the kernel's stop deadline is the one judged", async () => {
 		const cloud = rehearsalCloud({ ...hookPrepare, stopDeadline: 10 }, passingRehearsal({ stop: { ok: true, seconds: 7 } }));
-		const run = await cloudGate(classicClient(), new GameServers(cloud, noSleep), place, input, { classicOnly: false, from });
+		const run = await cloudGate(classicClient(), new GameServers(cloud, noSleep), place, input, { classicOnly: false, from, signer });
 		expect(run.ok).toBe(true);
 	});
 
 	test("a passing rehearsal: real swap measured, persist checked, server stopped, no classic task", async () => {
 		const cloud = rehearsalCloud(hookPrepare, passingRehearsal());
 		const classic = classicClient();
-		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from });
+		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from, signer });
 		expect(run.mode).toBe("rehearsal");
 		expect(run.ok).toBe(true);
 		expect(run.rehearsal?.raw?.swap?.seconds).toBe(1.25);
@@ -313,12 +327,18 @@ describe("cloudGate: rehearsal by default, classic fallback", () => {
 		expect(classic.ran).toBe(0);
 		expect(cloud.calls.find((c) => c.method === "POST" && c.path.endsWith("/game-servers"))?.path).toBe("/game-runtime/v1/universes/42/places/7/versions/9/game-servers");
 		expect(cloud.calls.filter((c) => c.method === "DELETE").map((c) => c.path)).toEqual([`${SERVERS}/job-1`]);
+		// The rehearse task carries a ticket for this server's JobId and the two builds, valid for the kernel's keys.
+		const script = String((cloud.calls.filter((c) => c.method === "POST" && c.path.endsWith("/tasks"))[1]?.json as { script?: string })?.script);
+		const config = JSON.parse(script.match(/\[==\[(.*)\]==\]/s)![1]!);
+		const ticket = JSON.parse(config.requests.begin).args.ticket;
+		expect(ticket).toMatchObject({ j: "job-1", f: 111, t: 222 });
+		expect(verifyCanonical(TEST_VECTOR_PUBLIC_KEYS[0]!, canonicalRehearsalString(ticket), ticket.sig)).toBe(true);
 	});
 
 	test("a failing rehearsal stays a failure: never replaced by a classic pass", async () => {
 		const cloud = rehearsalCloud(hookPrepare, passingRehearsal({ persist: { ok: false, seen: "other" }, events: [{ p: "run", m: "CoinService.onStart: boom" }], errorCount: 1 }));
 		const classic = classicClient();
-		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from });
+		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from, signer });
 		expect(run.mode).toBe("rehearsal");
 		expect(run.ok).toBe(false);
 		expect(run.verdict.problems.map((p) => p.phase).sort()).toEqual(["persist", "run"]);
@@ -337,7 +357,7 @@ describe("cloudGate: rehearsal by default, classic fallback", () => {
 			return undefined;
 		});
 		const classic = classicClient();
-		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from });
+		const run = await cloudGate(classic, new GameServers(cloud, noSleep), place, input, { classicOnly: false, from, signer });
 		expect(run.mode).toBe("rehearsal");
 		expect(run.ok).toBe(false);
 		expect(run.verdict.problems[0].phase).toBe("task");
@@ -377,10 +397,33 @@ describe("rehearsal verdict and scripts", () => {
 
 	test("the scripts embed their input as JSON only, and refuse a closing long bracket", () => {
 		expect(prepareScript()).toContain('"hook":"TypeTorchRehearsal"');
-		const script = rehearseScript(input, from, "nonce-1");
-		expect(script).toContain('"nonce":"nonce-1"');
-		expect(script).toContain('"to":{"assetId":222,"artifactId":"bbb-222"}');
-		expect(() => rehearseScript({ ...input, artifactId: "x]==]y" }, from, "n")).toThrow();
+		const ticket = signTicket(signer, "job-1", 111, 222, "nonce-0001", 1_766_600_000_000);
+		const script = rehearseScript(input, from, "nonce-0001", ticket);
+		expect(script).toContain('"nonce":"nonce-0001"');
+		// Asset ids travel as strings (Roblox's JSONEncode may round 15-digit numbers); requests are prebuilt JSON text.
+		expect(script).toContain('"to":{"assetId":"222","artifactId":"bbb-222"}');
+		expect(script).toContain(JSON.stringify(JSON.stringify({ action: "swap", args: { assetId: "222", artifactId: "bbb-222" } })));
+		expect(() => rehearseScript({ ...input, artifactId: "x]==]y" }, from, "nonce-0001", ticket)).toThrow();
+	});
+
+	test("the ticket binds the JobId, both builds, an expiry 14 min ahead and the nonce, signed with both keys", () => {
+		const ticket = signTicket(signer, "job-1", 111, 222, "nonce-0001", 1_766_600_000_000);
+		expect(ticket).toMatchObject({ j: "job-1", f: 111, t: 222, x: 1_766_600_000 + TICKET_SECONDS, n: "nonce-0001" });
+		expect(TICKET_SECONDS).toBeLessThanOrEqual(15 * 60);
+		const text = canonicalRehearsalString(ticket);
+		expect(text).toBe(`tt1rehearsal\njob-1\n111\n222\n${1_766_600_000 + TICKET_SECONDS}\nnonce-0001`);
+		expect(verifyCanonical(TEST_VECTOR_PUBLIC_KEYS[0]!, text, ticket.sig)).toBe(true);
+		expect(verifyCanonical(TEST_VECTOR_PUBLIC_KEYS[1]!, text, ticket.sigF)).toBe(true);
+		expect(verifyCanonical(TEST_VECTOR_PUBLIC_KEYS[0]!, canonicalRehearsalString({ ...ticket, t: 223 }), ticket.sig)).toBe(false);
+		expect(() => signTicket(signer, "job\n1", 111, 222, "nonce-0001")).toThrow();
+		expect(() => signTicket(signer, "job-1", 111, 222, "short")).toThrow();
+	});
+
+	test("the kernel rolling the candidate back during the run is a failure", () => {
+		const raw = parseRehearsal([passingRehearsal({ ranAtEnd: "111" })]);
+		expect(judgeRehearsal(raw, 5, 222).ok).toBe(false);
+		expect(judgeRehearsal(raw, 5, 222).problems[0]!.message).toContain("rolled the candidate back");
+		expect(judgeRehearsal(parseRehearsal([passingRehearsal({ ranAtEnd: "222" })]), 5, 222).ok).toBe(true);
 	});
 });
 
