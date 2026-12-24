@@ -1131,7 +1131,7 @@ own state). `typetorch servers` lists the JobIds.
    build, the container's SHA-256 and length) opens the upload; the kernel checks the hash, puts the persist store
    back, swaps to the snapshot's build through its real swap path and calls each hook's `restore`. The CLI prints
    what each hook said and what the capture dropped. Exit code 1 when the restore or a `--run` failed.
-3. **Use it.** `--run file.luau` runs a file on the twin like `preview exec -f` (prints, returns, errors; sandboxed:
+3. **Use it.** `--run file.luau` runs a file on the twin like `preview exec --file` (prints, returns, errors; sandboxed:
    no `require` of game modules). `--keep <min>` keeps it as a **preview**: `typetorch preview exec --server <jobId>`
    reaches it from another terminal (places with `"preview": { "enabled": true }`), and it is stopped after `<min>`
    minutes without an exec (at most 120 in all), on Ctrl+C or on `preview stop`.
