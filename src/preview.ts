@@ -9,8 +9,10 @@
  * How the branch boots (`PreviewMode`):
  *   - "kernel": the place's real kernel boots the default branch's head on every new server (a Team Test server looks
  *     like a reserved server with no stored branch). That is the one branch a preview can run today.
- *   - (next) "swap": the swap rehearsal's signed-ticket request (kernel#24 / cli#59, kernel 0.5.11+, the place's prod keys)
- *     could ask the real kernel to swap to another branch. `bootBranch` is the one place that picks a mode; add it there.
+ *   - "swap": any other branch. The kernel's rehearsal box (kernel 0.5.11+, rehearsal.ts) takes a ticket signed with the
+ *     place's prod keys for this server's JobId, the build it runs and the branch's live head, then swaps to that head
+ *     the real way (swapTo). The kernel keeps the server's own branch for that swap (the default branch): on a
+ *     prod-channel default branch it takes only prod-channel builds, so a dev-channel head is refused (kernel 0.5.11).
  *   Not possible: loading another branch with a stub kernel inside a task (the classic cloud test's way). Checked live
  *   2026-12-24: a task can LoadAsset a build but can't `require` it (the new instances aren't sandboxed, and tasks lack
  *   CapabilityControl to change that); and the kernel reads a reserved server's stored branch only at boot, before
@@ -27,6 +29,8 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Project } from "./config.ts";
+import type { DualSigner } from "./signing.ts";
+import { REHEARSAL_HOOK, signTicket } from "./rehearsal.ts";
 import { GameServers, taskSucceeded, type GameServer, type GameServerLog, type GameServerTask, type PlaceRef } from "./gameservers.ts";
 
 export const PREVIEWS_FILE = "previews.json";
@@ -41,7 +45,7 @@ export const PING_SECONDS = 75;
 /** Most code accepted (the task body). */
 export const MAX_CODE_BYTES = 64 * 1024;
 
-export type PreviewMode = "kernel";
+export type PreviewMode = "kernel" | "swap";
 
 export class PreviewError extends Error {
 	override name = "PreviewError";
@@ -459,8 +463,65 @@ export interface BootInfo {
 	assetId?: number;
 }
 
+/** Where "swap" mode gets a branch's build and the keys to sign its ticket (commands/preview.ts: the deployments log, the key files). */
+export interface SwapSource {
+	head(branch: string): { assetId: number; artifactId?: string; seq?: number } | undefined;
+	/** The place's prod keys; throws with why when this machine has none. */
+	signer(): DualSigner;
+	nonce?: () => string;
+	now?: () => number;
+}
+
+/** Asks the kernel's rehearsal box to begin (the signed ticket) and swap to the branch's head. Input as JSON (no code built from it). */
+const SWAP_SCRIPT = String.raw`--!nonstrict
+local HttpService = game:GetService("HttpService")
+local CONFIG = HttpService:JSONDecode([==[__CONFIG__]==])
+local box = game:GetService("ServerStorage"):WaitForChild(CONFIG.hook, 30)
+if not box or not box:IsA("Configuration") then
+	return { stage = "box", error = "the place's kernel has no rehearsal box (needs kernel 0.5.11+)" }
+end
+local seq = 0
+local function call(body, timeout)
+	seq += 1
+	local id = CONFIG.idPrefix .. "-" .. seq
+	box:SetAttribute("Request", '{"id":' .. HttpService:JSONEncode(id) .. "," .. string.sub(body, 2))
+	local deadline = os.clock() + timeout
+	while os.clock() < deadline do
+		local raw = box:GetAttribute("Reply")
+		if typeof(raw) == "string" then
+			local ok, reply = pcall(HttpService.JSONDecode, HttpService, raw)
+			if ok and typeof(reply) == "table" and reply.id == id then
+				return reply
+			end
+		end
+		task.wait(0.05)
+	end
+	return { ok = false, error = "no reply within " .. timeout .. " s" }
+end
+local begin = call(CONFIG.begin, 30)
+if begin.ok ~= true then
+	return { stage = "begin", error = tostring(begin.error) }
+end
+local swap = call(CONFIG.swap, 150)
+if swap.ok ~= true then
+	return { stage = "swap", error = tostring(swap.error) }
+end
+return { stage = "done", seconds = swap.seconds, generation = swap.generation }`;
+
+export function swapScript(nonce: string, ticket: unknown, to: { assetId: number; artifactId?: string }): string {
+	const json = JSON.stringify({
+		hook: REHEARSAL_HOOK,
+		idPrefix: `preview-${nonce}`,
+		begin: JSON.stringify({ action: "begin", args: { ticket } }),
+		swap: JSON.stringify({ action: "swap", args: { assetId: String(to.assetId), artifactId: to.artifactId ?? null } }),
+	});
+	if (json.includes("]==]")) throw new PreviewError("the swap input can't be embedded in the task script");
+	return SWAP_SCRIPT.replace("__CONFIG__", () => json);
+}
+
 export interface PreviewServiceOptions {
 	proj: Project;
+	swap?: SwapSource;
 	gs: GameServers;
 	stateDir: string;
 	onWait?: (text: string) => void;
@@ -497,7 +558,43 @@ export class PreviewService {
 			await (this.o.sleep ?? sleepMs)(3_000);
 			view = parseView(await this.o.gs.runTask(server, INSPECT_SCRIPT, 30));
 		}
+		if (view.active && view.active.branch !== branch && this.o.swap && branch !== this.o.proj.config.defaultBranch) return this.swapBranch(server, branch, view);
 		return this.bootBranch(branch, view);
+	}
+
+	/** "swap" mode: a signed ticket for this server, then the kernel's real swap to the branch's live head. */
+	async swapBranch(server: Pick<GameServer, "jobId" | "place">, branch: string, view: ServerView): Promise<BootInfo> {
+		const source = this.o.swap!;
+		const head = source.head(branch);
+		if (!head) throw new PreviewError(`${branch} has no live build to preview (deploy it first)`);
+		const running = view.active!;
+		const from = view.generations.find((g) => g.artifactId === running.artifactId && typeof g.assetId === "number")?.assetId;
+		if (from === undefined) throw new PreviewError(`can't tell which asset the kernel runs (${running.artifactId}), so no ticket can name it`);
+		const signer = source.signer();
+		const nonce = source.nonce?.() ?? `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 13)}`;
+		const ticket = signTicket(signer, server.jobId, from, head.assetId, nonce, source.now?.() ?? Date.now());
+		const task = await this.o.gs.runTask(server, swapScript(nonce, ticket, head), 200);
+		if (!taskSucceeded(task)) throw new PreviewError(`the swap task failed: ${task.error?.message ?? task.state}`);
+		const raw = typeof task.results[0] === "string" ? JSON.parse(task.results[0] as string) : (task.results[0] as any);
+		if (raw?.stage !== "done") {
+			const why = String(raw?.error ?? "no answer");
+			const channel = /-channel; this server only takes prod/.test(why)
+				? ` The kernel${view.kernelCommit ? ` (${view.kernelCommit})` : ""}${view.placeVersion !== undefined ? ` in place version ${view.placeVersion}` : ""} swaps under the server's own branch (${running.branch ?? "the default branch"}, prod-channel), so it takes only prod-channel builds; previewing a dev-channel branch needs a kernel change.`
+				: "";
+			throw new PreviewError(`the kernel refused to ${raw?.stage === "begin" ? "accept the preview ticket" : `swap to ${branch}'s build ${head.artifactId ?? head.assetId}`}: ${why}.${channel}`);
+		}
+		const after = parseView(await this.o.gs.runTask(server, INSPECT_SCRIPT, 30));
+		const active = after.active;
+		if (!active || (head.artifactId && active.artifactId !== head.artifactId)) {
+			throw new PreviewError(`the kernel said it swapped, but it runs ${active?.artifactId ?? "nothing"}, not ${head.artifactId ?? head.assetId}`);
+		}
+		return {
+			mode: "swap",
+			label: `the place's kernel swapped this server to ${branch}'s live build ${active.artifactId}${head.seq !== undefined ? ` (#${head.seq})` : ""} with a signed ticket, in ${Number(raw.seconds ?? 0).toFixed(2)} s (the server keeps the ${running.branch ?? "default"} branch's name and rules)`,
+			view: after,
+			artifactId: active.artifactId,
+			assetId: head.assetId,
+		};
 	}
 
 	/**
@@ -507,6 +604,15 @@ export class PreviewService {
 	branchRefusal(branch: string): string | undefined {
 		const fallback = this.o.proj.config.defaultBranch;
 		if (branch === fallback) return undefined;
+		if (this.o.swap) {
+			if (!this.o.swap.head(branch)) return `${branch} has no live build to preview (no deploy of it in this game's deployments log)`;
+			try {
+				this.o.swap.signer();
+			} catch (error) {
+				return `previewing ${branch} needs a ticket signed with the place's prod keys, and this machine can't sign one: ${(error as Error).message.split("\n")[0].slice(0, 200)}`;
+			}
+			return undefined;
+		}
 		return (
 			`only ${fallback} can be previewed for now: the place's kernel boots the default branch on a Team Test server, and moving it to ${branch} needs ` +
 			`the kernel's signed-ticket swap (kernel 0.5.11's rehearsal box, typetorch/kernel#24 + typetorch/cli#59: merged, not wired into preview yet). Loading ${branch} with a stub kernel inside a task doesn't ` +

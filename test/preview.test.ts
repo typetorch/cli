@@ -25,6 +25,7 @@ import {
 	renumber,
 	type PreviewRecord,
 } from "../src/preview";
+import { generateSigningKey, parseSigningKey } from "../src/signing";
 import { PREVIEW_TOOLS, stopMcpPreviews, usePreviewService } from "../src/commands/preview-mcp";
 
 const SERVERS = "/game-runtime/v1/universes/42/places/7/game-servers";
@@ -56,6 +57,11 @@ interface FakeOptions {
 	listed?: string[];
 	/** Holds the inspect task until it resolves (a server still booting). */
 	inspectGate?: Promise<void>;
+	/** JobIds shaped like Roblox's (UUIDs: a rehearsal ticket needs one). */
+	uuidJobs?: boolean;
+	/** The swap task's answer; `viewAfter` is what inspect reports once it said "done". */
+	swap?: (script: string) => unknown;
+	viewAfter?: unknown;
 }
 
 /** A fake Game Server API: one server per POST, tasks answered at once by what the script is. */
@@ -66,13 +72,14 @@ function fakeGameServers(options: FakeOptions = {}) {
 	const tasks = new Map<string, { logs: { severity: number; message: string }[] }>();
 	let servers = 0;
 	let taskCount = 0;
+	let swapped = false;
 	const reply = (status: number, body?: unknown): ApiResponse => ({ status, ok: status >= 200 && status < 300, body, text: body === undefined ? "" : JSON.stringify(body), headers: new Headers() });
 	const requester: Requester = {
 		async request(method, path, opts = {}) {
 			const json = (opts as { json?: { script?: string } }).json;
 			calls.push({ method, path, ...(json?.script ? { script: json.script } : {}) });
 			if (method === "POST" && path === SERVERS) {
-				const jobId = `job-${++servers}`;
+				const jobId = options.uuidJobs ? `0b0f6b8e-0000-4000-8000-${String(++servers).padStart(12, "0")}` : `job-${++servers}`;
 				running.add(jobId);
 				return reply(200, { path: `universes/42/places/7/versions/48/game-servers/${jobId}`, serverType: "TEAM_TEST", status: "ACTIVE", placeVersion: 48 });
 			}
@@ -84,7 +91,12 @@ function fakeGameServers(options: FakeOptions = {}) {
 				if (!running.has(task[1])) return reply(200, { path: `${path}/t${++taskCount}`, state: "FAILED", error: { code: "SERVER_GONE", message: "stopped" } });
 				const taskId = `t${++taskCount}`;
 				const done = (result: unknown, extra: Record<string, unknown> = {}) => ({ path: `${path}/${taskId}`, state: "COMPLETE", output: { results: [JSON.stringify(result)] }, ...extra });
-				if (script === INSPECT_SCRIPT) return reply(200, done(options.view ?? VIEW));
+				if (script === INSPECT_SCRIPT) return reply(200, done(swapped && options.viewAfter ? options.viewAfter : (options.view ?? VIEW)));
+				if (script.includes("TypeTorchRehearsal")) {
+					const answer = options.swap?.(script) ?? { stage: "done", seconds: 0.7 };
+					if ((answer as { stage?: string }).stage === "done") swapped = true;
+					return reply(200, done(answer));
+				}
 				if (script.includes("installed = false")) return reply(200, done({ installed: true, last: 2, entries: [{ s: 1, k: 0, t: 5, m: "booted" }, { s: 2, k: 2, t: 6, m: "careful" }] }));
 				if (script === "return 1") return reply(200, done(1));
 				const answer = options.exec?.(script) ?? { result: { tt: 1, ok: true, n: 1, v: ["1"] } };
@@ -361,5 +373,53 @@ describe("typetorch preview exec (the REPL)", () => {
 			log.mockRestore();
 			process.exitCode = before;
 		}
+	});
+});
+
+describe("swap mode: another branch through the kernel's rehearsal box", () => {
+	const DEV = { assetId: 91119714743479, artifactId: "c6680eb-cdf2b2", seq: 99 };
+	const keys = () => {
+		const a = generateSigningKey();
+		const b = generateSigningKey();
+		return { main: parseSigningKey(a.seed), fallback: parseSigningKey(b.seed) };
+	};
+	const swapService = (fake: ReturnType<typeof fakeGameServers>, heads: Record<string, typeof DEV> = { dev: DEV }, signer: () => ReturnType<typeof keys> = keys) => {
+		const proj = project();
+		const stateDir = mkdtempSync(join(tmpdir(), "tt-preview-state-"));
+		return { svc: new PreviewService({ proj, gs: fake.gs, stateDir, sleep: async () => {}, swap: { head: (b) => heads[b], signer, nonce: () => "nonce-12345678", now: () => Date.parse("2026-12-24T20:00:00Z") } }), stateDir };
+	};
+
+	test("a signed ticket for this server, the running build and the branch's head; then the swap", async () => {
+		const viewAfter = { ...VIEW, active: { ...VIEW.active, artifactId: DEV.artifactId }, generations: [{ name: "g2", artifactId: DEV.artifactId, branch: "prod", channel: "dev", assetId: DEV.assetId }] };
+		const fake = fakeGameServers({ uuidJobs: true, viewAfter });
+		const { svc, stateDir } = swapService(fake);
+		const { record, boot } = await svc.start("dev", { keepMinutes: 5, owner: "cli" });
+		expect(boot).toMatchObject({ mode: "swap", artifactId: DEV.artifactId, assetId: DEV.assetId });
+		expect(boot.label).toContain("swapped this server to dev's live build c6680eb-cdf2b2 (#99)");
+		expect(readPreviews(stateDir)[0]).toMatchObject({ jobId: record.jobId, branch: "dev", mode: "swap", artifactId: DEV.artifactId });
+		const script = fake.calls.find((c) => c.script?.includes("TypeTorchRehearsal"))!.script!;
+		const config = JSON.parse(/\[==\[(.*)\]==\]/s.exec(script)![1]);
+		const ticket = JSON.parse(config.begin).args.ticket;
+		expect(ticket).toMatchObject({ j: record.jobId, f: 555, t: DEV.assetId, n: "nonce-12345678", x: Date.parse("2026-12-24T20:00:00Z") / 1000 + 14 * 60 });
+		expect(JSON.parse(config.swap)).toEqual({ action: "swap", args: { assetId: String(DEV.assetId), artifactId: DEV.artifactId } });
+	});
+
+	test("the kernel's channel gate refuses a dev-channel build: said plainly, server stopped", async () => {
+		const fake = fakeGameServers({ uuidJobs: true, swap: () => ({ stage: "swap", error: "Kernel:1039: artifact c6680eb-cdf2b2 is dev-channel; this server only takes prod" }) });
+		const { svc, stateDir } = swapService(fake);
+		await expect(svc.start("dev", { keepMinutes: 5, owner: "cli" })).rejects.toThrow("previewing a dev-channel branch needs a kernel change");
+		expect(fake.running.size).toBe(0);
+		expect(readPreviews(stateDir)).toEqual([]);
+	});
+
+	test("refused before a server starts: no live build, or no keys to sign with", async () => {
+		const fake = fakeGameServers({ uuidJobs: true });
+		const noHead = swapService(fake, {});
+		await expect(noHead.svc.start("dev", { keepMinutes: 5, owner: "cli" })).rejects.toThrow("dev has no live build");
+		const noKeys = swapService(fake, { dev: DEV }, () => {
+			throw new Error("no key file at ~/.config/typetorch/keys/42.key");
+		});
+		await expect(noKeys.svc.start("dev", { keepMinutes: 5, owner: "cli" })).rejects.toThrow("can't sign one: no key file");
+		expect(fake.calls).toEqual([]);
 	});
 });

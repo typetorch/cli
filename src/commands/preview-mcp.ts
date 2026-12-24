@@ -82,7 +82,7 @@ export const PREVIEW_TOOLS = [
 	{
 		name: "preview_start",
 		description:
-			'Starts a live Team Test server (no players, no Studio) where the place\'s real kernel runs a branch (for now only the default branch\'s head; other branches need the kernel\'s signed-ticket swap, not wired in yet). About 10-20 s. The MCP server keeps it alive until it is unused for keepMinutes, preview_stop, or the MCP server exits. Only on places whose typetorch.json has "preview": { "enabled": true }. Use preview_exec to run Luau there.',
+			'Starts a live Team Test server (no players, no Studio) where the place\'s real kernel runs a branch (the default branch\'s head; another branch through a ticket signed with the place\'s prod keys, kernel 0.5.11+, prod-channel builds only for now). About 10-20 s. The MCP server keeps it alive until it is unused for keepMinutes, preview_stop, or the MCP server exits. Only on places whose typetorch.json has "preview": { "enabled": true }. Use preview_exec to run Luau there.',
 		inputSchema: {
 			type: "object" as const,
 			properties: {
