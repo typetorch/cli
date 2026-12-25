@@ -42,7 +42,7 @@
 		"test": "bun test",
 		"smoke": "node scripts/smoke.mjs",
 		"smoke:pack": "node scripts/smoke.mjs --pack",
-		"typecheck": "tsc --noEmit",
+		"typecheck": "bun check",
 		"prepublishOnly": "bun run build && bun test && node scripts/smoke.mjs --pack",
 		"compile": "bun build src/index.ts --compile --outfile release/typetorch"
 	},
