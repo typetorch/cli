@@ -73,24 +73,37 @@ export function darkluaConfig(stages: PackStages): object {
 }
 
 /**
- * The module's leading comment block, line by line, as the strip stage must give it back: directives and the compiler
- * header as they were, other comments and blank lines as empty lines. It ends at the first line that is neither blank
- * nor a `--` line comment (code, or a `--[[` block). Empty when the block keeps nothing.
+ * The module's leading comments, line by line, as the strip stage must give them back: directives and the compiler
+ * header as they were, other comments (line or block) and blank lines as empty lines. It ends at the first line that
+ * holds code. Empty when nothing in it is kept.
  */
 export function keptPreamble(source: string): string[] {
-	const lines: string[] = [];
+	const lines = source.split("\n");
+	const kept: string[] = [];
 	let keeps = false;
 	const header = new RegExp(COMPILER_HEADER);
-	for (const raw of source.split("\n")) {
-		const line = raw.trim();
-		if (line === "") lines.push("");
-		else if (line.startsWith("--") && !/^--\[=*\[/.test(line)) {
+	for (let at = 0; at < lines.length; at++) {
+		const line = lines[at].trim();
+		const block = line.match(/^--\[(=*)\[/);
+		if (block) {
+			// A block comment: blank every line of it, unless code follows it on its last line.
+			const close = `]${block[1]}]`;
+			let end = at;
+			let rest = line.slice(block[0].length);
+			while (!rest.includes(close) && end + 1 < lines.length) rest = lines[++end];
+			if (!rest.includes(close)) break;
+			const after = rest.slice(rest.indexOf(close) + close.length).trim();
+			if (after !== "" && (!after.startsWith("--") || /^--\[=*\[/.test(after))) break;
+			for (; at < end; at++) kept.push("");
+			kept.push("");
+		} else if (line === "") kept.push("");
+		else if (line.startsWith("--")) {
 			const keep = DIRECTIVE.test(line) || header.test(line);
-			lines.push(keep ? line : "");
+			kept.push(keep ? line : "");
 			keeps ||= keep;
 		} else break;
 	}
-	return keeps ? lines : [];
+	return keeps ? kept : [];
 }
 
 /**

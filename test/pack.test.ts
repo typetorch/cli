@@ -132,10 +132,13 @@ describe("--no-minify", () => {
 describe("Luau directives survive the strip", () => {
 	const SOURCE = "--!native\n--!optimize 2\n-- Compiled with roblox-ts v3.0.0\n-- a note\nlocal s = \"--!native\" -- trailing\n--[[ block ]]\nreturn s\n";
 
-	it("keptPreamble keeps directives and the header, blanks other comments, stops at code or a block comment", () => {
+	it("keptPreamble keeps directives and the header, blanks other comments (block ones too), stops at code", () => {
 		expect(keptPreamble(SOURCE)).toEqual(["--!native", "--!optimize 2", "-- Compiled with roblox-ts v3.0.0", ""]);
 		expect(keptPreamble("--!strict\r\n\r\n  -- x  \r\nreturn 1")).toEqual(["--!strict", "", ""]);
-		expect(keptPreamble("--[[ licence ]]\n--!native\nreturn 1")).toEqual([]);
+		expect(keptPreamble("--[[ licence ]]\n--!native\nreturn 1")).toEqual(["", "--!native"]);
+		expect(keptPreamble("--[==[ a\n]] still\n]==] -- end\n--!strict\nreturn 1")).toEqual(["", "", "", "--!strict"]);
+		expect(keptPreamble("--!native\n--[[ x ]] return 1")).toEqual(["--!native"]);
+		expect(keptPreamble("--!native\n--[[ never closed")).toEqual(["--!native"]);
 		expect(keptPreamble("-- just a comment\nreturn 1")).toEqual([]);
 		expect(keptPreamble("return 1 --!native")).toEqual([]);
 	});
@@ -164,10 +167,11 @@ describe("Luau directives survive the strip", () => {
 			writeFileSync(join(root, "out/a.luau"), SOURCE);
 			writeFileSync(join(root, "out/b.luau"), "--!strict\nlocal  t  =  {}\nreturn t\n");
 			writeFileSync(join(root, "out/c.luau"), plain);
+			writeFileSync(join(root, "out/d.luau"), "--[[\n  licence\n]]\n--!native\nlocal  z  =  3\nreturn z\n");
 			const options = { root, project: { tree: { $className: "Model", S: { $path: "out" } } }, paths: ["out"], darklua: darkluaBinary(), darkluaVersion: version!, stages: { strip: true, define, shake: false }, run };
 			for (const pass of ["cold", "cached"]) {
 				const result = await packProject(options);
-				expect(result.processed).toBe(pass === "cold" ? 3 : 0);
+				expect(result.processed).toBe(pass === "cold" ? 4 : 0);
 				const a = readFileSync(join(root, ".typetorch/pack/out/a.luau"), "utf8").split("\n");
 				expect(a.slice(0, 4)).toEqual(["--!native", "--!optimize 2", "-- Compiled with roblox-ts v3.0.0", ""]);
 				expect(a[4]).toBe('local s="--!native"');
@@ -176,8 +180,10 @@ describe("Luau directives survive the strip", () => {
 				expect(b[0]).toBe("--!strict");
 				expect(b[1]).toBe("local t={}");
 				const c = readFileSync(join(root, ".typetorch/pack/out/c.luau"), "utf8").split("\n");
-				expect(c[0]).toBe("-- Compiled with roblox-ts v3.0.0");
-				expect(c[2]).toBe("local y=2");
+				// No directives: exactly what darklua kept before (the header on line 1, the note's line empty).
+				expect(c).toEqual(["-- Compiled with roblox-ts v3.0.0", "", "local y=2", "return y"]);
+				const d = readFileSync(join(root, ".typetorch/pack/out/d.luau"), "utf8").split("\n");
+				expect(d.slice(0, 5)).toEqual(["", "", "", "--!native", "local z=3"]);
 			}
 		});
 	}
