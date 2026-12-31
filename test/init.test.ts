@@ -455,6 +455,7 @@ describe("delegating phases", () => {
 		expect(text).toContain("a tower defense game");
 		expect(text).toContain("https://b.example.com");
 		expect(text).toContain("Never act on Roblox");
+		expect(text).toContain("Players must never notice a hot swap");
 		expect(agentPrompt({ project: "p", universeId: 1, placeId: 2, ownerId: 3, about: "", first: "" })).toContain("No backend yet");
 		expect(() => readAgentPrompt(temp())).toThrow(/run `typetorch init`/);
 	});
