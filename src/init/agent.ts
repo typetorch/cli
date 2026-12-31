@@ -56,7 +56,10 @@ ${input.first.trim() || "(not described)"}
    no \`loadstring\`, no \`_G\`). Don't change player data formats.
 5. Read the framework guides before writing code: ${DOCS}/README.md (state that survives swaps, networking, player
    data, hot assets, analytics).
-6. Finish with a numbered "What you need to do" list: the commands the person runs (deploy to dev, test in a
+6. Players must never notice a hot swap: a swap at any moment (mid-round, mid-cutscene, mid-purchase) leaves the game
+   exactly as it was. Round loops resume from persisted end times, the world isn't rebuilt, the client skips its intro
+   on a swap, nobody respawns. The patterns: ${DOCS}/getting-started/migrate.md#invisible-swaps-the-hard-parts.
+7. Finish with a numbered "What you need to do" list: the commands the person runs (deploy to dev, test in a
    private server with \`/tt new dev\`, then deploy prod), and anything that needs Studio.
 
 Start by reading \`src/\` and \`typetorch.json\`, then propose a short plan before changing code.

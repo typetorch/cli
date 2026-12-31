@@ -1554,6 +1554,9 @@ export function migrationReport(result: MigrateResult, options: { net: NetMode; 
 		lines.push("3. Networking runs through `createFlameworkCompat`; move to `createNetwork` over time (`--net native`, guides/from-flamework.md).");
 	}
 	lines.push(
+		"- **The bar: players never notice a swap.** The rewrites and flags make modules safe to stop; the migration is done when a swap at any moment (mid-round, mid-cutscene, mid-purchase) leaves the game exactly as it was. Round loops, world Instances, the client's boot, \"ready\" handshakes, money and yielding handlers: migrate guide, \"Invisible swaps: the hard parts\".",
+	);
+	lines.push(
 		`- Optional, a much faster compiler: \`${GOBLOX_INSTALL}\` (goblox, a Go port of roblox-ts; \`typetorch build\` uses it once installed). It runs @typetorch/transformer natively and ignores every other JS tsconfig plugin.`,
 	);
 	lines.push("");

@@ -110,6 +110,7 @@ export async function migrateCommand(args: ParsedArgs) {
 	} else info(green("nothing flagged"));
 	if (writeReport) info(`report: ${cyan(reportPath)}`);
 	if (!dryRun) info("next: bun run build (what still fails is in the report)");
+	if (!dryRun) info(`done when players never notice a swap: ${bold("migrate guide, \"Invisible swaps: the hard parts\"")}`);
 	if (!dryRun) info(dim(`optional, a much faster compiler: ${GOBLOX_INSTALL} (goblox ignores JS tsconfig plugins other than @typetorch/transformer)`));
 	if (dryRun && result.changes.length === 0) warn("nothing to rewrite: is this a Flamework project?");
 }
