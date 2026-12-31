@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { buildFlags, uploadFlags } from "../src/commands/build.ts";
 import { deployFlags } from "../src/commands/deploy.ts";
-import { COMPILER_HEADER, darkluaConfig, defineDev, packProject, remapProject, setsDev, shake } from "../src/pack.ts";
+import { darkluaBinary, darkluaVersion } from "../src/build.ts";
+import { COMPILER_HEADER, darkluaConfig, defineDev, keptPreamble, packProject, remapProject, restorePreamble, setsDev, shake } from "../src/pack.ts";
 
 describe("defineDev", () => {
 	it("empties a whole-line binding, keeping the line", () => {
@@ -109,9 +110,9 @@ describe("packProject", () => {
 		expect(result.skipped.length).toBe(1);
 	});
 
-	it("keeps the compiler's header comment", () => {
-		const rule = (darkluaConfig({ strip: true, define: false, shake: false }) as any).rules[0];
-		expect(rule).toEqual({ rule: "remove_comments", except: [COMPILER_HEADER] });
+	it("darklua removes every comment; the header and directives come back from the preamble", () => {
+		const rules = (darkluaConfig({ strip: true, define: false, shake: false }) as any).rules;
+		expect(rules.slice(0, 2)).toEqual(["remove_comments", "remove_spaces"]);
 		expect(new RegExp(COMPILER_HEADER).test("-- Compiled with roblox-ts v3.0.0")).toBe(true);
 		expect(new RegExp(COMPILER_HEADER).test("-- a normal comment")).toBe(false);
 	});
@@ -126,4 +127,58 @@ describe("--no-minify", () => {
 	it("is a known flag wherever a payload is built", () => {
 		for (const flags of [buildFlags, uploadFlags, deployFlags]) expect((flags as Record<string, string>)["no-minify"]).toBe("boolean");
 	});
+});
+
+describe("Luau directives survive the strip", () => {
+	const SOURCE = "--!native\n--!optimize 2\n-- Compiled with roblox-ts v3.0.0\n-- a note\nlocal s = \"--!native\" -- trailing\n--[[ block ]]\nreturn s\n";
+
+	it("keptPreamble keeps directives and the header, blanks other comments, stops at code or a block comment", () => {
+		expect(keptPreamble(SOURCE)).toEqual(["--!native", "--!optimize 2", "-- Compiled with roblox-ts v3.0.0", ""]);
+		expect(keptPreamble("--!strict\r\n\r\n  -- x  \r\nreturn 1")).toEqual(["--!strict", "", ""]);
+		expect(keptPreamble("--[[ licence ]]\n--!native\nreturn 1")).toEqual([]);
+		expect(keptPreamble("-- just a comment\nreturn 1")).toEqual([]);
+		expect(keptPreamble("return 1 --!native")).toEqual([]);
+	});
+
+	it("restorePreamble writes them back over the empty leading lines, and refuses lines that moved", () => {
+		expect(restorePreamble("\n\n\n\nlocal x=1", ["--!native", "--!optimize 2", "-- Compiled with x", ""])).toBe("--!native\n--!optimize 2\n-- Compiled with x\n\nlocal x=1");
+		expect(restorePreamble("", ["--!strict"])).toBe("--!strict");
+		expect(restorePreamble("same", [])).toBe("same");
+		expect(() => restorePreamble("local x=1\n", ["--!native"], "out/a.luau")).toThrow("out/a.luau line 1");
+	});
+
+	// The real darklua (TYPETORCH_DARKLUA or darklua on PATH): the stand-in above can't show what remove_spaces does.
+	const version = darkluaVersion();
+	const run = async (command: string[], cwd: string) => {
+		const child = Bun.spawn(command, { cwd, stdout: "ignore", stderr: "pipe" });
+		const timer = setTimeout(() => child.kill(), 30_000);
+		const code = await child.exited;
+		clearTimeout(timer);
+		if (code !== 0) throw new Error(`darklua exited ${code}: ${await new Response(child.stderr).text()}`);
+	};
+	for (const define of [true, false]) {
+		it.skipIf(!version)(`with darklua: each directive alone on its line above the code, lines kept (define ${define ? "on" : "off"})`, async () => {
+			const root = mkdtempSync(join(tmpdir(), "tt-pack-directives-"));
+			mkdirSync(join(root, "out"), { recursive: true });
+			const plain = "-- Compiled with roblox-ts v3.0.0\n-- a note\nlocal  y  =  2\nreturn y\n";
+			writeFileSync(join(root, "out/a.luau"), SOURCE);
+			writeFileSync(join(root, "out/b.luau"), "--!strict\nlocal  t  =  {}\nreturn t\n");
+			writeFileSync(join(root, "out/c.luau"), plain);
+			const options = { root, project: { tree: { $className: "Model", S: { $path: "out" } } }, paths: ["out"], darklua: darkluaBinary(), darkluaVersion: version!, stages: { strip: true, define, shake: false }, run };
+			for (const pass of ["cold", "cached"]) {
+				const result = await packProject(options);
+				expect(result.processed).toBe(pass === "cold" ? 3 : 0);
+				const a = readFileSync(join(root, ".typetorch/pack/out/a.luau"), "utf8").split("\n");
+				expect(a.slice(0, 4)).toEqual(["--!native", "--!optimize 2", "-- Compiled with roblox-ts v3.0.0", ""]);
+				expect(a[4]).toBe('local s="--!native"');
+				expect(a[6]).toBe("return s");
+				const b = readFileSync(join(root, ".typetorch/pack/out/b.luau"), "utf8").split("\n");
+				expect(b[0]).toBe("--!strict");
+				expect(b[1]).toBe("local t={}");
+				const c = readFileSync(join(root, ".typetorch/pack/out/c.luau"), "utf8").split("\n");
+				expect(c[0]).toBe("-- Compiled with roblox-ts v3.0.0");
+				expect(c[2]).toBe("local y=2");
+			}
+		});
+	}
 });

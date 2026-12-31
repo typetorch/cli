@@ -427,7 +427,8 @@ goblox is selected and the tsconfig lists one. Set `"compiler": "rbxtsc"` to kee
 - **Production pack (`src/pack.ts`):** `build`, `upload` and `deploy` pack a transformed copy of the project's `$path` folders
   (`.typetorch/pack/`), so the artifact id, the signature and the `typetorch test` gate all cover the final bytes:
   comments and whitespace stripped by darklua's parser (lines stay where they are, so error traces and analytics still
-  match), `__DEV__` set to false with its dead branches removed (skipped with a warning when game code sets it), and
+  match; a module's leading Luau directives such as `--!native` and `--!optimize 2` and the compiler's header line stay,
+  each on its own line: CLI 0.22.0 and older dropped the directives, so prod lost native codegen), `__DEV__` set to false with its dead branches removed (skipped with a warning when game code sets it), and
   `*.story` modules no other module names left out. Packages are never shaken (their folder names aren't the names code
   requires them by). Needs darklua (`rokit add seaofvoices/darklua`; `TYPETORCH_DARKLUA` picks a binary): without it
   the build warns and packs unminified. Each module's output is cached by content hash in

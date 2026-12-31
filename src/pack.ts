@@ -4,8 +4,10 @@
  * syncs the project itself and never comes here.
  *
  * Stages, on by default for deploys; `"minify": false` in typetorch.json or --no-minify turns them off:
- *   1. strip: comments (but the compiler's header line) and whitespace, with darklua's parser. Lines stay where they are (generator retain_lines), so
- *      error traces and analytics fingerprints still point at the compiled source.
+ *   1. strip: comments and whitespace, with darklua's parser. Lines stay where they are (generator retain_lines), so
+ *      error traces and analytics fingerprints still point at the compiled source. The module's leading Luau directives
+ *      (`--!native`, `--!optimize 2`, `--!strict`) and the compiler's header line survive it, each back on its own line
+ *      (see keptPreamble).
  *   2. define: `__DEV__` becomes false and its dead branches go, like Vite's define. React reads it from _G or
  *      ReactGlobals, defaulting to false; a game that sets it switches this stage off.
  *   3. shake: drops `*.story` modules no other module names (see shake for why packages stay).
@@ -23,8 +25,10 @@ export const PACK_DIR = ".typetorch/pack";
 const CACHE_SUBDIR = "pack";
 const WORK_DIR = ".typetorch/pack-work";
 const SCRIPT = /\.(luau|lua)$/;
-/** darklua's `except` pattern (Rust regex) for the comment rbxtsc and goblox put on line 1. */
+/** The comment rbxtsc and goblox put at the top of every module. */
 export const COMPILER_HEADER = "^--\\s*Compiled with ";
+/** A Luau directive (`--!native`, `--!optimize 2`, `--!strict`): only read above the first line of code. */
+const DIRECTIVE = /^--!/;
 /** Below this many changed modules another process doesn't pay for itself. */
 const FILES_PER_PROCESS = 200;
 const MAX_PROCESSES = 4;
@@ -58,12 +62,51 @@ function sha(text: string | Uint8Array): string {
 /** darklua's settings for these stages. */
 export function darkluaConfig(stages: PackStages): object {
 	const rules: unknown[] = [];
-	// The compiler's header line (`-- Compiled with roblox-ts v3.0.0`) stays: it says what produced the module.
-	if (stages.strip) rules.push({ rule: "remove_comments", except: [COMPILER_HEADER] }, "remove_spaces");
+	// Every comment goes, the leading directives and compiler header too: darklua's remove_spaces glues kept leading
+	// comments onto one line (`--!native--!optimize 2-- Compiled with ...`, so Luau reads no directive at all).
+	// restorePreamble puts them back afterwards, on their own lines.
+	if (stages.strip) rules.push("remove_comments", "remove_spaces");
 	if (stages.define) {
 		rules.push({ rule: "inject_global_value", identifier: "__DEV__", value: false }, "compute_expression", "remove_unused_if_branch", "remove_unused_while", "remove_empty_do");
 	}
 	return { generator: "retain_lines", rules };
+}
+
+/**
+ * The module's leading comment block, line by line, as the strip stage must give it back: directives and the compiler
+ * header as they were, other comments and blank lines as empty lines. It ends at the first line that is neither blank
+ * nor a `--` line comment (code, or a `--[[` block). Empty when the block keeps nothing.
+ */
+export function keptPreamble(source: string): string[] {
+	const lines: string[] = [];
+	let keeps = false;
+	const header = new RegExp(COMPILER_HEADER);
+	for (const raw of source.split("\n")) {
+		const line = raw.trim();
+		if (line === "") lines.push("");
+		else if (line.startsWith("--") && !/^--\[=*\[/.test(line)) {
+			const keep = DIRECTIVE.test(line) || header.test(line);
+			lines.push(keep ? line : "");
+			keeps ||= keep;
+		} else break;
+	}
+	return keeps ? lines : [];
+}
+
+/**
+ * Writes `preamble` (from keptPreamble) back over the first lines of darklua's output. With retain_lines and every
+ * comment removed those lines are empty, since the first code token stays on its own line; anything else there means
+ * the lines moved, and the build stops rather than ship a module whose directives landed below code.
+ */
+export function restorePreamble(output: string, preamble: string[], path = "module"): string {
+	if (preamble.length === 0) return output;
+	const lines = output.split("\n");
+	for (let at = 0; at < preamble.length; at++) {
+		if (at >= lines.length) lines.push("");
+		if (lines[at].trim() !== "") throw new Error(`pack: ${path} line ${at + 1} isn't empty after darklua's strip, so its directives can't go back on top`);
+		lines[at] = preamble[at];
+	}
+	return lines.join("\n");
 }
 
 /**
@@ -172,7 +215,7 @@ export async function packProject(options: {
 	const dropped = stages.shake ? shake(scripts) : new Set<string>();
 	const live = scripts.filter((entry) => !dropped.has(entry.path));
 
-	const settings = sha(JSON.stringify({ config: darkluaConfig(stages), define: stages.define, version: options.darkluaVersion, v: 1 }));
+	const settings = sha(JSON.stringify({ config: darkluaConfig(stages), define: stages.define, version: options.darkluaVersion, v: 2 }));
 	const cacheDir = join(root, BUILD_CACHE_DIR, CACHE_SUBDIR, settings.slice(0, 16));
 	const outDir = join(root, PACK_DIR);
 	rmSync(outDir, { recursive: true, force: true });
@@ -207,7 +250,8 @@ export async function packProject(options: {
 					batch.forEach((item, at) => {
 						const made = join(output, `${at}.luau`);
 						if (!existsSync(made)) throw new Error(`darklua produced nothing for ${item.entry.path}`);
-						writeFileSync(item.cached, readFileSync(made));
+						const preamble = stages.strip ? keptPreamble(item.input) : [];
+						writeFileSync(item.cached, preamble.length ? restorePreamble(readFileSync(made, "utf8"), preamble, item.entry.path) : readFileSync(made));
 					});
 				}),
 			);
