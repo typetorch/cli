@@ -21,7 +21,8 @@
  * re-signed by `keys rotate`, and "" otherwise.
  * Pin canonical string: tt1pin \n b \n a \n jobs \n pct \n by \n t \n unpin (see `canonicalPinString`).
  * Soft shutdown order (kernel 0.5.14): tt1ss \n pl \n pv \n by \n t \n n (see `canonicalSoftString`).
- * Exec canonical string (plans/37): tt1exec \n id \n j \n h \n exp \n engine \n timeout (see `canonicalExecString`).
+ * Exec canonical string (plans/37 contract v2): tt1exec2 \n id \n j \n h \n exp \n engine \n timeout \n rules (see
+ *   `canonicalExecString`); signed with the main key only (`sig`, never `sigF`).
  * `sig` / `sigF` = base64 of the 64-byte Ed25519 signature of that string.
  *
  * node:crypto signs synchronously (Bun implements Ed25519 there); signing inside the registry's mutate callback needs
@@ -216,14 +217,17 @@ export function canonicalSoftString(fields: SoftFields): string {
 	return [SOFT_CANONICAL_VERSION, decimal("pl", fields.pl), decimal("pv", fields.pv), decimal("by", fields.by), decimal("t", fields.t), fields.n].join("\n");
 }
 
-/** Plans/37 remote exec: the version tag of the signed exec request. */
-export const EXEC_CANONICAL_VERSION = "tt1exec";
-/** The only exec engine in contract v1: the Fiu bytecode VM. */
+/** Plans/37 remote exec: the version tag of the signed exec request (contract v2; the kernel no longer takes "tt1exec"). */
+export const EXEC_CANONICAL_VERSION = "tt1exec2";
+/** The only exec engine: the Fiu bytecode VM. */
 export const EXEC_ENGINE = "vm";
 export const EXEC_TIMEOUT_MIN = 1;
 export const EXEC_TIMEOUT_MAX = 30;
+/** The rules tiers an exec is signed for (contract v2): the kernel refuses `rules_mismatch` unless it is its own. */
+export const EXEC_RULES = ["dev", "prod"] as const;
+export type ExecRules = (typeof EXEC_RULES)[number];
 
-/** The fields an exec signature covers (plans/37 "Contract v1"). */
+/** The fields an exec signature covers (plans/37 "Contract v2"). */
 export interface ExecFields {
 	/** 32 lowercase hex, fresh per request. */
 	id: string;
@@ -236,11 +240,14 @@ export interface ExecFields {
 	engine: typeof EXEC_ENGINE;
 	/** Whole seconds, 1-30. */
 	timeout: number;
+	/** The target server's effective rules. */
+	rules: ExecRules;
 }
 
 /**
- * The exact exec bytes (plans/37 contract v1): "tt1exec\n" .. id .. "\n" .. j .. "\n" .. h .. "\n" .. exp .. "\n" ..
- * engine .. "\n" .. timeout, UTF-8, no trailing newline. Throws SigningError for a field the kernel would refuse.
+ * The exact exec bytes (plans/37 contract v2): "tt1exec2\n" .. id .. "\n" .. j .. "\n" .. h .. "\n" .. exp .. "\n" ..
+ * engine .. "\n" .. timeout .. "\n" .. rules, UTF-8, no trailing newline. Throws SigningError for a field the kernel
+ * would refuse.
  */
 export function canonicalExecString(fields: ExecFields): string {
 	if (typeof fields.id !== "string" || !/^[0-9a-f]{32}$/.test(fields.id)) throw new SigningError("id must be 32 lowercase hex characters");
@@ -250,13 +257,16 @@ export function canonicalExecString(fields: ExecFields): string {
 	if (!Number.isSafeInteger(fields.timeout) || fields.timeout < EXEC_TIMEOUT_MIN || fields.timeout > EXEC_TIMEOUT_MAX) {
 		throw new SigningError(`timeout must be ${EXEC_TIMEOUT_MIN}-${EXEC_TIMEOUT_MAX} whole seconds`);
 	}
-	return [EXEC_CANONICAL_VERSION, fields.id, fields.j, fields.h, decimal("exp", fields.exp), fields.engine, String(fields.timeout)].join("\n");
+	if (!(EXEC_RULES as readonly string[]).includes(fields.rules)) throw new SigningError(`rules must be "dev" or "prod"`);
+	return [EXEC_CANONICAL_VERSION, fields.id, fields.j, fields.h, decimal("exp", fields.exp), fields.engine, String(fields.timeout), fields.rules].join("\n");
 }
 
-/** `sig` with the main key and, when a fallback key is given, `sigF` with it (plans/37: "sigF when configured"). */
-export function signExec(keys: { main: SigningKey; fallback?: SigningKey }, fields: ExecFields): { sig: string; sigF?: string } {
-	const text = canonicalExecString(fields);
-	return { sig: signCanonical(keys.main, text), ...(keys.fallback ? { sigF: signCanonical(keys.fallback, text) } : {}) };
+/**
+ * `sig` with the MAIN key only (contract v2: the kernel verifies exec against the key asset's main keys and never the
+ * baked fallback key, so no `sigF` is made or sent).
+ */
+export function signExec(main: SigningKey, fields: ExecFields): { sig: string } {
+	return { sig: signCanonical(main, canonicalExecString(fields)) };
 }
 
 function base64Bytes(text: string, what: string): Buffer {

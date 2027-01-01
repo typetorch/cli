@@ -1,7 +1,8 @@
 /**
- * `typetorch exec` (plans/37 remote exec, contract v1): the canonical bytes, argument parsing, the prod gate and the
- * grant (TTY only, expiry, job-bound), prod detection, the request, output rendering, exit codes, the local exec log,
- * and `exec enable|disable` in the signed settings record. Fetch, Lune and keys are fakes (one test runs real Lune when
+ * `typetorch exec` (plans/37 remote exec, contract v2): the canonical bytes (tt1exec2, main key only, the kernel's
+ * cross-check vector), argument parsing, the prod gate (y/N per snippet at a terminal; else a job-bound grant of at most
+ * 30 min), rules from the fleet row, the request, output rendering (control characters stripped, --json untrusted),
+ * exit codes, the local exec log, and `exec enable|disable` in the signed settings record. Fetch, Lune and keys are fakes (one test runs real Lune when
  * it is installed). Every token is made up.
  */
 import { afterEach, describe, expect, test } from "bun:test";
@@ -19,16 +20,20 @@ import {
 	execFlags,
 	execRun,
 	grantAllows,
+	execRulesFor,
 	grantPath,
-	isProdRules,
+	loadExecSigner,
 	logPath,
 	parseExecArgs,
+	plain,
+	promptLines,
 	readExecLog,
 	readGrant,
 	renderResult,
 	type ExecDeps,
 } from "../src/commands/exec";
 import { validateConfig, type Project } from "../src/config";
+import { newKeyFile, writeKeyFile } from "../src/keyfiles";
 import { Settings, useSettings } from "../src/env";
 import { scriptedInteraction } from "../src/interact";
 import { setOutputMode } from "../src/log";
@@ -36,6 +41,7 @@ import { execProblems, signSettings, withBackend, type SettingsBody, type Settin
 import {
 	canonicalExecString,
 	generateSigningKey,
+	keyFingerprint,
 	parseSigningKey,
 	signExec,
 	SigningError,
@@ -57,28 +63,34 @@ const args = (argv: string[]) => parseArgs(argv, execFlags);
 
 afterEach(() => setOutputMode({ json: false, verbose: false }));
 
-describe("the signed text (contract v1)", () => {
-	const fields: ExecFields = { id: ID, j: JOB, h: EMPTY_SHA, exp: 1_796_378_520, engine: "vm", timeout: 10 };
+describe("the signed text (contract v2)", () => {
+	const fields: ExecFields = { id: ID, j: JOB, h: EMPTY_SHA, exp: 1_796_378_520, engine: "vm", timeout: 10, rules: "prod" };
 
-	test("exact bytes: tt1exec, id, JobId, hash, exp, engine, timeout; \\n-joined, no trailing newline", () => {
-		const text = canonicalExecString(fields);
-		expect(text).toBe(`tt1exec\n${ID}\n${JOB}\n${EMPTY_SHA}\n1796378520\nvm\n10`);
-		expect(Buffer.from(text, "utf8").toString("hex")).toBe(
-			Buffer.from("tt1exec\n0123456789abcdef0123456789abcdef\n8c5d3a1e-0000-4000-8000-000000000001\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n1796378520\nvm\n10", "utf8").toString("hex"),
-		);
-		expect(createHash("sha256").update(text, "utf8").digest("hex")).toBe(createHash("sha256").update(`tt1exec\n${ID}\n${JOB}\n${EMPTY_SHA}\n1796378520\nvm\n10`).digest("hex"));
+	test("exact bytes: tt1exec2, id, JobId, hash, exp, engine, timeout, rules; \\n-joined, no trailing newline", () => {
+		expect(canonicalExecString(fields)).toBe(`tt1exec2\n${ID}\n${JOB}\n${EMPTY_SHA}\n1796378520\nvm\n10\nprod`);
+		expect(canonicalExecString({ ...fields, rules: "dev" })).toBe(`tt1exec2\n${ID}\n${JOB}\n${EMPTY_SHA}\n1796378520\nvm\n10\ndev`);
 	});
 
-	test("the test-vector keys sign it deterministically (Ed25519); kernels verify the same bytes", () => {
+	test("the kernel's cross-check vector (the public throwaway MAIN test key of kernel/scripts/test-signing.luau)", () => {
+		const main = parseSigningKey(TEST_VECTOR_MAIN_SEED);
+		expect(main.publicKey).toBe("ErlwbCHDCN4WvDHY6l3plaeihIONuatx2jjqoqXZiq4=");
+		const vector = { id: ID, j: "job-0123456789abcdef", h: createHash("sha256").update("return 1").digest("hex"), exp: 1_800_000_120, engine: "vm" as const, timeout: 10 };
+		expect(vector.h).toBe("486d9affb60dbb0063b03d8e23a6ccf6364ce203dc3a9f56f20e750eb41ecade");
+		expect(canonicalExecString({ ...vector, rules: "dev" })).toBe(`tt1exec2\n${ID}\njob-0123456789abcdef\n${vector.h}\n1800000120\nvm\n10\ndev`);
+		expect(signExec(main, { ...vector, rules: "dev" }).sig).toBe(VECTOR_SIG_DEV);
+		expect(signExec(main, { ...vector, rules: "prod" }).sig).toBe(VECTOR_SIG_PROD);
+		expect(verifyCanonical(main.publicKey, canonicalExecString({ ...vector, rules: "prod" }), VECTOR_SIG_DEV)).toBe(false);
+	});
+
+	test("main key only: no sigF, and the fallback key's signature is a different one", () => {
 		const main = parseSigningKey(TEST_VECTOR_MAIN_SEED);
 		const fallback = parseSigningKey(TEST_VECTOR_FALLBACK_SEED);
-		const both = signExec({ main, fallback }, fields);
-		expect(both.sig).toBe(signExec({ main }, fields).sig);
-		expect(signExec({ main }, fields).sigF).toBeUndefined();
-		expect(both.sig).toBe(PINNED_SIG);
-		expect(verifyCanonical(main.publicKey, canonicalExecString(fields), both.sig)).toBe(true);
-		expect(verifyCanonical(fallback.publicKey, canonicalExecString(fields), both.sigF!)).toBe(true);
-		expect(verifyCanonical(main.publicKey, canonicalExecString({ ...fields, timeout: 11 }), both.sig)).toBe(false);
+		const signed = signExec(main, fields);
+		expect(Object.keys(signed)).toEqual(["sig"]);
+		expect(verifyCanonical(main.publicKey, canonicalExecString(fields), signed.sig)).toBe(true);
+		expect(verifyCanonical(fallback.publicKey, canonicalExecString(fields), signed.sig)).toBe(false);
+		expect(verifyCanonical(main.publicKey, canonicalExecString({ ...fields, timeout: 11 }), signed.sig)).toBe(false);
+		expect(verifyCanonical(main.publicKey, canonicalExecString({ ...fields, rules: "dev" }), signed.sig)).toBe(false);
 	});
 
 	test("fields the kernel would refuse throw", () => {
@@ -92,20 +104,23 @@ describe("the signed text (contract v1)", () => {
 		expect(() => canonicalExecString({ ...fields, timeout: 1.5 })).toThrow(SigningError);
 		expect(() => canonicalExecString({ ...fields, exp: -1 })).toThrow(SigningError);
 		expect(() => canonicalExecString({ ...fields, engine: "loadstring" as "vm" })).toThrow(SigningError);
+		expect(() => canonicalExecString({ ...fields, rules: "staging" as "dev" })).toThrow(SigningError);
+		expect(() => canonicalExecString({ ...fields, rules: undefined as unknown as "dev" })).toThrow(SigningError);
 	});
 
-	test("buildExecArgs: the command args carry the signed fields, base64 bytecode and the unsigned label", () => {
+	test("buildExecArgs: v 2, the signed fields with rules, base64 bytecode, the unsigned label, no sigF", () => {
 		const main = parseSigningKey(TEST_VECTOR_MAIN_SEED);
-		const { args: a, fields: f } = buildExecArgs({ id: ID, job: JOB, bytecode: BYTECODE, timeout: 5, label: "probe.luau", nowMs: NOW, signer: { main } });
+		const { args: a, fields: f } = buildExecArgs({ id: ID, job: JOB, bytecode: BYTECODE, timeout: 5, rules: "dev", label: "probe.luau", nowMs: NOW, signer: { main } });
 		expect(f.exp).toBe(NOW / 1000 + 120);
 		expect(f.h).toBe(createHash("sha256").update(BYTECODE).digest("hex"));
-		expect(a).toEqual({ v: 1, id: ID, h: f.h, exp: f.exp, engine: "vm", timeout: 5, bytecode: Buffer.from(BYTECODE).toString("base64"), sig: a.sig, label: "probe.luau" });
+		expect(a).toEqual({ v: 2, id: ID, h: f.h, exp: f.exp, engine: "vm", timeout: 5, rules: "dev", bytecode: Buffer.from(BYTECODE).toString("base64"), sig: a.sig, label: "probe.luau" });
 		expect(verifyCanonical(main.publicKey, canonicalExecString(f), a.sig)).toBe(true);
 	});
 });
 
-// The value is pinned below (computed once from the public test-vector seed; Ed25519 is deterministic).
-const PINNED_SIG = "/GVPu8ChsUebqu0j292kbtY+X+iMcOWRK7hEFWaSfWQNSvASqcHFfF02clGx0hdLLDPJLHYmCIu3f28Q9/QOAQ==";
+// Computed from the public test-vector seed (Ed25519 is deterministic); the kernel's test checks the same values.
+const VECTOR_SIG_DEV = "Vwu9IqhrFr2Ed15UIrWG+z8Fc5DxoCgNGPkboSZaA05QYyXUXn85qotUmQ/lSOlo+UuLO8UHTuGHIaelkn33Ag==";
+const VECTOR_SIG_PROD = "Z5h05aNp0HL7zAiS7y8ahONIfNWfEGi+wVd6D/Fq8Hl5BNpuqe8PtPArVGQESWNZAea+Yk9qh7OREetBSAilCw==";
 
 describe("arguments", () => {
 	test("-e, --file and - (stdin): exactly one", () => {
@@ -128,23 +143,57 @@ describe("arguments", () => {
 	});
 });
 
-describe("prod rules and the grant", () => {
-	test("prod rules: public servers and prod branches; no row counts as prod", () => {
-		expect(isProdRules({ serverType: "public", channel: "dev" })).toBe(true);
-		expect(isProdRules({ serverType: "private", channel: "prod" })).toBe(true);
-		expect(isProdRules({ serverType: "reserved", channel: "dev", rules: "prod" })).toBe(true);
-		expect(isProdRules({ serverType: "private", channel: "dev" })).toBe(false);
-		expect(isProdRules(null)).toBe(true);
-		expect(isProdRules(undefined)).toBe(true);
+describe("rules and the grant", () => {
+	test("rules come from the fleet row: dev only when it says exactly dev; no row, no rules or anything else is prod", () => {
+		expect(execRulesFor({ rules: "dev" })).toBe("dev");
+		expect(execRulesFor({ rules: "prod" })).toBe("prod");
+		// v1 guessed from serverType / channel; v2 signs what the kernel reports, and a wrong guess fails closed.
+		expect(execRulesFor({ serverType: "private", channel: "dev" })).toBe("prod");
+		expect(execRulesFor({ serverType: "public", channel: "prod", rules: "dev" })).toBe("dev");
+		expect(execRulesFor({ rules: "DEV" })).toBe("prod");
+		expect(execRulesFor(null)).toBe("prod");
+		expect(execRulesFor(undefined)).toBe("prod");
 	});
 
-	test("a grant allows until it expires, and only its job when bound", () => {
-		expect(grantAllows(undefined, JOB, NOW)).toEqual({ ok: false, why: "there is no exec grant" });
-		expect(grantAllows({ until: NOW + 1 }, JOB, NOW)).toEqual({ ok: true });
-		expect(grantAllows({ until: NOW }, JOB, NOW).ok).toBe(false);
-		expect(grantAllows({ until: NOW + 60_000, job: JOB }, JOB, NOW)).toEqual({ ok: true });
-		const other = grantAllows({ until: NOW + 60_000, job: "other-job" }, JOB, NOW);
+	test("a grant: one job, live, at most 30 minutes long (checked on read, so a hand-edited file can't widen it)", () => {
+		const grant = { until: NOW + 60_000, job: JOB, at: NOW };
+		expect(grantAllows(undefined, JOB, NOW)).toEqual({ ok: false, why: "there is no exec grant for it" });
+		expect(grantAllows(grant, JOB, NOW)).toEqual({ ok: true });
+		expect(grantAllows({ ...grant, until: NOW }, JOB, NOW).ok).toBe(false);
+		const other = grantAllows({ ...grant, job: "other-job" }, JOB, NOW);
 		expect(other.ok ? "" : other.why).toContain("for server other-job only");
+		expect(grantAllows({ until: NOW + 31 * 60_000, job: JOB, at: NOW }, JOB, NOW).ok).toBe(false);
+		expect(grantAllows({ until: NOW + 30 * 60_000, job: JOB, at: NOW }, JOB, NOW)).toEqual({ ok: true });
+		expect(grantAllows({ until: NOW + 40 * 60_000, job: JOB, at: NOW + 20 * 60_000 }, JOB, NOW).ok).toBe(false);
+	});
+
+	test("v1 grant files (no job: a blanket grant; no time) never count", () => {
+		const dir = mkdtempSync(join(tmpdir(), "tt-exec-grant-"));
+		writeFileSync(grantPath(dir), JSON.stringify({ until: NOW + 60_000, at: NOW }));
+		expect(readGrant(dir)).toBeUndefined();
+		writeFileSync(grantPath(dir), JSON.stringify({ until: NOW + 60_000, job: JOB }));
+		expect(readGrant(dir)).toBeUndefined();
+		writeFileSync(grantPath(dir), JSON.stringify({ until: NOW + 60_000, job: "bad job", at: NOW }));
+		expect(readGrant(dir)).toBeUndefined();
+		writeFileSync(grantPath(dir), JSON.stringify({ until: NOW + 60_000, job: JOB, at: NOW }));
+		expect(readGrant(dir)).toEqual({ until: NOW + 60_000, job: JOB, at: NOW });
+	});
+
+	test("the prompt: JobId, branch, rules, timeout, label, hash, signer, the first 40 lines and the count; control characters gone", () => {
+		const source = ["-- \u001b[2Khidden", "local x = 1\u202e", ...Array.from({ length: 48 }, (_, i) => `print(${i})`)].join("\n");
+		const lines = promptLines({ job: JOB, branch: "main\u001b[31m", rules: "prod", timeout: 10, label: "probe\u0007", h: EMPTY_SHA, signer: "abcd1234", execRuns: 2, source }).join("\n");
+		for (const part of [JOB, "branch    main[31m", "rules     prod", "timeout   10 s", "label     probe", EMPTY_SHA, "main key abcd1234", "2 exec(s) already ran", "50 lines (the first 40 below)", "-- [2Khidden", "local x = 1", "print(37)", "10 more line(s) not shown", "as powerful as a prod deploy"]) {
+			expect(lines).toContain(part);
+		}
+		expect(lines).not.toContain("print(38)");
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: the point
+		expect(/[\u0007\u202e]|\u001b\[2K|\u001b\[31m/.test(lines.replace(/\u001b\[[0-9;]*m/g, (m) => (m === "\u001b[31m" ? m : "")))).toBe(false);
+	});
+
+	test("plain(): C0 (not tab/newline), DEL, C1, zero-width and bidi characters dropped", () => {
+		expect(plain("a\u001b[31mb\u0000c\u007f\u009bd\u200be\u202ef\u2066g\r\th\ni")).toBe("a[31mbcdefg\th\ni");
+		expect(plain(undefined)).toBe("");
+		expect(plain(12)).toBe("12");
 	});
 });
 
@@ -156,6 +205,9 @@ describe("the answer", () => {
 		expect(classify(done({ ok: false, error: "attempt to index nil", traceback: "snippet:1" }))).toMatchObject({ code: 1, outcome: "error" });
 		expect(classify(done({ ok: false, error: "signature" }))).toMatchObject({ code: 2, outcome: "refused:signature" });
 		expect(classify(done({ ok: false, error: "disabled" })).code).toBe(2);
+		expect(classify({ state: "failed", error: "rules_mismatch" })).toMatchObject({ code: 2, outcome: "refused:rules_mismatch" });
+		expect(classify({ state: "failed", error: "keys_pending" })).toMatchObject({ code: 2, outcome: "refused:keys_pending" });
+		expect(classify({ state: "failed", error: "signature" }).message).toContain("never the fallback key");
 		expect(classify({ state: "failed", error: "rate_limited" })).toMatchObject({ code: 2, outcome: "refused:rate_limited" });
 		expect(classify({ state: "failed", error: "unknown op exec" })).toMatchObject({ code: 2, outcome: "refused:op" });
 		expect(classify({ state: "failed", error: "the answer is not JSON" })).toMatchObject({ code: 1, outcome: "failed" });
@@ -195,6 +247,25 @@ describe("the answer", () => {
 			"failed in 12 ms, 3456 interrupts",
 		]);
 		expect(renderResult(done({ ok: true, returns: ["x"], ms: 4 }))).toEqual(['"x"', "ok in 4 ms"]);
+		expect(renderResult(done({ ok: true, returns: [], ms: 4, signer: "ABCD1234" }))).toEqual(["ok in 4 ms, signer abcd1234"]);
+	});
+
+	test("rendering strips control characters from everything the server sent", () => {
+		const lines = renderResult(
+			done({
+				ok: false,
+				output: [{ t: 1, kind: "output", text: "a\u001b[2Jb\rc\nd\u202e" }],
+				returns: ["\u009b31m\u200b"],
+				error: "boom\u0007\u001b]0;title\u0007",
+				traceback: "x:1\u001b[8m",
+				notes: ["n\u0000"],
+				ms: 1,
+			}),
+		).join("\n");
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: the point
+		expect(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b\u202e]/.test(lines)).toBe(false);
+		expect(lines).toContain("a[2Jbc");
+		expect(lines).toContain("d");
 	});
 
 	test("bytecode: version 0 is a compile error; versions outside 3-14 and over 64 KB are refused", () => {
@@ -239,7 +310,7 @@ function fakeBackend(options: { server?: unknown; state?: string; result?: unkno
 		if (init?.body) call.body = JSON.parse(String(init.body));
 		calls.push(call);
 		const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-		if (call.method === "GET" && u.pathname === `/v1/fleet/servers/${JOB}`) return json(200, { server: options.server === undefined ? { job: JOB, serverType: "private", channel: "dev" } : options.server, state: options.state ?? "live", history: {} });
+		if (call.method === "GET" && u.pathname === `/v1/fleet/servers/${JOB}`) return json(200, { server: options.server === undefined ? { job: JOB, branch: "dev-branch", serverType: "private", channel: "dev", rules: "dev" } : options.server, state: options.state ?? "live", history: {} });
 		if (call.method === "POST" && u.pathname === `/v1/fleet/servers/${JOB}/exec`) {
 			if (options.postStatus) return json(options.postStatus, options.postBody ?? { error: "nope" });
 			return json(200, options.pending ? { id: "cmd-1", state: "sent" } : answer());
@@ -298,22 +369,22 @@ describe("typetorch exec <JobId>", () => {
 		const post = backend.calls.find((c) => c.method === "POST")!;
 		expect(post.auth).toBe("Bearer admin-token-0000");
 		expect(post.body.wait).toBe(40);
-		expect(post.body.args).toMatchObject({ v: 1, id: ID, engine: "vm", timeout: 10, exp: NOW / 1000 + 120, bytecode: Buffer.from(BYTECODE).toString("base64") });
-		const fields: ExecFields = { id: ID, j: JOB, h: post.body.args.h, exp: post.body.args.exp, engine: "vm", timeout: 10 };
+		expect(post.body.args).toMatchObject({ v: 2, id: ID, engine: "vm", timeout: 10, rules: "dev", exp: NOW / 1000 + 120, bytecode: Buffer.from(BYTECODE).toString("base64") });
+		const fields: ExecFields = { id: ID, j: JOB, h: post.body.args.h, exp: post.body.args.exp, engine: "vm", timeout: 10, rules: "dev" };
 		expect(verifyCanonical(signer.main.publicKey, canonicalExecString(fields), post.body.args.sig)).toBe(true);
 		expect(post.body.args.sigF).toBeUndefined();
 		const log = readExecLog(join(proj.root, ".typetorch"));
 		expect(log).toHaveLength(1);
-		expect(log[0]).toMatchObject({ job: JOB, id: ID, source: "print('hi') return modules.RoundService.state", outcome: "ok", ms: 7 });
+		expect(log[0]).toMatchObject({ job: JOB, id: ID, rules: "dev", signer: keyFingerprint(signer.main.publicKey), source: "print('hi') return modules.RoundService.state", outcome: "ok", ms: 7 });
 	});
 
-	test("a 202-style answer is polled until done; --json prints the raw command view", async () => {
+	test("a 202-style answer is polled until done; --json prints the command view marked untrusted", async () => {
 		const proj = project();
 		const backend = fakeBackend({ pending: true });
 		const done = await run(proj, () => execRun(args([JOB, "-e", "return 1", "--json"]), deps(backend)), true);
 		expect(done.code).toBe(0);
 		expect(backend.polls()).toBe(2);
-		expect(JSON.parse(done.out)).toEqual({ id: "cmd-1", state: "done", ms: 30, result: { ok: true, returns: [1], output: [], ms: 3 } });
+		expect(JSON.parse(done.out)).toEqual({ id: "cmd-1", state: "done", ms: 30, result: { ok: true, returns: [1], output: [], ms: 3 }, untrusted: true });
 	});
 
 	test("snippet error exits 1; kernel refusal exits 2; both are logged", async () => {
@@ -324,40 +395,116 @@ describe("typetorch exec <JobId>", () => {
 		const refused = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(fakeBackend({ failed: "disabled" }))));
 		expect(refused.code).toBe(2);
 		expect(refused.err).toContain("exec enable");
-		const backendRefused = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(fakeBackend({ postStatus: 403, postBody: { error: "the fleet:exec scope is needed" } }))));
+		const backendRefused = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(fakeBackend({ postStatus: 403, postBody: { error: "the fleet:exec permission is needed\u001b[2J" } }))));
 		expect(backendRefused.code).toBe(2);
 		expect(backendRefused.err).toContain("fleet:exec");
-		expect(readExecLog(join(proj.root, ".typetorch")).map((e) => e.outcome)).toEqual(["error", "refused:disabled", "refused:http-403"]);
+		expect(backendRefused.err).not.toContain("\u001b");
+		const mismatch = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(fakeBackend({ failed: "rules_mismatch" }))));
+		expect(mismatch.code).toBe(2);
+		expect(mismatch.err).toContain("heartbeat");
+		const pending = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(fakeBackend({ failed: "keys_pending" }))));
+		expect(pending.code).toBe(2);
+		expect(pending.err).toContain("key asset");
+		expect(readExecLog(join(proj.root, ".typetorch")).map((e) => e.outcome)).toEqual(["error", "refused:disabled", "refused:http-403", "refused:rules_mismatch", "refused:keys_pending"]);
 	});
 
-	test("prod rules without a grant: exit 2 with the grant command, nothing compiled, signed or posted", async () => {
+	const prodRow = { job: JOB, branch: "main", serverType: "public", channel: "prod", rules: "prod", execRuns: 0 };
+	const noTty = () => scriptedInteraction({ interactive: false });
+
+	test("prod rules, no terminal, no grant: exit 2 with the grant command; nothing compiled, signed or posted", async () => {
 		const proj = project();
-		const backend = fakeBackend({ server: { job: JOB, serverType: "public", channel: "prod" } });
-		let compiled = false;
-		const done = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(backend, { compile: async () => ((compiled = true), BYTECODE) })));
-		expect(done.code).toBe(2);
-		expect(done.err).toContain(`typetorch exec grant --minutes 30 --job ${JOB}`);
-		expect(done.err).toContain("never make a grant yourself");
-		expect(compiled).toBe(false);
-		expect(backend.calls.some((c) => c.method === "POST")).toBe(false);
+		for (const server of [prodRow, { job: JOB, serverType: "private", channel: "dev" }]) {
+			const backend = fakeBackend({ server });
+			let compiled = false;
+			const done = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(backend, { io: noTty(), compile: async () => ((compiled = true), BYTECODE) })));
+			expect(done.code).toBe(2);
+			expect(done.err).toContain(`typetorch exec grant --job ${JOB} --minutes 15`);
+			expect(done.err).toContain("never make a grant yourself");
+			expect(compiled).toBe(false);
+			expect(backend.calls.some((c) => c.method === "POST")).toBe(false);
+		}
+		expect(readExecLog(join(proj.root, ".typetorch"))).toEqual([]);
 	});
 
-	test("prod rules with a live grant run; an expired or other-job grant doesn't", async () => {
+	test("prod rules at a terminal: y/N for this snippet after the details; y signs prod rules, N sends nothing", async () => {
+		const proj = project();
+		const no = scriptedInteraction({ answers: ["n"] });
+		const declined = fakeBackend({ server: prodRow });
+		const refused = await run(proj, () => execRun(args([JOB, "-e", "return game.JobId", "--label", "probe"]), deps(declined, { io: no })));
+		expect(refused.code).toBe(2);
+		expect(refused.err).toContain("nothing was signed or sent");
+		expect(no.asked).toEqual(["Run this snippet on that prod-rules server?"]);
+		expect(refused.out).toContain("exec on a PROD-RULES server");
+		expect(refused.out).toContain("branch    main");
+		expect(refused.out).toContain("label     probe");
+		expect(refused.out).toContain(createHash("sha256").update(BYTECODE).digest("hex"));
+		expect(refused.out).toContain("return game.JobId");
+		expect(declined.calls.some((c) => c.method === "POST")).toBe(false);
+		const yes = scriptedInteraction({ answers: ["y"] });
+		const accepted = fakeBackend({ server: prodRow });
+		const ran = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(accepted, { io: yes })));
+		expect(ran.code).toBe(0);
+		const post = accepted.calls.find((c) => c.method === "POST")!;
+		expect(post.body.args.rules).toBe("prod");
+		expect(verifyCanonical(signer.main.publicKey, canonicalExecString({ id: ID, j: JOB, h: post.body.args.h, exp: post.body.args.exp, engine: "vm", timeout: 10, rules: "prod" }), post.body.args.sig)).toBe(true);
+		// A terminal always asks, even with a live grant: the grant is only for runs that can't ask.
+		const dir = join(proj.root, ".typetorch");
+		writeFileSync(grantPath(dir), JSON.stringify({ until: NOW + 60_000, job: JOB, at: NOW }));
+		const again = scriptedInteraction({ answers: ["n"] });
+		expect((await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(fakeBackend({ server: prodRow }), { io: again })))).code).toBe(2);
+		expect(again.asked).toHaveLength(1);
+	});
+
+	test("dev rules never ask", async () => {
+		const proj = project();
+		const io = scriptedInteraction({ answers: [] });
+		expect((await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(fakeBackend({}), { io })))).code).toBe(0);
+		expect(io.asked).toEqual([]);
+	});
+
+	test("code on stdin can't be asked about: prod needs a grant even at a terminal", async () => {
+		const proj = project();
+		const io = scriptedInteraction({ answers: ["y"] });
+		const done = await run(proj, () => execRun(args([JOB, "-"]), deps(fakeBackend({ server: prodRow }), { io, stdin: async () => "return 1" })));
+		expect(done.code).toBe(2);
+		expect(done.err).toContain("the code came on stdin");
+		expect(io.asked).toEqual([]);
+	});
+
+	test("prod rules without a terminal: a live grant for this job runs it; expired, other-job, blanket or too long don't", async () => {
 		const proj = project();
 		const dir = join(proj.root, ".typetorch");
-		const prod = () => fakeBackend({ server: { job: JOB, serverType: "public", channel: "prod" } });
+		const prod = () => fakeBackend({ server: prodRow });
 		const { mkdirSync } = await import("node:fs");
 		mkdirSync(dir, { recursive: true });
-		writeFileSync(grantPath(dir), JSON.stringify({ until: NOW + 60_000, job: JOB }));
-		expect((await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(prod())))).code).toBe(0);
-		writeFileSync(grantPath(dir), JSON.stringify({ until: NOW - 1 }));
-		const expired = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(prod())));
-		expect(expired.code).toBe(2);
-		expect(expired.err).toContain("expired");
-		writeFileSync(grantPath(dir), JSON.stringify({ until: NOW + 60_000, job: "another-job" }));
-		const other = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(prod())));
-		expect(other.code).toBe(2);
-		expect(other.err).toContain("another-job only");
+		writeFileSync(grantPath(dir), JSON.stringify({ until: NOW + 60_000, job: JOB, at: NOW }));
+		expect((await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(prod(), { io: noTty() })))).code).toBe(0);
+		for (const [grant, why] of [
+			[{ until: NOW - 1, job: JOB, at: NOW - 60_000 }, "expired"],
+			[{ until: NOW + 60_000, job: "another-job", at: NOW }, "another-job only"],
+			[{ until: NOW + 60_000, at: NOW }, "no exec grant"],
+			[{ until: NOW + 240 * 60_000, job: JOB, at: NOW }, "invalid"],
+		] as [unknown, string][]) {
+			writeFileSync(grantPath(dir), JSON.stringify(grant));
+			const refused = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(prod(), { io: noTty() })));
+			expect(refused.code).toBe(2);
+			expect(refused.err).toContain(why);
+		}
+	});
+
+	test("the signer: the main key only, the fallback key file is never read", () => {
+		const root = mkdtempSync(join(tmpdir(), "tt-exec-keys-"));
+		const file = newKeyFile("main", 42);
+		const main = { publicKey: file.publicKey };
+		const fallback = generateSigningKey();
+		const mainPath = join(root, "main.key");
+		writeKeyFile(mainPath, file);
+		const proj = project({ signingPublicKeys: [main.publicKey], fallbackPublicKey: fallback.publicKey });
+		const loaded = loadExecSigner(proj, args(["x", "-e", "1", "--key-file", mainPath, "--fallback-key-file", join(root, "missing-fallback.key")]));
+		expect(Object.keys(loaded)).toEqual(["main"]);
+		expect(loaded.main.publicKey).toBe(main.publicKey);
+		const revoked = project({ signingPublicKeys: [main.publicKey], revokedKeys: [main.publicKey] });
+		expect(() => loadExecSigner(revoked, args(["x", "-e", "1", "--key-file", mainPath]))).toThrow("revoked");
 	});
 
 	test("a POST that throws (network, abort, 5xx) still logs the exec as unknown: it may have run", async () => {
@@ -400,24 +547,28 @@ describe("typetorch exec <JobId>", () => {
 describe("exec grant / revoke / log", () => {
 	test("grant refuses without an interactive terminal (agents can't self-grant)", async () => {
 		const proj = project();
-		const done = await run(proj, () => execRun(args(["grant", "--minutes", "30"]), { io: scriptedInteraction({ interactive: false }), now: () => NOW }));
+		const done = await run(proj, () => execRun(args(["grant", "--job", JOB]), { io: scriptedInteraction({ interactive: false }), now: () => NOW }));
 		expect(done.code).toBe(2);
 		expect(done.err).toContain("interactive terminal");
 		expect(existsSync(grantPath(join(proj.root, ".typetorch")))).toBe(false);
 	});
 
-	test("grant at a terminal: y writes { until, job, at }; N writes nothing; minutes are 1-240", async () => {
+	test("grant at a terminal: --job required; y writes { until, job, at }; N writes nothing; minutes 1-30, default 15", async () => {
 		const proj = project();
 		const dir = join(proj.root, ".typetorch");
-		const no = await run(proj, () => execRun(args(["grant"]), { io: scriptedInteraction({ answers: ["n"] }), now: () => NOW }));
+		expect((await run(proj, () => execRun(args(["grant"]), { io: scriptedInteraction({ answers: ["y"] }), now: () => NOW }))).error?.message).toContain("needs --job");
+		const no = await run(proj, () => execRun(args(["grant", "--job", JOB]), { io: scriptedInteraction({ answers: ["n"] }), now: () => NOW }));
 		expect(no.code).toBe(2);
 		expect(readGrant(dir)).toBeUndefined();
 		const io = scriptedInteraction({ answers: ["y"] });
-		const yes = await run(proj, () => execRun(args(["grant", "--minutes", "45", "--job", JOB]), { io, now: () => NOW }));
+		const yes = await run(proj, () => execRun(args(["grant", "--job", JOB]), { io, now: () => NOW }));
 		expect(yes.code).toBe(0);
-		expect(io.asked[0]).toContain(`prod-rules server ${JOB} for 45 minutes`);
-		expect(readGrant(dir)).toEqual({ until: NOW + 45 * 60_000, job: JOB, at: NOW });
-		expect((await run(proj, () => execRun(args(["grant", "--minutes", "241"]), { io: scriptedInteraction({ answers: ["y"] }) }))).error?.message).toContain("1-240");
+		expect(io.asked[0]).toContain(`prod-rules server ${JOB} for 15 minutes`);
+		expect(readGrant(dir)).toEqual({ until: NOW + 15 * 60_000, job: JOB, at: NOW });
+		expect((await run(proj, () => execRun(args(["grant", "--job", JOB, "--minutes", "30"]), { io: scriptedInteraction({ answers: ["y"] }), now: () => NOW }))).code).toBe(0);
+		expect(readGrant(dir)?.until).toBe(NOW + 30 * 60_000);
+		expect((await run(proj, () => execRun(args(["grant", "--job", JOB, "--minutes", "31"]), { io: scriptedInteraction({ answers: ["y"] }) }))).error?.message).toContain("1-30");
+		expect((await run(proj, () => execRun(args(["grant", "--job", "studio"]), { io: scriptedInteraction({ answers: ["y"] }) }))).error?.message).toContain("isn't a JobId");
 		expect((await run(proj, () => execRun(args(["revoke"]), {}))).code).toBe(0);
 		expect(readGrant(dir)).toBeUndefined();
 	});

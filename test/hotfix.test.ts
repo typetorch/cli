@@ -75,7 +75,7 @@ function draft(over: Partial<HotfixDraftFull> = {}): HotfixDraftFull {
 describe("the agent guard", () => {
 	test("publishing, approving, signing and key commands are refused under TYPETORCH_AGENT; reads and builds are not", () => {
 		const env = { [AGENT_VAR]: "hotfix-draft" };
-		for (const c of ["deploy", "approve", "reject", "upload", "promote", "rollback", "keys", "kernel", "access", "settings", "hotfix", "twin", "bisect", "pin", "preview"]) expect(agentRefusal(c, env)).toContain("refused");
+		for (const c of ["deploy", "approve", "reject", "upload", "promote", "rollback", "keys", "kernel", "access", "settings", "hotfix", "twin", "bisect", "pin", "preview", "exec"]) expect(agentRefusal(c, env)).toContain("refused");
 		for (const c of ["build", "test", "servers", "alerts", "proposals", "deployments", "report"]) expect(agentRefusal(c, env)).toBeUndefined();
 		expect(agentRefusal("approve", {})).toBeUndefined();
 	});
