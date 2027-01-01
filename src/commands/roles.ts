@@ -28,6 +28,9 @@ typetorch roles delete <name>
   Built-in roles: admin (everything; ${ADMIN_TOKEN_VAR} is in it) and fleet (send game data: the fleet key game servers
   hold) are fixed; viewer (read the explorer, run SQL), analyst (viewer + the id lookup), support (one player's rows +
   the id lookup) and lookup (the id lookup only) can be edited but not deleted or renamed.
+  exec (backend 2027-01+) is fixed too: it holds fleet:exec (remote exec) only, and no key or user has it by default;
+  admin doesn't include fleet:exec. The admin token and owner sessions hold it; give a key the exec role with
+  typetorch apikeys create <name> --role exec (only the admin token or an owner can grant it).
   list     every role with its permissions and how many keys and users have it, then every permission in words
   create   a custom role: --permissions takes the names from \`roles list\` (comma-separated or repeated); you can only
            give permissions you hold. Name: 1-32 characters of a-z 0-9 . _ -, not a built-in's

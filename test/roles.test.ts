@@ -186,6 +186,14 @@ describe("roles", () => {
 		expect(out).toMatch(/ops\s+custom\s+explorer:read,fleet:debug\s+0\s+1/);
 		expect(out).toContain("explorer:read  See the explorer.");
 	});
+	test("exec is a built-in role (plans/37 v2): roles create exec shows the backend's 409", async () => {
+		const backend = fakeBackend({ "POST /v1/admin/roles": [409, { error: "exec is a built-in role" }] });
+		const proj = project();
+		const done = await run(proj, () => rolesCommand(roles(["create", "exec", "--permissions", "fleet:exec"]), { fetch: backend.fetch }));
+		expect(done.error?.message).toContain("exec is a built-in role");
+		expect(backend.calls).toHaveLength(1);
+	});
+
 	test("create, edit (a built-in editable one too), delete: the requests", async () => {
 		const backend = fakeBackend({
 			"POST /v1/admin/roles": [201, { role: ROLES.roles[2] }],

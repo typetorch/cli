@@ -15,6 +15,7 @@ import { SETTINGS_USAGE, settingsCommand, settingsFlags } from "./commands/setti
 import { EXPERIMENT_USAGE, experimentCommand, experimentFlags } from "./commands/experiment.ts";
 import { ANALYTICS_USAGE, analyticsCommand, analyticsFlags } from "./commands/analytics.ts";
 import { deployCommand, deployFlags } from "./commands/deploy.ts";
+import { EXEC_USAGE, execCommand, execFlags } from "./commands/exec.ts";
 import { doctorCommand, doctorFlags } from "./commands/doctor.ts";
 import {
 	ALERTS_USAGE,
@@ -414,6 +415,12 @@ ${ROLLOUT_USAGE}`,
 		run: (args) => serversCommand(args),
 		summary: "live servers: branch, build, health, players",
 		usage: SERVERS_USAGE,
+	},
+	exec: {
+		flags: execFlags,
+		run: (args) => execCommand(args),
+		summary: "run a signed Luau snippet on one live server and print its output (remote exec)",
+		usage: EXEC_USAGE,
 	},
 	report: {
 		flags: reportFlags,

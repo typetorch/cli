@@ -207,6 +207,29 @@ describe("keys create", () => {
 		expect(failed.error?.message).not.toContain(KEY);
 	});
 
+	test("a remote exec key (plans/37 v2): --role exec (the built-in role) in both forms sends roles [exec]; refusals are explained", async () => {
+		const proj = project();
+		const made = fakeBackend({ "POST /v1/admin/keys": [201, { ...CREATED, roles: ["exec"], permissions: ["fleet:exec"] }] });
+		expect((await run(proj, () => keysCommand(keys(["create", "exec-bot", "--role", "exec"]), { fetch: made.fetch }))).error).toBeUndefined();
+		expect((await run(proj, () => keysCommand(keys(["create", "--name", "exec-bot", "--role", "exec", "--expires", "90d"]), { fetch: made.fetch }))).error).toBeUndefined();
+		expect(made.calls.map((c) => c.body)).toEqual([
+			{ name: "exec-bot", roles: ["exec"] },
+			{ name: "exec-bot", roles: ["exec"], expiresDays: 90 },
+		]);
+		// A backend before plans/37 v2 has no exec role.
+		const missing = fakeBackend({ "POST /v1/admin/keys": [400, { error: 'no role named "exec"' }], "GET /v1/admin/roles": [200, { roles: [] }] });
+		const refused = await run(proj, () => keysCommand(keys(["create", "exec-bot", "--role", "exec"]), { fetch: missing.fetch }));
+		expect(refused.error?.message).toContain('no role named "exec"');
+		expect(refused.error?.message).toContain("update the backend");
+		expect(refused.error?.message).not.toContain("roles create");
+		// A caller that can't grant it (not the admin token or an owner).
+		const denied = fakeBackend({ "POST /v1/admin/keys": [403, { error: "you can't grant fleet:exec" }] });
+		expect((await run(proj, () => keysCommand(keys(["create", "exec-bot", "--role", "exec"]), { fetch: denied.fetch }))).error?.message).toContain("Only the admin token or an owner");
+		// Other roles get the backend's answer as it is.
+		const other = await run(proj, () => keysCommand(keys(["create", "bot", "--role", "ops"]), { fetch: missing.fetch }));
+		expect(other.error?.message).not.toContain("fleet:exec");
+	});
+
 	test("the key appears in no other command's output", async () => {
 		const proj = project();
 		const backend = fakeBackend({ "POST /v1/admin/keys": [201, CREATED], "GET /v1/admin/keys": [200, LISTED], "GET /v1/admin/keys?all=1": [200, LISTED], [`DELETE /v1/admin/keys/${ID}`]: [200, { ok: true, id: ID, revokedAt: "2026-11-11T11:00:00.000Z" }] });

@@ -21,7 +21,7 @@
  * --expires next to --expires-days, and the older role `game` is the fleet role.
  */
 import { flagBool, flagList, flagString, UsageError, type ParsedArgs } from "../args.ts";
-import { backendCredentialsWarned, createApiKey, LEGACY_ROLE, listApiKeys, ownApiKeyId, regenerateApiKey, revokeApiKey, updateApiKeyRoles, type ApiKeyInfo, type BackendRequestOptions } from "../backend.ts";
+import { BackendError, backendCredentialsWarned, createApiKey, LEGACY_ROLE, listApiKeys, ownApiKeyId, regenerateApiKey, revokeApiKey, updateApiKeyRoles, type ApiKeyInfo, type BackendRequestOptions } from "../backend.ts";
 import { keyIdOf } from "../backendsetup.ts";
 import type { Project } from "../config.ts";
 import { ADMIN_TOKEN_VAR, BACKEND_KEY_VAR, registerSecret } from "../env.ts";
@@ -63,8 +63,12 @@ typetorch apikeys revoke <id>
            <name>         1-48 characters of a-z 0-9 . _ -, unique among active keys (--name <name> also works)
            --role         built-in: fleet (send game data: what game servers hold), viewer (read the explorer and run
                           SQL), analyst (viewer + the id lookup), support (one player's rows + the id lookup), lookup
-                          (the id lookup only), admin (everything); or a custom role. Comma-separated or repeated.
-                          "game" (the older name) is fleet. You can only give what you hold.
+                          (the id lookup only), admin (everything but fleet:exec); or a custom role. Comma-separated
+                          or repeated. "game" (the older name) is fleet. You can only give what you hold.
+           A key for \`typetorch exec\` (remote exec): --role exec, the backend's fixed built-in role that holds
+                          fleet:exec only (no key or user has it by default; only the admin token or an owner can
+                          grant it). The key can only queue signed execs and read the server it targets; the snippet
+                          must still be signed with the main prod key. Exec is as powerful as a prod deploy.
            --expires-days 1-3650 (default: never); --expires 90d / 365d / 1y also works
            An older backend (no roles yet) takes one of fleet, lookup, support, analyst, admin per key.
   list     every key: id, name, roles, expiry, last use, revoked; --all includes revoked keys. Keys the server got from
@@ -77,6 +81,18 @@ typetorch apikeys revoke <id>
            The game servers' fleet key: use \`typetorch backend setup --new-key\`, which also gives it to the servers
   revoke   ends a key at once (it answers 401 from then on). An older backend's built-in env:* keys can't be revoked:
            change the variable on the server instead. The game servers' fleet key: \`typetorch backend setup --new-key\``;
+
+/**
+ * A create with `--role exec` that was refused: plans/37 v2 backends have `exec` as a fixed built-in role (fleet:exec
+ * only), so "no role named exec" means the backend predates remote exec, and a 403 means the caller can't grant it (only
+ * the admin token or an owner can). Anything else passes through unchanged.
+ */
+export function withExecRoleHint(error: unknown, roles: readonly string[]): unknown {
+	if (!(error instanceof BackendError) || !roles.includes("exec")) return error;
+	if (error.status === 400 && /no role named/i.test(error.message)) return new BackendError(`${error.message}. This backend has no built-in exec role yet: update the backend (remote exec, plans/37 v2)`, error.status, error.body);
+	if (error.status === 403) return new BackendError(`${error.message}. Only the admin token or an owner can grant the exec role`, error.status, error.body);
+	return error;
+}
 
 /** `--expires 365d | 90d | 1y` as days (1-3650). */
 export function parseExpires(value: string | undefined): number | undefined {
@@ -226,7 +242,9 @@ export async function apiKeysCommand(sub: ApiKeySubcommand, args: ParsedArgs, de
 		const roles = parseRoles(flagList(args, "role"), { legacyGame: true });
 		const expiresDays = expiresForCreate(args);
 		const proj = project(args);
-		const created = await createApiKey(backendOptions(proj, deps.fetch), { name, roles, ...(expiresDays !== undefined ? { expiresDays } : {}) });
+		const created = await createApiKey(backendOptions(proj, deps.fetch), { name, roles, ...(expiresDays !== undefined ? { expiresDays } : {}) }).catch((error: unknown) => {
+			throw withExecRoleHint(error, roles);
+		});
 		if (isJson()) return emitJson(created);
 		info(bold(`API key created: ${created.id} "${created.name}", roles ${created.roles.join(", ") || "?"}${created.permissions.length ? ` (${created.permissions.join(", ")})` : ""}, expires ${when(created.expiresAt, "never")}`));
 		info("");

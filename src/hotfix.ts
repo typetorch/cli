@@ -80,6 +80,8 @@ export const AGENT_REFUSED: ReadonlySet<string> = new Set([
 	"bisect",
 	"hotfix",
 	"preview",
+	// Remote exec (plans/37 v2): as powerful as a prod deploy.
+	"exec",
 ]);
 
 /** Why a command is refused under TYPETORCH_AGENT, or undefined. */
@@ -303,7 +305,7 @@ Your job, on the git branch ${input.gitBranch} (it starts at ${input.base}):
 
 Rules (the TypeTorch agent playbook):
 - Never deploy, upload, publish, approve, sign, roll back or change keys, access or settings. No \`typetorch deploy\`,
-  \`approve\`, \`keys\`, \`kernel\`, \`upload\`, \`rollback\`, \`promote\`. The person running this does the build, the cloud test
+  \`approve\`, \`keys\`, \`kernel\`, \`upload\`, \`rollback\`, \`promote\`, \`exec\`. The person running this does the build, the cloud test
   and the deploy proposal after you exit; a person approves it.
 - Never read, print or store secrets: .env files, key files, API keys, cookies.
 - Never push, never switch branches, never install packages or download code.
@@ -312,7 +314,7 @@ Rules (the TypeTorch agent playbook):
 
 /** Claude Code's argv: interactive (the developer watches and answers its permission prompts), Opus 5.5. */
 export function claudeArgs(prompt: string, model = HOTFIX_MODEL, protect: { root: string; stateDir: string } = { root: ".", stateDir: "./.typetorch" }): string[] {
-	const denied = ["deploy", "approve", "reject", "keys", "kernel", "upload", "rollback", "promote", "pin", "access", "secrets", "settings", "apikeys"];
+	const denied = ["deploy", "approve", "reject", "keys", "kernel", "upload", "rollback", "promote", "pin", "access", "secrets", "settings", "apikeys", "exec"];
 	const tools = denied.flatMap((c) => [`Bash(typetorch ${c}:*)`, `Bash(tt ${c}:*)`, `Bash(bun run typetorch ${c}:*)`, `Bash(bunx typetorch ${c}:*)`, `Bash(npx typetorch ${c}:*)`]);
 	tools.push("Bash(git push:*)", "Bash(git checkout:*)", "Bash(git switch:*)", "Bash(npm install:*)", "Bash(bun add:*)", "Bash(curl:*)", "Bash(wget:*)");
 	// Secrets: never read or written.

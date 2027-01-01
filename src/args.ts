@@ -7,6 +7,7 @@
  *   --name [n]        optional: true alone, or the next argument when it is a whole number (`--wait`, `--wait 60`)
  *   --name [value]    maybe: true alone (or before another --flag), else the next argument (`--projects`, `--projects a,b`)
  *   --name value ...  list: like string, but repeatable; every value in order (`flagList`), the last in `flags`
+ *   -x value          a one-letter flag a command declares ("x"), e.g. `exec -e <code>`
  *   --                everything after is positional
  */
 
@@ -49,8 +50,9 @@ export function parseArgs(argv: string[], spec: FlagSpec): ParsedArgs {
 			flags.help = true;
 			continue;
 		}
-		if (arg.startsWith("--")) {
-			let name = arg.slice(2);
+		if (arg.startsWith("--") || (/^-[A-Za-z]$/.test(arg) && all[arg.slice(1)])) {
+			const short = !arg.startsWith("--");
+			let name = arg.replace(/^--?/, "");
 			let value: string | undefined;
 			const eq = name.indexOf("=");
 			if (eq !== -1) {
@@ -76,7 +78,8 @@ export function parseArgs(argv: string[], spec: FlagSpec): ParsedArgs {
 			}
 			if (value === undefined) {
 				value = argv[i + 1];
-				if (value === undefined || value.startsWith("--")) throw new UsageError(`--${name} needs a value`);
+				// A one-letter flag takes the next argument whatever it is (`exec -e "-- a comment"`).
+				if (value === undefined || (!short && value.startsWith("--"))) throw new UsageError(`--${name} needs a value`);
 				i++;
 			}
 			flags[name] = value;

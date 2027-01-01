@@ -91,7 +91,7 @@ export type EndpointSection = (typeof ENDPOINT_SECTIONS)[number];
 /**
  * A section as the endpoint check sees it: the experiment overrides left out (`backend.analytics.experiments`, the old
  * `analytics.experiments`), since they hold no address or key and `typetorch experiment` changes them on their own; so
- * are the extended recording dials (`extended` in both, `typetorch analytics extended`) and the notify keys (`backend.notify`, `typetorch notify key rotate`).
+ * are the extended recording dials (`extended` in both, `typetorch analytics extended`), the notify keys (`backend.notify`, `typetorch notify key rotate`) and the remote exec switch (`backend.exec`, `typetorch exec enable|disable`).
  */
 function endpointPart(body: SettingsBody, field: EndpointSection): string {
 	const value = JSON.parse(JSON.stringify(body[field] ?? null)) as Record<string, any> | null;
@@ -100,8 +100,12 @@ function endpointPart(body: SettingsBody, field: EndpointSection): string {
 		delete value.analytics.extended;
 		if (Object.keys(value.analytics).length === 0) delete value.analytics;
 	}
-	// The notify HMAC keys (notify key rotate) hold no address and no backend key either.
-	if (value && field === "backend") delete value.notify;
+	// The notify HMAC keys (notify key rotate) and the remote exec switch (exec enable|disable) hold no address and no
+	// backend key either.
+	if (value && field === "backend") {
+		delete value.notify;
+		delete value.exec;
+	}
 	if (value && field === "analytics") {
 		delete value.experiments;
 		delete value.extended;
