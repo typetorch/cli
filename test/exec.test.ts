@@ -313,7 +313,7 @@ interface Call {
 }
 
 /** A backend: the server row, the exec POST (answered at once, or 202 then answered on the 2nd poll). */
-function fakeBackend(options: { server?: unknown; state?: string; result?: unknown; failed?: string; pending?: boolean; postStatus?: number; postBody?: unknown; pollLimited?: number }) {
+function fakeBackend(options: { server?: unknown; state?: string; result?: unknown; failed?: string; pending?: boolean; postStatus?: number; postBody?: unknown; pollLimited?: number; pollStatus?: number }) {
 	const calls: Call[] = [];
 	let polls = 0;
 	const answer = () => (options.failed ? { id: "cmd-1", state: "failed", error: options.failed } : { id: "cmd-1", state: "done", ms: 30, result: options.result ?? { ok: true, returns: [1], output: [], ms: 3 } });
@@ -330,7 +330,7 @@ function fakeBackend(options: { server?: unknown; state?: string; result?: unkno
 		}
 		if (call.method === "GET" && u.pathname === `/v1/fleet/servers/${JOB}/commands/cmd-1`) {
 			polls++;
-			if (options.pollLimited && polls <= options.pollLimited) return json(429, { error: "too many requests" });
+			if (options.pollLimited && polls <= options.pollLimited) return json(options.pollStatus ?? 429, { error: options.pollStatus ? "internal error" : "too many requests" });
 			return json(200, polls >= 2 + (options.pollLimited ?? 0) ? answer() : { id: "cmd-1", state: "sent" });
 		}
 		return json(404, { error: "not found" });
@@ -443,6 +443,18 @@ describe("typetorch exec <JobId>", () => {
 		const thrown = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(proxy)));
 		expect(thrown.error).toBeDefined();
 		expect(readExecLog(join(proj.root, ".typetorch")).map((e) => e.outcome)).toEqual(["not_queued", "not_queued", "unknown"]);
+		// The backend's generic 500 can come after queueing (a throw while waiting): unknown, never not_queued.
+		const generic = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(fakeBackend({ postStatus: 500, postBody: { error: "internal error" } }))));
+		expect(generic.error).toBeDefined();
+		expect(readExecLog(join(proj.root, ".typetorch")).map((e) => e.outcome)).toEqual(["not_queued", "not_queued", "unknown", "unknown"]);
+	});
+
+	test("polling: a transient 5xx is retried until the answer comes", async () => {
+		const proj = project();
+		const backend = fakeBackend({ pending: true, pollLimited: 2, pollStatus: 500 });
+		const done = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(backend)));
+		expect(done.code).toBe(0);
+		expect(done.out).toContain("ok in 3 ms");
 	});
 
 	test("polling: a 429 from the backend's limiter is retried until the answer comes", async () => {

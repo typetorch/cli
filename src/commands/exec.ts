@@ -103,7 +103,7 @@ export const BYTECODE_VERSION_MAX = 14;
 /** The answer of a kernel without exec (op_not_allowed / not_supported). */
 export const NO_EXEC_KERNEL = "this server's kernel has no remote exec: typetorch kernel deploy, then new servers";
 /** The backend's per-caller daily exec quota (429). */
-export const QUOTA_HINT = "the backend's daily exec quota for this caller is used up (exec_quota): it resets by itself; the owner can raise it on the backend";
+export const QUOTA_HINT = "the backend's daily exec quota for this caller is used up (exec_quota): it resets by itself at 00:00 UTC";
 
 /** The kernel's refusal codes (contract v1 "Kernel checks" + v2's rules_mismatch and keys_pending): these exit 2, not 1. */
 export const REFUSALS = new Set(["disabled", "rules", "rules_mismatch", "keys_pending", "bad_request", "wrong_job", "expired", "too_far", "replay", "hash", "signature", "busy", "rate_limited"]);
@@ -485,8 +485,9 @@ function backend(proj: Project, deps: ExecDeps) {
 		} catch {
 			if (response.ok) throw new Error(`${method} ${path.split("?")[0]} answered something that isn't JSON`);
 		}
-		// A 5xx the backend itself answered (JSON with an error) is returned, not thrown: the POST reads it as "not queued".
-		const backendAnswer = response.status >= 500 && typeof parsed.error === "string";
+		// Only the backend's own "audit unavailable" 503 is known to come before queueing: returned, so the POST reads it as
+		// "not queued". Any other 5xx (a generic 500 may come after the exec was queued) is thrown: logged "unknown".
+		const backendAnswer = response.status === 503 && typeof parsed.error === "string" && /^exec_audit_unavailable\b/.test(parsed.error);
 		if (!response.ok && ![400, 403, 404, 409, 413, 429].includes(response.status) && !backendAnswer) {
 			throw new Error(fleetHint(response.status, text, host) ?? `${method} ${path.split("?")[0]} -> ${response.status} ${shortBody(text)}`);
 		}
@@ -615,7 +616,7 @@ async function runExec(args: ParsedArgs, deps: ExecDeps): Promise<number> {
 	try {
 		const posted = await call("POST", `/v1/fleet/servers/${encodeURIComponent(request.job)}/exec`, { args: payload, wait: POST_WAIT }, (POST_WAIT + 15) * 1000);
 		if (posted.status !== 200 && posted.status !== 202) {
-			// The backend answered before queueing (4xx, or its own 5xx like 503 exec_audit_unavailable): nothing ran.
+			// The backend answered before queueing (4xx, or its own 503 exec_audit_unavailable): nothing ran.
 			const why = typeof posted.body.error === "string" ? posted.body.error : shortBody(posted.text);
 			log("not_queued", undefined, `${posted.status}: ${why}`);
 			if (posted.status === 404 && !posted.body.error) throw new Error("the backend has no exec route (POST /v1/fleet/servers/<job>/exec): update the backend");
@@ -628,13 +629,20 @@ async function runExec(args: ParsedArgs, deps: ExecDeps): Promise<number> {
 		const deadline = now() + (request.timeout + 45) * 1000;
 		while ((view.state === "queued" || view.state === "sent") && now() < deadline) {
 			await sleep(1000);
-			const polled = await call("GET", `/v1/fleet/servers/${encodeURIComponent(request.job)}/commands/${encodeURIComponent(commandId)}`);
-			// Polling too fast for the backend's limiter: keep the last view and try again (the deadline still holds).
+			let polled: Awaited<ReturnType<typeof call>>;
+			try {
+				polled = await call("GET", `/v1/fleet/servers/${encodeURIComponent(request.job)}/commands/${encodeURIComponent(commandId)}`);
+			} catch {
+				// A transient 5xx or network error while polling: keep the last view and try again (the deadline still holds).
+				continue;
+			}
+			// Polling too fast for the backend's limiter: keep the last view and try again.
 			if (polled.status === 429) continue;
 			if (polled.status === 404) {
 				view = { ...view, state: "expired" };
 				break;
 			}
+			if (polled.status !== 200) throw new Error(`polling the exec answer: ${polled.status} ${typeof polled.body.error === "string" ? polled.body.error : shortBody(polled.text)}`);
 			view = polled.body;
 		}
 		const outcome = classify(view);
