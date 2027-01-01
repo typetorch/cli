@@ -128,6 +128,11 @@ describe("arguments", () => {
 		expect(parseExecArgs(args([JOB, "--file", "probes/round.luau", "--timeout", "30"]))).toEqual({ job: JOB, source: { kind: "file", path: "probes/round.luau" }, timeout: 30, label: "round.luau" });
 		expect(parseExecArgs(args([JOB, "-", "--label", "my\nprobe"]))).toEqual({ job: JOB, source: { kind: "stdin" }, timeout: 10, label: "my probe" });
 		expect(parseExecArgs(args([JOB, "-e", "return 1", "--label", "x".repeat(100)])).label).toHaveLength(80);
+		// C1 characters become spaces; the cut counts code points like the kernel (an emoji is 1, not 2 UTF-16 units).
+		expect(parseExecArgs(args([JOB, "-e", "1", "--label", "a\u009bb\u0085c"])).label).toBe("a b c");
+		const emoji = parseExecArgs(args([JOB, "-e", "1", "--label", "😀".repeat(100)])).label!;
+		expect(Array.from(emoji)).toHaveLength(80);
+		expect(emoji).toBe("😀".repeat(80));
 		expect(() => parseExecArgs(args([JOB]))).toThrow("exactly one way");
 		expect(() => parseExecArgs(args([JOB, "-e", "1", "--file", "a.luau"]))).toThrow("exactly one way");
 		expect(() => parseExecArgs(args([JOB, "-", "-e", "1"]))).toThrow("exactly one way");
@@ -203,13 +208,21 @@ describe("the answer", () => {
 	test("exit codes: ok 0, snippet error 1, kernel refusal 2, backend failure, expiry", () => {
 		expect(classify(done({ ok: true, returns: [1] })).code).toBe(0);
 		expect(classify(done({ ok: false, error: "attempt to index nil", traceback: "snippet:1" }))).toMatchObject({ code: 1, outcome: "error" });
-		expect(classify(done({ ok: false, error: "signature" }))).toMatchObject({ code: 2, outcome: "refused:signature" });
-		expect(classify(done({ ok: false, error: "disabled" })).code).toBe(2);
+		// A done item RAN: its error is the snippet's own, even when it reads like a refusal code (error("signature")).
+		expect(classify(done({ ok: false, error: "signature" }))).toMatchObject({ code: 1, outcome: "error", message: "signature" });
+		expect(classify(done({ ok: false, error: "disabled" })).code).toBe(1);
+		expect(classify({ state: "failed", error: "signature" })).toMatchObject({ code: 2, outcome: "refused:signature" });
 		expect(classify({ state: "failed", error: "rules_mismatch" })).toMatchObject({ code: 2, outcome: "refused:rules_mismatch" });
 		expect(classify({ state: "failed", error: "keys_pending" })).toMatchObject({ code: 2, outcome: "refused:keys_pending" });
 		expect(classify({ state: "failed", error: "signature" }).message).toContain("never the fallback key");
 		expect(classify({ state: "failed", error: "rate_limited" })).toMatchObject({ code: 2, outcome: "refused:rate_limited" });
 		expect(classify({ state: "failed", error: "unknown op exec" })).toMatchObject({ code: 2, outcome: "refused:op" });
+		// The kernel's real codes for an op it doesn't have.
+		for (const error of ["op_not_allowed: exec (read-only ops only)", "not_supported: exec is missing from this kernel"]) {
+			const c = classify({ state: "failed", error });
+			expect(c).toMatchObject({ code: 2, outcome: "refused:op" });
+			expect(c.message).toContain("this server's kernel has no remote exec: typetorch kernel deploy, then new servers");
+		}
 		expect(classify({ state: "failed", error: "the answer is not JSON" })).toMatchObject({ code: 1, outcome: "failed" });
 		expect(classify({ state: "expired" })).toMatchObject({ code: 1, outcome: "expired" });
 		expect(classify({ state: "sent" })).toMatchObject({ code: 1, outcome: "no answer" });
@@ -300,7 +313,7 @@ interface Call {
 }
 
 /** A backend: the server row, the exec POST (answered at once, or 202 then answered on the 2nd poll). */
-function fakeBackend(options: { server?: unknown; state?: string; result?: unknown; failed?: string; pending?: boolean; postStatus?: number; postBody?: unknown }) {
+function fakeBackend(options: { server?: unknown; state?: string; result?: unknown; failed?: string; pending?: boolean; postStatus?: number; postBody?: unknown; pollLimited?: number }) {
 	const calls: Call[] = [];
 	let polls = 0;
 	const answer = () => (options.failed ? { id: "cmd-1", state: "failed", error: options.failed } : { id: "cmd-1", state: "done", ms: 30, result: options.result ?? { ok: true, returns: [1], output: [], ms: 3 } });
@@ -317,7 +330,8 @@ function fakeBackend(options: { server?: unknown; state?: string; result?: unkno
 		}
 		if (call.method === "GET" && u.pathname === `/v1/fleet/servers/${JOB}/commands/cmd-1`) {
 			polls++;
-			return json(200, polls >= 2 ? answer() : { id: "cmd-1", state: "sent" });
+			if (options.pollLimited && polls <= options.pollLimited) return json(429, { error: "too many requests" });
+			return json(200, polls >= 2 + (options.pollLimited ?? 0) ? answer() : { id: "cmd-1", state: "sent" });
 		}
 		return json(404, { error: "not found" });
 	}) as unknown as typeof fetch;
@@ -408,7 +422,35 @@ describe("typetorch exec <JobId>", () => {
 		const pending = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(fakeBackend({ failed: "keys_pending" }))));
 		expect(pending.code).toBe(2);
 		expect(pending.err).toContain("key asset");
-		expect(readExecLog(join(proj.root, ".typetorch")).map((e) => e.outcome)).toEqual(["error", "refused:disabled", "refused:http-403", "refused:http-429", "refused:rules_mismatch", "refused:keys_pending"]);
+		expect(readExecLog(join(proj.root, ".typetorch")).map((e) => e.outcome)).toEqual(["error", "refused:disabled", "not_queued", "not_queued", "refused:rules_mismatch", "refused:keys_pending"]);
+	});
+
+	test("the backend refusing before queueing (503 exec_audit_unavailable, 429 exec_quota) logs not_queued, exit 2", async () => {
+		const proj = project();
+		const audit = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(fakeBackend({ postStatus: 503, postBody: { error: "exec_audit_unavailable: this server can't record execs, so it queues none" } }))));
+		expect(audit.error).toBeUndefined();
+		expect(audit.code).toBe(2);
+		expect(audit.err).toContain("exec_audit_unavailable");
+		const quota = await run(proj, () => execRun(args([JOB, "-e", "return 1", "--json"]), deps(fakeBackend({ postStatus: 429, postBody: { error: "exec_quota: 200 execs today" } }))), true);
+		expect(quota.code).toBe(2);
+		expect(JSON.parse(quota.out)).toMatchObject({ refused: true, code: "exec_quota", untrusted: true });
+		expect(JSON.parse(quota.out).message).toContain("daily exec quota");
+		const log = readExecLog(join(proj.root, ".typetorch"));
+		expect(log.map((e) => e.outcome)).toEqual(["not_queued", "not_queued"]);
+		expect(log[0].error).toContain("503: exec_audit_unavailable");
+		// A 5xx without the backend's JSON (a proxy) may have been queued: still thrown and logged unknown.
+		const proxy = fakeBackend({ postStatus: 502, postBody: "bad gateway" });
+		const thrown = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(proxy)));
+		expect(thrown.error).toBeDefined();
+		expect(readExecLog(join(proj.root, ".typetorch")).map((e) => e.outcome)).toEqual(["not_queued", "not_queued", "unknown"]);
+	});
+
+	test("polling: a 429 from the backend's limiter is retried until the answer comes", async () => {
+		const proj = project();
+		const backend = fakeBackend({ pending: true, pollLimited: 2 });
+		const done = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(backend)));
+		expect(done.code).toBe(0);
+		expect(done.out).toContain("ok in 3 ms");
 	});
 
 	const prodRow = { job: JOB, branch: "main", serverType: "public", channel: "prod", rules: "prod", execRuns: 0 };
@@ -612,6 +654,28 @@ describe("exec enable / disable (backend.exec in the signed settings record)", (
 		await run(proj, () => execRun(args(["disable"]), { oc: cloud.oc, settingsSigner: s, fetch: okFetch }));
 		expect(bodyOf(cloud).backend?.exec).toEqual({ enabled: false, rules: ["dev"] });
 		expect(withBackend(bodyOf(cloud), { url: "https://tt.example", key: "k".repeat(40) }).backend?.exec).toEqual({ enabled: false, rules: ["dev"] });
+	});
+
+	test("disable: no write when already off (or never set); keeps the rules it finds", async () => {
+		const proj = project();
+		const s = dual();
+		for (const exec of [undefined, { enabled: false, rules: ["dev", "prod"] as ("dev" | "prod")[] }]) {
+			const body = base();
+			if (exec && body.backend) body.backend.exec = exec;
+			const cloud = seeded(s, body);
+			const before = JSON.stringify(cloud.values.settings);
+			const done = await run(proj, () => execRun(args(["disable", "--json"]), { oc: cloud.oc, settingsSigner: s, fetch: okFetch }), true);
+			expect(done.error).toBeUndefined();
+			expect(JSON.stringify(cloud.values.settings)).toBe(before);
+			expect(JSON.parse(done.out)).toMatchObject({ outcome: "unchanged", pinged: false });
+			expect(cloud.calls.filter((c) => !c.startsWith("GET"))).toEqual([]);
+			expect(cloud.published).toEqual([]);
+		}
+		const body = base();
+		if (body.backend) body.backend.exec = { enabled: true, rules: ["dev", "prod"] };
+		const cloud = seeded(s, body);
+		await run(proj, () => execRun(args(["disable"]), { oc: cloud.oc, settingsSigner: s, fetch: okFetch }));
+		expect(bodyOf(cloud).backend?.exec).toEqual({ enabled: false, rules: ["dev", "prod"] });
 	});
 
 	test("--prod needs a person at a terminal (y/N)", async () => {

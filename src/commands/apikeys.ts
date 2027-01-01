@@ -65,10 +65,10 @@ typetorch apikeys revoke <id>
                           SQL), analyst (viewer + the id lookup), support (one player's rows + the id lookup), lookup
                           (the id lookup only), admin (everything but fleet:exec); or a custom role. Comma-separated
                           or repeated. "game" (the older name) is fleet. You can only give what you hold.
-           A key for \`typetorch exec\` (remote exec): fleet:exec is in no built-in role, so make one that names it
-                          first: typetorch roles create exec --permissions fleet:exec, then create --role exec.
-                          The key can only queue signed execs and read the server it targets; the snippet must
-                          still be signed with the main prod key. Exec is as powerful as a prod deploy.
+           A key for \`typetorch exec\` (remote exec): --role exec, the backend's fixed built-in role that holds
+                          fleet:exec only (no key or user has it by default; only the admin token or an owner can
+                          grant it). The key can only queue signed execs and read the server it targets; the snippet
+                          must still be signed with the main prod key. Exec is as powerful as a prod deploy.
            --expires-days 1-3650 (default: never); --expires 90d / 365d / 1y also works
            An older backend (no roles yet) takes one of fleet, lookup, support, analyst, admin per key.
   list     every key: id, name, roles, expiry, last use, revoked; --all includes revoked keys. Keys the server got from
@@ -82,16 +82,16 @@ typetorch apikeys revoke <id>
   revoke   ends a key at once (it answers 401 from then on). An older backend's built-in env:* keys can't be revoked:
            change the variable on the server instead. The game servers' fleet key: \`typetorch backend setup --new-key\``;
 
-/** The role a remote exec key needs (plans/37 v2): not built in, made once with this command. */
-export const EXEC_ROLE_COMMAND = "typetorch roles create exec --permissions fleet:exec --description \"remote exec (typetorch exec)\"";
-
 /**
- * A create that named the role `exec` and was refused (400 / 404 / 422: most likely no such role yet, since fleet:exec is
- * in no built-in role): the same error with the command that makes the role. Anything else passes through unchanged.
+ * A create with `--role exec` that was refused: plans/37 v2 backends have `exec` as a fixed built-in role (fleet:exec
+ * only), so "no role named exec" means the backend predates remote exec, and a 403 means the caller can't grant it (only
+ * the admin token or an owner can). Anything else passes through unchanged.
  */
 export function withExecRoleHint(error: unknown, roles: readonly string[]): unknown {
-	if (!(error instanceof BackendError) || !roles.includes("exec") || ![400, 404, 422].includes(error.status)) return error;
-	return new BackendError(`${error.message}. A remote exec key needs a role holding fleet:exec, which no built-in role has: make it once with \`${EXEC_ROLE_COMMAND}\`, then run this again`, error.status, error.body);
+	if (!(error instanceof BackendError) || !roles.includes("exec")) return error;
+	if (error.status === 400 && /no role named/i.test(error.message)) return new BackendError(`${error.message}. This backend has no built-in exec role yet: update the backend (remote exec, plans/37 v2)`, error.status, error.body);
+	if (error.status === 403) return new BackendError(`${error.message}. Only the admin token or an owner can grant the exec role`, error.status, error.body);
+	return error;
 }
 
 /** `--expires 365d | 90d | 1y` as days (1-3650). */

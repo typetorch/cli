@@ -207,7 +207,7 @@ describe("keys create", () => {
 		expect(failed.error?.message).not.toContain(KEY);
 	});
 
-	test("a remote exec key (plans/37 v2): --role exec in both forms sends roles [exec]; an unknown-role refusal names the roles create command", async () => {
+	test("a remote exec key (plans/37 v2): --role exec (the built-in role) in both forms sends roles [exec]; refusals are explained", async () => {
 		const proj = project();
 		const made = fakeBackend({ "POST /v1/admin/keys": [201, { ...CREATED, roles: ["exec"], permissions: ["fleet:exec"] }] });
 		expect((await run(proj, () => keysCommand(keys(["create", "exec-bot", "--role", "exec"]), { fetch: made.fetch }))).error).toBeUndefined();
@@ -216,10 +216,15 @@ describe("keys create", () => {
 			{ name: "exec-bot", roles: ["exec"] },
 			{ name: "exec-bot", roles: ["exec"], expiresDays: 90 },
 		]);
-		const missing = fakeBackend({ "POST /v1/admin/keys": [400, { error: "unknown role: exec" }], "GET /v1/admin/roles": [200, { roles: [] }] });
+		// A backend before plans/37 v2 has no exec role.
+		const missing = fakeBackend({ "POST /v1/admin/keys": [400, { error: 'no role named "exec"' }], "GET /v1/admin/roles": [200, { roles: [] }] });
 		const refused = await run(proj, () => keysCommand(keys(["create", "exec-bot", "--role", "exec"]), { fetch: missing.fetch }));
-		expect(refused.error?.message).toContain("unknown role: exec");
-		expect(refused.error?.message).toContain("typetorch roles create exec --permissions fleet:exec");
+		expect(refused.error?.message).toContain('no role named "exec"');
+		expect(refused.error?.message).toContain("update the backend");
+		expect(refused.error?.message).not.toContain("roles create");
+		// A caller that can't grant it (not the admin token or an owner).
+		const denied = fakeBackend({ "POST /v1/admin/keys": [403, { error: "you can't grant fleet:exec" }] });
+		expect((await run(proj, () => keysCommand(keys(["create", "exec-bot", "--role", "exec"]), { fetch: denied.fetch }))).error?.message).toContain("Only the admin token or an owner");
 		// Other roles get the backend's answer as it is.
 		const other = await run(proj, () => keysCommand(keys(["create", "bot", "--role", "ops"]), { fetch: missing.fetch }));
 		expect(other.error?.message).not.toContain("fleet:exec");

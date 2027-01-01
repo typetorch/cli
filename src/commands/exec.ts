@@ -14,7 +14,7 @@
  *
  * The kernel runs it in the Fiu VM (vendored) with an interrupt budget and a deadline, if the signed settings record's
  * `backend.exec` allows it (`exec enable [--prod]`). Exec is as powerful as a prod deploy: the gate stops accidents and
- * agents acting alone (they can't answer a y/N or make a grant), but anything that holds the main key can sign; the
+ * makes an agent ask (the CLI asks y/N and makes grants only at a terminal), but anything that holds the main key can sign; the
  * protection against that is detection (the backend's append-only audit and an alert on every exec), not prevention.
  * Every exec is appended to <state dir>/exec-log.jsonl with its full source (the backend keeps the bytecode).
  * What the server sends back is game data: control characters are stripped before printing, `--json` marks it
@@ -71,7 +71,7 @@ typetorch exec log [--limit <n>]
   after the JobId, branch, rules, timeout, label, hash and the first 40 source lines. Without a terminal (agents,
   scripts, code on stdin) it is refused unless a grant for that JobId is live.
   grant    lets runs without a terminal exec on ONE prod-rules server (--job is required; no blanket grants) for
-           --minutes (default 15, at most 30): y/N at your terminal. Agents can't make one.
+           --minutes (default 15, at most 30): y/N at your terminal; the CLI won't make one without a terminal.
   revoke   ends the grant now.
   enable   turns remote exec on for dev-rules servers (--prod: for prod-rules servers too; y/N at your terminal).
            Writes backend.exec into the signed settings record and pings servers. enable without --prod turns prod off.
@@ -100,6 +100,11 @@ export const POST_WAIT = 40;
 /** Bytecode versions Fiu (the kernel's VM) takes. */
 export const BYTECODE_VERSION_MIN = 3;
 export const BYTECODE_VERSION_MAX = 14;
+/** The answer of a kernel without exec (op_not_allowed / not_supported). */
+export const NO_EXEC_KERNEL = "this server's kernel has no remote exec: typetorch kernel deploy, then new servers";
+/** The backend's per-caller daily exec quota (429). */
+export const QUOTA_HINT = "the backend's daily exec quota for this caller is used up (exec_quota): it resets by itself; the owner can raise it on the backend";
+
 /** The kernel's refusal codes (contract v1 "Kernel checks" + v2's rules_mismatch and keys_pending): these exit 2, not 1. */
 export const REFUSALS = new Set(["disabled", "rules", "rules_mismatch", "keys_pending", "bad_request", "wrong_job", "expired", "too_far", "replay", "hash", "signature", "busy", "rate_limited"]);
 
@@ -177,7 +182,8 @@ export function parseExecArgs(args: ParsedArgs): ExecRequestArgs {
 	if (timeout < EXEC_TIMEOUT_MIN || timeout > EXEC_TIMEOUT_MAX) throw new UsageError(`--timeout must be ${EXEC_TIMEOUT_MIN}-${EXEC_TIMEOUT_MAX} seconds`);
 	let label = flagString(args, "label") ?? (file !== undefined ? basename(file) : undefined);
 	if (label !== undefined) {
-		label = label.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, LABEL_MAX);
+		// C0, DEL and C1 become spaces; cut at 80 code points (what the kernel counts), never inside a surrogate pair.
+		label = Array.from(label.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim()).slice(0, LABEL_MAX).join("").trim();
 		if (!label) label = undefined;
 	}
 	const source: ExecRequestArgs["source"] = code !== undefined ? { kind: "eval", code } : file !== undefined ? { kind: "file", path: file } : { kind: "stdin" };
@@ -395,14 +401,14 @@ export function classify(view: unknown): Outcome {
 	if (state === "done") {
 		const r = obj(v.result);
 		if (r.ok === true) return { code: 0, outcome: "ok" };
-		const error = typeof r.error === "string" ? r.error : "failed";
-		if (REFUSALS.has(error) && r.traceback === undefined) return { code: 2, outcome: `refused:${error}`, message: REFUSAL_HINTS[error] };
-		return { code: 1, outcome: "error", message: error };
+		// A done item is a snippet that RAN (kernel: refusals are failed answers, never results), so its error is the
+		// snippet's own text, even when it reads like a refusal code (`error("signature")`).
+		return { code: 1, outcome: "error", message: typeof r.error === "string" ? r.error : "failed" };
 	}
 	if (state === "failed") {
 		const error = typeof v.error === "string" ? v.error : "failed";
 		if (REFUSALS.has(error)) return { code: 2, outcome: `refused:${error}`, message: REFUSAL_HINTS[error] };
-		if (/unknown op|not allowed|unsupported/i.test(error)) return { code: 2, outcome: "refused:op", message: `${error} (the server's kernel is older than 0.6, or remote exec isn't built in)` };
+		if (/^(op_not_allowed|not_supported)\b/.test(error) || /unknown op/i.test(error)) return { code: 2, outcome: "refused:op", message: `${error}: ${NO_EXEC_KERNEL}` };
 		return { code: 1, outcome: "failed", message: error };
 	}
 	if (state === "expired") return { code: 1, outcome: "expired", message: "the server never answered (closed, not on kernel 0.6, or not polling)" };
@@ -479,7 +485,9 @@ function backend(proj: Project, deps: ExecDeps) {
 		} catch {
 			if (response.ok) throw new Error(`${method} ${path.split("?")[0]} answered something that isn't JSON`);
 		}
-		if (!response.ok && ![400, 403, 404, 409, 413, 429].includes(response.status)) {
+		// A 5xx the backend itself answered (JSON with an error) is returned, not thrown: the POST reads it as "not queued".
+		const backendAnswer = response.status >= 500 && typeof parsed.error === "string";
+		if (!response.ok && ![400, 403, 404, 409, 413, 429].includes(response.status) && !backendAnswer) {
 			throw new Error(fleetHint(response.status, text, host) ?? `${method} ${path.split("?")[0]} -> ${response.status} ${shortBody(text)}`);
 		}
 		return { status: response.status, body: parsed, text };
@@ -607,10 +615,12 @@ async function runExec(args: ParsedArgs, deps: ExecDeps): Promise<number> {
 	try {
 		const posted = await call("POST", `/v1/fleet/servers/${encodeURIComponent(request.job)}/exec`, { args: payload, wait: POST_WAIT }, (POST_WAIT + 15) * 1000);
 		if (posted.status !== 200 && posted.status !== 202) {
+			// The backend answered before queueing (4xx, or its own 5xx like 503 exec_audit_unavailable): nothing ran.
 			const why = typeof posted.body.error === "string" ? posted.body.error : shortBody(posted.text);
+			log("not_queued", undefined, `${posted.status}: ${why}`);
 			if (posted.status === 404 && !posted.body.error) throw new Error("the backend has no exec route (POST /v1/fleet/servers/<job>/exec): update the backend");
-			log(`refused:http-${posted.status}`, undefined, why);
-			return refuse(`the backend refused the exec (${posted.status}): ${why}`, { untrusted: true });
+			if (posted.status === 429 && /^exec_quota\b/.test(why)) return refuse(`${QUOTA_HINT} (${why})`, { untrusted: true, code: "exec_quota" });
+			return refuse(`the backend didn't queue the exec (${posted.status}): ${why}`, { untrusted: true });
 		}
 		let view: Json = posted.body;
 		const commandId = typeof view.id === "string" ? view.id : id;
@@ -619,6 +629,8 @@ async function runExec(args: ParsedArgs, deps: ExecDeps): Promise<number> {
 		while ((view.state === "queued" || view.state === "sent") && now() < deadline) {
 			await sleep(1000);
 			const polled = await call("GET", `/v1/fleet/servers/${encodeURIComponent(request.job)}/commands/${encodeURIComponent(commandId)}`);
+			// Polling too fast for the backend's limiter: keep the last view and try again (the deadline still holds).
+			if (polled.status === 429) continue;
 			if (polled.status === 404) {
 				view = { ...view, state: "expired" };
 				break;
@@ -655,7 +667,7 @@ async function grantCommand(args: ParsedArgs, deps: ExecDeps): Promise<number> {
 	if (minutes < 1 || minutes > GRANT_MAX_MINUTES) throw new UsageError(`--minutes must be 1-${GRANT_MAX_MINUTES}`);
 	const io = deps.io ?? interaction();
 	if (!io.interactive) {
-		return refuse("an exec grant needs the owner at an interactive terminal (stdin, stdout and stderr all terminals); agents and scripts can't make one");
+		return refuse("an exec grant needs the owner at an interactive terminal (stdin, stdout and stderr all terminals); the CLI won't make one without a terminal");
 	}
 	const proj = project(args);
 	const now = (deps.now ?? Date.now)();
@@ -715,17 +727,23 @@ async function switchCommand(args: ParsedArgs, deps: ExecDeps, enable: boolean):
 			return refuse("cancelled; nothing written");
 		}
 	}
-	const next: BackendExec = enable ? { enabled: true, rules: prod ? ["dev", "prod"] : ["dev"] } : { enabled: false, rules: ["dev"] };
 	let noBackend = false;
+	let desired: BackendExec | undefined;
 	const mutate = (body: SettingsBody): SettingsBody | undefined => {
 		if (!body.backend) {
 			noBackend = true;
 			return undefined;
 		}
 		const before = body.backend.exec;
-		if (before && before.enabled === next.enabled && JSON.stringify(before.rules) === JSON.stringify(next.rules)) return undefined;
-		if (!enable && before) next.rules = [...before.rules];
-		return { ...body, backend: { ...body.backend, exec: next } };
+		// Computed from the record as read (it may be re-read on a conflict): disable keeps the rules it finds.
+		if (!enable) {
+			desired = { enabled: false, rules: before ? [...before.rules] : ["dev"] };
+			if (!before || before.enabled === false) return undefined;
+		} else {
+			desired = { enabled: true, rules: prod ? ["dev", "prod"] : ["dev"] };
+			if (before && before.enabled === true && JSON.stringify(before.rules) === JSON.stringify(desired.rules)) return undefined;
+		}
+		return { ...body, backend: { ...body.backend, exec: desired } };
 	};
 	const what = enable ? `exec enable${prod ? " --prod" : ""}` : "exec disable";
 	const oc = deps.oc ?? openCloud("deploy")!;
@@ -733,11 +751,11 @@ async function switchCommand(args: ParsedArgs, deps: ExecDeps, enable: boolean):
 	const result = await changeSettings({ proj, oc, signer, mutate, what, noPing: flagBool(args, "no-ping"), now: deps.now ? () => new Date(deps.now!()) : undefined, fetch: deps.fetch });
 	if (noBackend) throw new Error("the settings record has no backend section: run `typetorch backend setup` first (servers get exec through the backend); nothing was written");
 	if (isJson()) {
-		emitJson({ outcome: result.outcome ?? null, seq: result.seq ?? null, pinged: result.pinged ?? false, exec: result.after?.backend?.exec ?? next });
+		emitJson({ outcome: result.outcome ?? null, seq: result.seq ?? null, pinged: result.pinged ?? false, exec: result.after?.backend?.exec ?? desired ?? null });
 		return 0;
 	}
 	reportChange(result, what);
-	const exec = result.after?.backend?.exec ?? next;
+	const exec = result.after?.backend?.exec ?? desired ?? { enabled: false, rules: ["dev"] };
 	info(dim(`  remote exec ${exec.enabled ? `on for ${exec.rules.join(" + ")} rules${exec.rules.includes("prod") ? "" : " (prod-rules servers refuse)"}` : "off"}; kernels before 0.6 ignore it`));
 	return 0;
 }

@@ -186,11 +186,12 @@ describe("roles", () => {
 		expect(out).toMatch(/ops\s+custom\s+explorer:read,fleet:debug\s+0\s+1/);
 		expect(out).toContain("explorer:read  See the explorer.");
 	});
-	test("the remote exec role (plans/37 v2): the command apikeys prints sends name exec with fleet:exec", async () => {
-		const backend = fakeBackend({ "POST /v1/admin/roles": [201, { role: { name: "exec", permissions: ["fleet:exec"], builtIn: false, editable: true, description: "remote exec (typetorch exec)", keys: 0, users: 0 } }] });
+	test("exec is a built-in role (plans/37 v2): roles create exec shows the backend's 409", async () => {
+		const backend = fakeBackend({ "POST /v1/admin/roles": [409, { error: "exec is a built-in role" }] });
 		const proj = project();
-		expect((await run(proj, () => rolesCommand(roles(["create", "exec", "--permissions", "fleet:exec", "--description", "remote exec (typetorch exec)"]), { fetch: backend.fetch }))).error).toBeUndefined();
-		expect(backend.calls).toEqual([{ method: "POST", path: "/v1/admin/roles", body: { name: "exec", permissions: ["fleet:exec"], description: "remote exec (typetorch exec)" } }]);
+		const done = await run(proj, () => rolesCommand(roles(["create", "exec", "--permissions", "fleet:exec"]), { fetch: backend.fetch }));
+		expect(done.error?.message).toContain("exec is a built-in role");
+		expect(backend.calls).toHaveLength(1);
 	});
 
 	test("create, edit (a built-in editable one too), delete: the requests", async () => {
