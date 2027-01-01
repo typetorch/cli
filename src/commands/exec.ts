@@ -555,7 +555,7 @@ async function runExec(args: ParsedArgs, deps: ExecDeps): Promise<number> {
 
 	// Which rules the server runs (and that the backend knows it).
 	const row = await call("GET", `/v1/fleet/servers/${encodeURIComponent(request.job)}`);
-	if (row.status === 403) return refuse(`the backend refused to read server ${request.job} (403): ${typeof row.body.error === "string" ? row.body.error : "the admin role (or fleet:exec) is needed"}`);
+	if (row.status === 403) return refuse(`the backend refused to read server ${request.job} (403): ${typeof row.body.error === "string" ? row.body.error : "the admin role (or fleet:exec) is needed"}`, { untrusted: true });
 	if (row.status === 404 && row.body.state === undefined) return refuse(`the backend doesn't know server ${request.job} (\`typetorch servers\` lists the live ones)`);
 	const state = typeof row.body.state === "string" ? row.body.state : "unknown";
 	if (state === "closed" || state === "gone" || state === "unknown") return refuse(`server ${request.job} is ${state === "unknown" ? "unknown to the backend" : state} (\`typetorch servers\` lists the live ones)`);
@@ -610,7 +610,7 @@ async function runExec(args: ParsedArgs, deps: ExecDeps): Promise<number> {
 			const why = typeof posted.body.error === "string" ? posted.body.error : shortBody(posted.text);
 			if (posted.status === 404 && !posted.body.error) throw new Error("the backend has no exec route (POST /v1/fleet/servers/<job>/exec): update the backend");
 			log(`refused:http-${posted.status}`, undefined, why);
-			return refuse(`the backend refused the exec (${posted.status}): ${why}`);
+			return refuse(`the backend refused the exec (${posted.status}): ${why}`, { untrusted: true });
 		}
 		let view: Json = posted.body;
 		const commandId = typeof view.id === "string" ? view.id : id;

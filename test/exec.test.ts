@@ -399,13 +399,16 @@ describe("typetorch exec <JobId>", () => {
 		expect(backendRefused.code).toBe(2);
 		expect(backendRefused.err).toContain("fleet:exec");
 		expect(backendRefused.err).not.toContain("\u001b");
+		const refusedJson = await run(proj, () => execRun(args([JOB, "-e", "return 1", "--json"]), deps(fakeBackend({ postStatus: 429, postBody: { error: "slow down" } }))), true);
+		expect(refusedJson.code).toBe(2);
+		expect(JSON.parse(refusedJson.out)).toMatchObject({ ok: false, refused: true, untrusted: true });
 		const mismatch = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(fakeBackend({ failed: "rules_mismatch" }))));
 		expect(mismatch.code).toBe(2);
 		expect(mismatch.err).toContain("heartbeat");
 		const pending = await run(proj, () => execRun(args([JOB, "-e", "return 1"]), deps(fakeBackend({ failed: "keys_pending" }))));
 		expect(pending.code).toBe(2);
 		expect(pending.err).toContain("key asset");
-		expect(readExecLog(join(proj.root, ".typetorch")).map((e) => e.outcome)).toEqual(["error", "refused:disabled", "refused:http-403", "refused:rules_mismatch", "refused:keys_pending"]);
+		expect(readExecLog(join(proj.root, ".typetorch")).map((e) => e.outcome)).toEqual(["error", "refused:disabled", "refused:http-403", "refused:http-429", "refused:rules_mismatch", "refused:keys_pending"]);
 	});
 
 	const prodRow = { job: JOB, branch: "main", serverType: "public", channel: "prod", rules: "prod", execRuns: 0 };
