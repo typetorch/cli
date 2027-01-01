@@ -627,13 +627,17 @@ async function runExec(args: ParsedArgs, deps: ExecDeps): Promise<number> {
 		const commandId = typeof view.id === "string" ? view.id : id;
 		const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
 		const deadline = now() + (request.timeout + 45) * 1000;
+		let pollError: string | undefined;
 		while ((view.state === "queued" || view.state === "sent") && now() < deadline) {
 			await sleep(1000);
 			let polled: Awaited<ReturnType<typeof call>>;
 			try {
 				polled = await call("GET", `/v1/fleet/servers/${encodeURIComponent(request.job)}/commands/${encodeURIComponent(commandId)}`);
-			} catch {
+			} catch (error) {
+				// A revoked token won't come back: fail now (the exec is queued, so the log says unknown).
+				if (/\(401\)/.test((error as Error).message)) throw error;
 				// A transient 5xx or network error while polling: keep the last view and try again (the deadline still holds).
+				pollError = (error as Error).message;
 				continue;
 			}
 			// Polling too fast for the backend's limiter: keep the last view and try again.
@@ -645,7 +649,9 @@ async function runExec(args: ParsedArgs, deps: ExecDeps): Promise<number> {
 			if (polled.status !== 200) throw new Error(`polling the exec answer: ${polled.status} ${typeof polled.body.error === "string" ? polled.body.error : shortBody(polled.text)}`);
 			view = polled.body;
 		}
-		const outcome = classify(view);
+		const classified = classify(view);
+		// No answer after retried poll errors: say what the last one was, so the cause isn't lost.
+		const outcome = classified.outcome === "no answer" && pollError ? { ...classified, message: `${classified.message}; last poll error: ${pollError}` } : classified;
 		const r = obj(view.result);
 		const ms = typeof r.ms === "number" ? r.ms : typeof view.ms === "number" ? view.ms : undefined;
 		log(outcome.outcome, ms, outcome.code === 0 ? undefined : (outcome.message ?? (typeof r.error === "string" ? r.error : undefined)));
